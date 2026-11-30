@@ -1,0 +1,5 @@
+# Explicit arithmetic/replay fixture. The study has no default dataset.
+name: 8K 定长合成验算
+source: {status: assumed, description: '用户给出的 8K 算例，仅用于核验负载口径与研究流程。'}
+buckets:
+  - {name: 8K, sequence_length: 8192}

@@ -1,0 +1,75 @@
+# Study hypotheses. Supply the dataset separately; there is no default sample length.
+hardware:
+  950DT:
+    fp8_flops: 1.0e+15
+    su_Bps: 4.0e+11
+    so_Bps: 1.0e+11
+    hbm_bytes: 1.44e+11
+    hbm_Bps: 4.0e+12
+    su_rtt_us: {128: 2, 512: 2, 1024: 2}
+  960DT:
+    fp8_flops: 2.0e+15
+    su_Bps: 4.4e+11
+    so_Bps: 1.0e+11
+    hbm_bytes: 2.88e+11
+    hbm_Bps: 9.6e+12
+    su_rtt_us: {128: 1, 512: 1, 1024: 1, 4096: 2}
+  970DT:
+    fp8_flops: 4.0e+15
+    su_Bps: 8.0e+11
+    so_Bps: 1.0e+11
+    hbm_bytes: 2.88e+11
+    hbm_Bps: 1.44e+13
+    su_rtt_us: {128: 1, 256: 1, 512: 1, 1024: 1, 4096: 2, 12288: 2}
+models:
+  2T: &model
+    {layers: 61, hidden: 7168, experts: 512, shared: 1, top_k: 6, intermediate: 3072,
+     reported_total: 2.0e+12, reported_active: 4.7e+10, vocab: 131072, head_dim: 128}
+  10T: {<<: *model, experts: 1792, top_k: 24, intermediate: 4096, reported_total: 1.0e+13, reported_active: 1.53e+11}
+  20T: {<<: *model, layers: 64, hidden: 12288, experts: 2048, top_k: 16, intermediate: 4096, reported_total: 2.0e+13, reported_active: 2.2e+11}
+local_sequence_lengths: [2048, 4096]
+fsdp_sizes: [2048, 4096, 8192]
+ep_sizes: [8, 32, 128, 256]
+rounding: nearest
+# Add e.g. {256: 2, 4096: 2, 12288: 2} only for the explicitly hypothetical 950DT SU study.
+hypothetical_950_su_rtt_us: {}
+trend_activation_fractions:
+  50T: [0.005, 0.008, 0.011]
+  100T: [0.0025, 0.005, 0.008]
+schedules:
+  serial: {prefetch_layers: 0, attention_tiles: 1, moe_chunks: 1, overlap_efficiency: 0}
+  tiled_prefetch1: {prefetch_layers: 1, attention_tiles: 4, moe_chunks: 4, overlap_efficiency: 0.75}
+  tiled_prefetch2: {prefetch_layers: 2, attention_tiles: 4, moe_chunks: 8, overlap_efficiency: 0.75}
+assumptions:
+  compute_efficiency: 0.65
+  hbm_efficiency: 0.8
+  su_efficiency: 0.75
+  so_efficiency: 0.7
+  so_rtt_us: 5
+  hbm_limit: 0.90
+  runtime_bytes: 8.0e+9
+  ddr_bytes_per_card: 1.28e+11
+  ddr_Bps_per_card: 8.0e+9
+  fp32_to_fp8_peak: 0.05
+  source: {status: assumed, description: 'Illustrative service rates, endpoint RTT, reserved memory and effective per-card DDR path for sensitivity; replace with matching traces.'}
+recovery:
+  horizon_s: 43200
+  trials: 3
+  seed: 37
+  card_mtbf_hours: 100000
+  process_mtbf_hours: 200000
+  su_mtbf_hours: 10000
+  network_group_mtbf_hours: 24
+  network_bandwidth_fraction: 0.5
+  checkpoint_steps: 50
+  checkpoint_write_s: 5
+  mttr_s: [30, 60, 180, 300, 600, 1800]
+  spares_per_su: [8, 16]
+  source: {status: assumed, description: 'Screening fault calendar. Device and process rates are per NPU-hour, SU loss per SU-hour and shared network impairment per cluster-hour.'}
+sources:
+  hardware: {status: user, description: 'A/B/C study hypotheses. FP8 decimal FLOP/s, decimal GB/TB and one-way endpoint bandwidth.'}
+  model: {status: user, description: 'DSV4 extrapolated MoE dimensions and rounded total/active budgets.'}
+  attention: {status: assumed, description: 'Full causal MHA proxy, untied vocabulary 131072 and head width 128. Attention projections and the vocabulary require product-line alignment.'}
+  schedule: {status: assumed, description: 'Homogeneous balanced ranks, uniform routing, FP8 weights with 1/32 scale overhead, BF16 gradients/activations, FP32 Adam, whole-layer activation recomputation.'}
+  sensitivity: {status: assumed, description: 'Case 4 varies HBM capacity and HBM speed independently by 1/2, compute by 2x, and overlap retention separately. These variants are hypothetical.'}
+  trends: {status: assumed, description: '50T/100T activation fractions are sensitivity coordinates. Traffic extrapolations hold the reference placement, dense/routed share, hidden width and routing fan-out fixed.'}

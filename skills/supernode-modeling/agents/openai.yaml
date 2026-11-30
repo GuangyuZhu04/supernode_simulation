@@ -1,4 +1,4 @@
 interface:
   display_name: "超节点资源与通信建模"
-  short_description: "按预训练、SFT、DPO、PPO/GRPO和推理任务仿真算子、资源与时延"
+  short_description: "仿真超节点训练与推理的算子、资源、十万卡弱扩展及故障恢复后的有效 MFU"
   default_prompt: "使用 $supernode-modeling，先准备仿真网页，根据我的模型、硬件和拓扑区分预训练、SFT、DPO、PPO/GRPO或推理任务，配置专用参数和features，按算子与阶段分析资源、吞吐、时延和实测校准边界。"

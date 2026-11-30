@@ -652,6 +652,7 @@ class TrainingFaultEvent(Spec):
 
 class TrainingRecovery(Spec):
     mode: Literal['global_restart', 'local_spare', 'replica_isolation'] = 'global_restart'
+    wait_for_full_batch: bool = False
     spares_per_su: StrictInt = Field(default=0, ge=0)
     swap_s: float = Field(default=0, ge=0)
     isolate_s: float = Field(default=0, ge=0)
@@ -666,6 +667,8 @@ class TrainingRecovery(Spec):
             raise ValueError('swap_s applies only to local_spare')
         if self.isolate_s and self.mode != 'replica_isolation':
             raise ValueError('isolate_s applies only to replica_isolation')
+        if self.wait_for_full_batch and self.mode != 'replica_isolation':
+            raise ValueError('wait_for_full_batch applies only to replica_isolation')
         return self
 
 

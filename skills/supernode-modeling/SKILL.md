@@ -1,13 +1,15 @@
 ---
 name: supernode-modeling
-description: Model supernode training and inference resources, pretraining fault recovery and goodput, optional acceleration features, and TTFT/TPOT (TPOP) latency breakdowns with supernode_sim, automatically opening its editable local web dashboard. Use for pretraining, SFT, DPO, PPO/GRPO post-training with operator-level rollout/scoring/update costs, megakernel fusion, prefill/decode disaggregation, DSpark draft/verify, CSA/HCA/KDA attention, quantization, checkpoint/offload, Adam/Muon, Kimi K3 and Ascend 950, SU/SO topology and minimum-SU searches, or feedback searches for TP/SP/EP, prefill length and decode batch under latency targets.
+description: Model supernode training and inference resources, pretraining fault recovery and goodput, optional acceleration features, and TTFT/TPOT (TPOP) latency breakdowns with supernode_sim, automatically opening its editable local web dashboard. Use for Ascend 10T MoE weak scaling to 100k–200k cards with dataset-derived CP, HSDP and Effective MFU, pretraining, SFT, DPO, PPO/GRPO post-training with operator-level rollout/scoring/update costs, megakernel fusion, prefill/decode disaggregation, DSpark draft/verify, CSA/HCA/KDA attention, quantization, checkpoint/offload, Adam/Muon, Kimi K3 and Ascend 950, SU/SO topology and minimum-SU searches, or feedback searches for TP/SP/EP, prefill length and decode batch under latency targets.
 ---
 
 # 超节点资源与通信建模
 
 实际开展建模时，默认先准备并打开可编辑的流量仿真网页，再把问题转为可复现配置，调用 Python 引擎计算，解释资源需求、瓶颈和适用条件。仅维护 skill、参考资料或引擎代码时无需启动前端。前端与引擎由 `supernode_sim` 统一提供；此 skill 包含调用说明和自动启动脚本，**不包含独立的 Python 引擎**，需要 `supernode_simulation` 仓库或已安装的 `supernode_sim` 包。
 
-展示训练仿真结果时，交付输出目录中的 `training_summary.json` 和 `training_breakdown.svg`。用平均步关键路径解释时延，用同卡时间并集解释通信暴露和空泡，用峰值卡的同步快照解释 HBM。报告计算与暴露通信的主要算子时注明各自分母。估算或未完成的仿真请报告数据不可用。
+展示原生逐事件训练仿真结果时，交付输出目录中的 `training_summary.json` 和 `training_breakdown.svg`。用平均步关键路径解释时延，用同卡时间并集解释通信暴露和空泡，用峰值卡的同步快照解释 HBM。报告计算与暴露通信的主要算子时注明各自分母。估算或未完成的仿真请报告数据不可用。
+
+研究 10T MoE、十万至二十万卡预训练或单卡 2K/4K 时，先读[昇腾训练弱扩展研究](references/training-weak-study.md)。用 `training-weak-study` 从数据集完整序列长度和 CP 后本地长度派生 CP、Global Batch Size 与每步 token，以实际参训卡数计算弱扩展线性度，以 MFU × TTR 选布局。数据集尚未指定时先生成研究计划。该入口从 CLI 交付整体 HTML、候选数据与复现脚本。
 
 用公开训练日志校准 MFU 时，先对齐每步 token 数、激活卡数、精度峰值和日志的 FLOPs 分子。对比固定容量与 ragged EP 时，同时报告发送行、有效专家计算和填充开销。Marin 535B-A23B 的分阶段对照、可运行命令与适用范围见 [训练校准说明](references/training.md#marin-训练校准)。
 

@@ -35,7 +35,8 @@ class Placement:
     def unit(self, card):
         domain, offset = divmod(card, self.su_size)
         width = self.su_size - self.spares_per_su
-        return self.unit_of_slot[domain * width + offset] if offset < width else None
+        slot = domain * width + offset
+        return self.unit_of_slot[slot] if offset < width and slot < len(self.unit_of_slot) else None
 
 
 @dataclass(frozen=True, order=True, slots=True)
@@ -105,12 +106,14 @@ class Progress:
         self.writing_s = 0.0
         self.rollback_tokens = 0
         self.partial_lost = 0.0
+        self.committed_widths = set()
 
     def _save(self):
         self.saved_tokens, self.saved_steps = self.tokens, self.steps
         self.checkpoints += 1
 
     def _commit(self, steps, width):
+        self.committed_widths.add(width)
         self.steps += steps
         self.tokens = min(self.target, self.tokens + steps * width)
         if self.tokens < self.target and self.interval and self.steps % self.interval == 0:
@@ -162,6 +165,7 @@ class Progress:
                 cycle_s = self.interval * step_s + self.write_s
                 cycles = min(floor(available / cycle_s), (to_goal - 1) // self.interval)
                 if cycles:
+                    self.committed_widths.add(width)
                     if first_commit is None:
                         first_commit = now + step_s
                     count = cycles * self.interval
@@ -321,7 +325,7 @@ def simulate_trial(campaign, policy, layout, target, step_time, events, *, recov
             wait_full.clear()
         stop = min(campaign.horizon_s, recovery.next_transition(now),
                    events[index].at_s if index < len(events) else inf)
-        if recovery.barrier > now:
+        if recovery.barrier > now or (policy.wait_for_full_batch and recovery.units):
             if not was_stalled:
                 stall_episodes += 1
             was_stalled = True
@@ -331,6 +335,7 @@ def simulate_trial(campaign, policy, layout, target, step_time, events, *, recov
         was_stalled = False
         width = healthy_width - sum(layout.tokens_by_unit[u] for u in recovery.units)
         duration = step_time(tuple(sorted(recovery.links)))
+        first_width = work.partial_width if work.partial else width
         end, first_commit, first_start = work.advance(now, stop, duration, width)
         if recovery.units or recovery.links:
             degraded += end - now
@@ -341,6 +346,7 @@ def simulate_trial(campaign, policy, layout, target, step_time, events, *, recov
         if first_commit is not None:
             for row in wait_commit:
                 row['first_commit_at_s'] = first_commit
+                row['first_commit_tokens'] = first_width
             wait_commit.clear()
         now = end
     active = len(layout.unit_of_slot)
@@ -353,14 +359,17 @@ def simulate_trial(campaign, policy, layout, target, step_time, events, *, recov
             incident[observed] = incident[due] if incident[due] <= now else None
     ideal_s = work.tokens * healthy_step_s / healthy_width
     idle_spare_hours = (layout.installed - active) * now / 3600
+    reserved_hours = layout.installed // layout.su_size * layout.spares_per_su * now / 3600
     active_loss_hours = active * (now - ideal_s) / 3600
     if active_loss_hours < 0 and isclose(now, ideal_s, rel_tol=1e-14):
         active_loss_hours = 0.0
     row = {'completed': work.tokens == target, 'wall_s': now, 'net_tokens': work.tokens,
            'net_tokens_s': work.tokens / now, 'effective_training_fraction': ideal_s / now,
-           'lost_card_hours': idle_spare_hours + active_loss_hours, 'reserved_card_hours': idle_spare_hours,
+           'lost_card_hours': idle_spare_hours + active_loss_hours, 'reserved_card_hours': reserved_hours,
+           'unassigned_card_hours': idle_spare_hours - reserved_hours,
            'active_loss_card_hours': active_loss_hours,
            'rollback_tokens': work.rollback_tokens, 'discarded_partial_token_equivalent': work.partial_lost,
+           'observed_tokens_per_committed_step': sorted(work.committed_widths),
            'checkpoint_write_s': work.writing_s, 'durable_checkpoints': work.checkpoints,
            'durable_tokens': work.saved_tokens, 'global_stall_s': stalled, 'global_stall_episodes': stall_episodes,
            'degraded_window_s': degraded,

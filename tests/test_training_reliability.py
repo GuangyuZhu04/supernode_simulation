@@ -81,6 +81,18 @@ def test_simultaneous_fault_on_spare_and_step_boundary_for_rejoin():
     assert event['first_commit_at_s'] == 10 and row['net_tokens'] == 38
 
 
+def test_fixed_batch_isolation_retains_state_and_waits_for_complete_replicas():
+    event = [{'at_s': 25, 'fault': 'card'}]
+    kwargs = dict(faults={'card': {'scope':'card','repair_s':15}}, horizon=80)
+    fixed, (after,) = replay(event, policy={'mode':'replica_isolation','wait_for_full_batch':True}, **kwargs)
+    elastic, (early,) = replay(event, policy={'mode':'replica_isolation'}, **kwargs)
+    assert fixed['rollback_tokens'] == 0 and fixed['global_stall_s'] == 15
+    assert fixed['observed_tokens_per_committed_step'] == [4]
+    assert after['first_commit_at_s'] == 50 and after['first_commit_tokens'] == 4
+    assert elastic['observed_tokens_per_committed_step'] == [2,4]
+    assert early['first_commit_at_s'] == 35 and early['first_commit_tokens'] == 2
+
+
 def test_overlapping_degraded_links_keep_each_limit_until_its_own_repair():
     layout = Placement(4, 4, 2, 0, (0, 0, 1, 1), (2, 2))
     spec = FaultCampaign(horizon_s=65, faults={
