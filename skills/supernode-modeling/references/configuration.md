@@ -1,8 +1,8 @@
 # 配置与可复现运行
 
-请求级服务使用独立 `serve <模型配置> --serving <请求调度配置>`；`serving-schema` 输出请求 schema，不能混入原模型 Config。字段、SLO 和适用范围见 [serving.md](serving.md)。训练工作量/利用率在 `metrics.training_accounting`，口径见 [zhanlu-training.md](zhanlu-training.md)。
+普通训练和固定批推理使用一份原生场景配置。请求级服务用 `serve <模型配置> --serving <请求调度配置>` 分别读取场景和请求，后者的字段由 `serving-schema` 导出。[服务输入与 SLO](serving.md)
 
-调用 skill 时默认先按 [前端启动流程](frontend.md) 自动准备并打开可编辑网页。网页编辑与以下 CLI/API 使用同一 `Config` 契约；启动网页不等于提交仿真，数值任务仍按用户请求执行。
+实际建模时默认打开可编辑网页。网页、CLI 和 Python API 共用同一份场景配置，用户请求运行时才提交数值任务。维护文档或代码时跳过启动。[网页启动与载入配置](frontend.md)
 
 ## 配置来源
 
@@ -19,7 +19,13 @@
 | `assumptions` | 记录用户提供或分析所需的假设，随输出保存 |
 | `features` | 可选统一输入，展开为 canonical 配置；具体选项与冲突规则见 [features.md](features.md) |
 
-内部单位是 byte、second、FLOP。容量示例用十进制 TB/GB，吞吐用 byte/s。单独配置标量 `fsdp` 时要求 `dp % fsdp == 0`。训练时可用 `execution.fsdp_domain` 选择 FSDP 或 FSDP2 并分别布置稠密和专家参数的分片组，支持 `pp=1, dp=1`。[域配置及 8 卡示例](training.md#无流水线的-cpep-与-fsdp-训练)
+`sources` 的状态取 `user`、`public`、`measured` 或 `assumed`。记录校准数据的测量来源，把引擎默认值标为合成假设。只有总参数和每 token 活跃参数时，可以先算条件容量。估计耗时、KV 和拓扑可行性还需要模型结构、负载和执行策略。
+
+`execution.precision` 分别配置 `weight`、`compute`、`gradient`、`master`、`optimizer`、`kv`、`weight_transfer`、`activation`、`communication`、`recurrent` 及可选的 `routed_expert_weight`。比较 FP8/FP16 权重时，固定梯度和优化器精度，单独核对权重回传 dtype。
+
+有逐层结构时，在 `model.architecture` 填 `attention_by_layer`、`ffn_by_layer` 与实际 MLA/KDA/MoE 维度，引擎据张量形状推导参数量。`reported_total_params` 和 `reported_active_params` 保留公开约数。通过 `execution.optimizer` 选 Muon 时，用张量形状确定参数分组。[组件存储与参数账本](memory-breakdown.md)
+
+引擎使用 byte、second 和 FLOP。容量示例用十进制 TB/GB，链路带宽用 byte/s，token 吞吐用 token/s。单独配置标量 `fsdp` 时要求 `dp % fsdp == 0`。训练时可用 `execution.fsdp_domain` 选择 FSDP 或 FSDP2，并分别布置稠密和专家参数的分片组，支持 `pp=1, dp=1`。[域配置及 8 卡示例](training.md#无流水线的-cpep-与-fsdp-训练)
 
 ### Attention 和专家并行组
 
@@ -46,12 +52,6 @@ PD 分离时 P、D 各占一半物理卡，各池独立应用上述公式，且 
 python -m supernode_sim simulate examples/independent_parallel_groups.yaml -o outputs/independent-parallel-groups
 ```
 
-`sources` 的状态为 `assumed/public/user/measured`。实测校准配置应保留测量来源。引擎默认值是合成假设，不表示某厂商的硬件或某命名模型的已验证规格。用户只有总参数和活跃参数时，可先做条件容量分析；时间、KV、拓扑可行性需要额外结构和执行信息。
-
-`execution.precision` 包含 `weight`, `compute`, `gradient`, `master`, `optimizer`, `kv`, `weight_transfer`, `activation`, `communication`, `recurrent`，以及可选的 `routed_expert_weight`。通常先锁定独立梯度/优化器精度，再比较权重 FP8/FP16，避免把两种权重形态变成两种不同训练算法。
-
-组件建模使用 `model.architecture`：显式 `attention_by_layer` / `ffn_by_layer` 列表与 MLA/KDA/MoE 维度。此模式不需要手填总参数预算；保留 `reported_total_params` / `reported_active_params` 作为公开约数。Muon 通过 `execution.optimizer` 选择，参数分组需要张量形状。字段详情和参数账本以 CLI schema 与 [memory-breakdown.md](memory-breakdown.md) 为准。
-
 ## 独立拓扑输入
 
 自然语言或拓扑文件可先经 [supernode-topology 子 skill](../subskills/supernode-topology/SKILL.md) 转为 topology spec，显式声明 SU 结构、SO 域成员及域间链路，再生成原生 `hardware` 片段或合入完整场景。该规范独立于引擎 schema；`scale_out.domains`、`inter_domain_links` 等编译输入不能直接写入 `hardware`。输入契约与域的口径见 [topology.md](topology.md)。
@@ -60,7 +60,7 @@ python -m supernode_sim simulate examples/independent_parallel_groups.yaml -o ou
 
 ## CLI
 
-以下命令均从项目根目录运行；用户配置可以是绝对路径。
+以下命令从项目根目录运行，用户配置也可用绝对路径。选择与问题对应的命令。训练时用 `metrics.training_accounting` 核对工作量和利用率。[训练 FLOPs 与 MFU 口径](zhanlu-training.md)
 
 ```text
 python -m supernode_sim validate examples/demo_training.yaml

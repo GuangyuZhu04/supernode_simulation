@@ -11,6 +11,7 @@
 - 每个外层 DP 副本先把完整训练序列分给 Attention 副本，再在副本内按 CP 分配上下文位置。CP=1 且 microbatch 只有一条序列时，一个 Attention 副本承担该序列的全部计算。专家工作量另按路由到各专家副本的 token 及 EP 分片计算。[并行组与 rank 放置](configuration.md#attention-和专家并行组)
 - 单独填写 `execution.fsdp` 时，其数值是外层 DP 子组的分片度。使用 `execution.fsdp_domain` 可单独指定稠密参数和路由专家的物理分片组。`reshard_after_forward` 控制前向后是否保留完整权重，`sync_each_microbatch` 控制梯度同步频率。预算与结构化训练都支持 `prefetch_layers`。取 0 时按需 gather，取 N 时最多提前 N 层。省略该字段时，旧配置 `prefetch: true` 对应提前一层。
 - `execution.features.optimizer_offload` 将主权重和所选优化器状态放在主机，生成梯度 D2H、CPU 更新和权重 H2D；`activation_checkpointing` 用重计算换 activation 驻留量。`execution.optimizer.kind: muon` 使用矩阵 momentum 与辅助 Adam 参数组，详情见 [memory-breakdown.md](memory-breakdown.md)。
+- 结构化训练做 optimizer offload 时，可设 `execution.optimizer.inflight_components_per_rank: 2`，使每卡最多有两条组件更新链同时在途，仍允许搬运与计算重叠。省略时沿用全部提交策略。对比方案时记下该值，它会同时影响显存峰值和步时。
 - PP 调度为非交错 1F1B。MoE 使用均匀路由和均衡专家计算；不能用合成结果证明热点专家场景可行。
 
 训练 SP 尚未实现。反向组件默认使用前向 FLOPs 的 2 倍近似。可为 forward、backward、recompute 分别绑定 operator trace，描述 dgrad/wgrad 的形状、启动、访存和 workspace。[子算子校准](operator-traces.md)
@@ -116,6 +117,15 @@ features:
 训练权重 FP8 scale 在当前参数预算模型中使用连续块数量近似；真实张量分块、对齐和更新实现需要校准。用 `extra_weight_copy_dtype` 表示明确需要的额外驻留副本，不默认假设所有 FP8 训练都没有高精度副本。
 
 ## 结果解释
+
+原生逐事件训练完成后，把 `training_summary.json` 和 `training_breakdown.svg` 一起交付。先读 JSON 的 `status`。只有 `complete` 才有完整分段图，估算或执行中断时将对应图表标为不可用。
+
+| 想解释什么 | 查看汇总中的哪些字段 | 分母或观察窗口 |
+| --- | --- | --- |
+| 一步花了多长时间 | `groups.step_latency` | 已完成训练步的平均关键路径墙钟秒数 |
+| 通信被掩盖了多少，卡空闲了多久 | `groups.communication`、`groups.rank_time`、`groups.idle` | 先对每卡活动区间取并集，再跨卡汇总为 rank·s。通信占比以通信活跃时段为分母，空泡细分占比以空闲时段为分母 |
+| 哪些算子占主要时间 | `groups.compute_ops`、`groups.exposed_ops` | 两张表分别除以计算活跃时间、同卡上未被计算掩盖的传输时间。若关心算子占步时的比例，查[关键路径算子表](latency-breakdown.md#最终报告的算子表) |
+| 哪张卡在什么时刻达到 HBM 峰值 | `peak_hbm`、`groups.hbm` | 取占用最高卡在峰值时刻的同步快照。各状态占比以该卡当时的已用 HBM 为分母 |
 
 完整训练新增 `metrics.training_accounting`：分别记录模型 F+B、重计算、optimizer 和辅助工作，按 dtype 使用裸峰值归一。`model_mfu` 排除重算与辅助工作，`executed_compute_utilization` 包含 NPU 所有计算，CPU 独立核算；二者不是实测 busy fraction。SimuMax-Zhanlu 特定 revision 的同名 MFU 包含重算，比较前必须对齐分子，详见 [训练参考](zhanlu-training.md)。
 

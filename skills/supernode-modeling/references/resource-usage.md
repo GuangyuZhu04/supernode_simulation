@@ -1,24 +1,16 @@
 # 仿真器运行性能、内存与磁盘占用
 
-本页控制运行 Python 仿真器的主机资源；不改变所模拟设备的 HBM/DDR、精度、并行布局、负载或调度策略。不能为了降低主机开销而缩小用户场景、跳过失败案例或把独立 decode 当作端到端成功。
+这里讨论运行 Python 仿真器的主机耗时、内存和磁盘。优化时固定被模拟的硬件、模型层数、负载与调度策略，用相同配置比较主机耗时和数值结果。
 
 ## 执行方式
 
-### Web 的主机资源保护
+| 需要的结果 | 选择 |
+| --- | --- |
+| 大型结构化推理的性能、流量、设备峰值与失败诊断 | 有 `model.architecture` 且 DP=PP=1 时优先用 `supernode_sim.streaming.run_streaming`。它逐组件释放事件图，支持 SP 和显式 draft/verify/commit 投机轮次，按实际提交 token 计时，保留状态快照与回滚。[流式推理](inference.md#大规模结构化推理) · [投机输入约束](features.md) |
+| 训练、其他并行布局、megakernel、PD，或需要完整组件和张量生命周期 | 用普通引擎。`estimate` 给出估算，`simulate` 执行事件调度。需要全部逐事件和逐张量记录时加 `--full-detail`。 |
+| 数值执行耗时长，希望在中断后继续导出 | 用仓库脚本 `scripts/run_reference_experiment.py` 运行并保存检查点，预留额外磁盘。已有普通 CLI 报告时，先检查需要的明细是否已导出。[文件大小与恢复](#文件大小与恢复) |
 
-Web worker 在构图前应用操作系统内存硬上限，默认取主机总内存与当前可用内存各一半的较小值；Linux 额外遵守 cgroup v1/v2 容器额度，Windows 额外考虑可用提交额度，macOS 读取可回收内存。无法探测时回退到 1 GiB；不能建立保护或预算不足时明确失败。超限保留输入并释放任务槽位，不等到整机内存耗尽。
-
-此预算按运行 Python 的主机确定，不按模拟的 NPU 型号/卡数决定，也不缩小模型或 token 数。更强的机器自动获得更大预算，不固定为本机的 GB 数。可在服务启动前用 `SUPERNODE_WEB_MEMORY_MIB` 指定 MiB 预算；必须为正整数，仍保留至少当前可用内存的 25%。未设置时保留一半可用内存。任务日志记录预算，完成后记录主机峰值；Windows 为进程提交内存，POSIX 上限为地址空间而峰值为 RSS，口径不同。
-
-Web 大规模结构化推理按卡数、层数、最长输出和 TP/EP 估计图存储压力，结合主机预算自动选择流式引擎；只对满足原有 DP=PP=1 等支持条件的配置启用，不绕过 megakernel/PD 限制。流式时序缓存预算为进程预算的 10%，大主机可使用更大缓存；分配按实际需要增长，淘汰不改变数值。训练、估算、服务及不兼容的推理继续走原路径，同样受硬上限保护；预算不足明确报错，不伪造完成。
-
-流式网页结果保留数值和分块时间，但不提供完整事件回放、张量生命周期或组件峰值构成。详细操作与产物见项目 `docs/web-interface.md`。CLI/批量搜索资源策略仍按下面的规则，不声称 Web 的进程限制自动覆盖外部 CLI。
-
-- 结构化推理（`model.architecture`，DP=PP=1）只需要性能、流量和设备容量峰值时，使用 `supernode_sim.streaming.run_streaming`。它逐组件执行并释放事件图；支持 SP，以及显式 draft/verify/commit 投机轮次；投机分块与完整图共用轮次 hooks，按实际输出 token 数计时。Megakernel/PD 仍不支持此路径。返回数值 JSON，不提供普通报告的完整组件/张量生命周期。阶段解释见 [inference.md](inference.md#大规模结构化推理)。
-- 训练、其他并行布局、完整组件/张量审计使用普通 `estimate` / `simulate`。默认大型导出精简事件与临时缓冲记录，完整汇总仍保留。
-- 需要中断后恢复时使用 `scripts/run_reference_experiment.py`。检查点需要额外磁盘；普通 CLI 不额外保存检查点。先检查已有结果和指纹，避免重复运行同一场景。
-
-流式 API 示例（从项目根目录、项目解释器运行）：
+从仓库根目录使用项目解释器调用流式 API，替换示例中的场景路径。
 
 ```python
 import json
@@ -38,6 +30,16 @@ for name, value in [('config.resolved.json', snapshot), ('result.json', result)]
     with (output / name).open('w', encoding='utf-8') as handle:
         json.dump(value, handle, ensure_ascii=False, allow_nan=False, separators=(',', ':'))
 ```
+
+### Web 的主机资源保护
+
+Web worker 在构图前应用操作系统内存硬上限，默认取主机总内存与当前可用内存各一半的较小值；Linux 额外遵守 cgroup v1/v2 容器额度，Windows 额外考虑可用提交额度，macOS 读取可回收内存。无法探测时回退到 1 GiB；不能建立保护或预算不足时明确失败。超限保留输入并释放任务槽位，不等到整机内存耗尽。
+
+此预算按运行 Python 的主机确定，不按模拟的 NPU 型号/卡数决定，也不缩小模型或 token 数。更强的机器自动获得更大预算，不固定为本机的 GB 数。可在服务启动前用 `SUPERNODE_WEB_MEMORY_MIB` 指定 MiB 预算；必须为正整数，仍保留至少当前可用内存的 25%。未设置时保留一半可用内存。任务日志记录预算，完成后记录主机峰值；Windows 为进程提交内存，POSIX 上限为地址空间而峰值为 RSS，口径不同。
+
+Web 大规模结构化推理按卡数、层数、最长输出和 TP/EP 估计图存储压力，结合主机预算自动选择流式引擎；只对满足原有 DP=PP=1 等支持条件的配置启用，不绕过 megakernel/PD 限制。流式时序缓存预算为进程预算的 10%，大主机可使用更大缓存；分配按实际需要增长，淘汰不改变数值。训练、估算、服务及不兼容的推理继续走原路径，同样受硬上限保护；预算不足明确报错，不伪造完成。
+
+流式网页结果保留数值和分块时间，但不提供完整事件回放、张量生命周期或组件峰值构成。详细操作与产物见项目 `docs/web-interface.md`。CLI/批量搜索资源策略仍按下面的规则，不声称 Web 的进程限制自动覆盖外部 CLI。
 
 ## 缓存和批量实验
 
@@ -94,7 +96,7 @@ python scripts/benchmark_simulation.py path/to/scenario.yaml --repeats 3 --compa
 
 ## 文件大小与恢复
 
-大型默认导出中，超过 50,000 行的保留张量表写入 `tensors.csv.gz`，保留 CSV 的列与全部导出行；实际文件名、导出和省略行数见 `result.json` 的 `artifact_export` 和报告开头。小表仍是 `tensors.csv`。按行读取压缩表：
+大型运行先看 `report.md`、`component_memory.csv`、`state_memory.csv` 和 `model_parameters.csv`。默认导出精简部分事件与临时通信缓冲明细，容量统计和实际并发峰值仍取自完整数值执行。超过 50,000 行的保留张量表写入 `tensors.csv.gz`，保留 CSV 的列与全部导出行；实际文件名、导出和省略行数见 `result.json` 的 `artifact_export` 和报告开头。小表仍是 `tensors.csv`。按行读取压缩表：
 
 ```python
 import csv, gzip
@@ -105,6 +107,14 @@ with gzip.open('outputs/my-case/tensors.csv.gz', 'rt', encoding='utf-8-sig', new
 ```
 
 `--full-detail` 明确请求完整逐事件和张量记录，仍输出普通 `tensors.csv`，会明显增加内存和磁盘需求。大型 JSON 使用紧凑编码，批处理 JSON 逐块写入，不先创建整份字符串。
+
+恢复参考实验时，先检查原输出目录和 `checkpoint/`。数值轨迹提交后，报告可能仍在导出。用原配置、同一明细选项及原输出目录重跑，例如原任务用了以下命令，就再次运行它。
+
+```powershell
+python -u scripts/run_reference_experiment.py examples/demo_training.yaml -o outputs/reference-training
+```
+
+配置与数值模块指纹匹配时，运行器复用已提交的轨迹，继续生成报告。只有精简的 `result.json` 且缺少所需原始记录时，需要重放场景并保存相应明细。
 
 参考实验检查点默认 gzip level 6，可用 `--checkpoint-compression 1` 换取更快写入；其 `--full-detail` 使用独立的 `-full` 检查点。恢复支持流式读取压缩日志，代码/配置指纹不匹配时重新建检查点，不能强行复用。修改引擎后旧实验结果仍可阅读，但不属于当前代码的已验证缓存。
 
