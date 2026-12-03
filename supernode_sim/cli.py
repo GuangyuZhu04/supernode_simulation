@@ -122,7 +122,8 @@ def _main(argv: list[str] | None = None) -> int:
             study = run_study(args.manifest)
             path = write_reliability_report(study, args.output)
             print(json.dumps({'status': 'complete', 'cases': len(study['cases']), 'output': str(path),
-                              'censored_trials': sum(c['summary']['censored'] for c in study['cases'])},
+                              'censored_trials': sum(c['summary']['censored'] for c in study['cases']),
+                              'unrecoverable_trials': sum(c['summary']['unrecoverable'] for c in study['cases'])},
                              ensure_ascii=False))
             return 0
         if args.command == 'training-scaling':

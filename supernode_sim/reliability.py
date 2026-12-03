@@ -1,14 +1,14 @@
 """Pretraining progress on a wall-clock fault calendar. Times are in seconds."""
 from __future__ import annotations
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import dataclass
 from hashlib import sha256
 import json
 from math import ceil, floor, inf, isclose, isfinite, nextafter
 from random import Random
 
-from .config import FaultCampaign, TrainingRecovery
+from .config import FaultCampaign, GlobalMaintenance, ProcessRestart, StepRetry, TrainingRecovery
 
 
 @dataclass(frozen=True)
@@ -29,6 +29,8 @@ class Placement:
         return self.installed // self.su_size if scope == 'su' else 1
 
     def members(self, scope, target):
+        if scope == 'job':
+            return range(self.installed)
         width = {'card': 1, 'host': self.cards_per_host, 'su': self.su_size}[scope]
         return range(target * width, min(self.installed, (target + 1) * width))
 
@@ -101,7 +103,7 @@ class Progress:
         self.tokens = self.steps = self.saved_tokens = self.saved_steps = 0
         self.partial = 0.0
         self.partial_width = 0
-        self.write_left = 0.0
+        self.write_left: float | None = 0.0
         self.checkpoints = 0
         self.writing_s = 0.0
         self.rollback_tokens = 0
@@ -129,11 +131,13 @@ class Progress:
             self.tokens, self.steps = self.saved_tokens, self.saved_steps
             self.write_left = 0.0
         elif self.write_left:
-            # Healthy replicas retain the training state and retry the interrupted save.
-            self.write_left = self.write_s
+            # Retry the whole save with the writers present when training resumes.
+            self.write_left = None
 
     def advance(self, now, end, step_s, width):
         """Batch complete steps and checkpoint cycles until the next external transition."""
+        if self.write_left is None:
+            self.write_left = self.write_s
         first_commit = None
         first_start = None
         while now < end and self.tokens < self.target:
@@ -190,11 +194,20 @@ class Progress:
         return now, first_commit, first_start
 
 
+@dataclass(frozen=True, slots=True)
+class Worker:
+    unit: int
+    available: float
+    swapped: bool
+
+
 class Recovery:
     """Map physical outages to the currently bound workers and runnable recovery units."""
 
-    def __init__(self, layout: Placement, policy: TrainingRecovery, scale):
+    def __init__(self, layout: Placement, policy: TrainingRecovery, scale, host_checkpoint=None):
         self.layout, self.policy, self.scale = layout, policy, scale
+        self.host_checkpoint = host_checkpoint
+        self.checkpoint_lost_at = None
         self.barrier = 0.0
         self.global_restart = False
         self.units = {}  # unavailable recovery unit -> earliest time it can contribute
@@ -222,40 +235,108 @@ class Recovery:
 
     def mark_outages(self, now, simultaneous, faults):
         """A spare hit by another root cause at this instant cannot be reserved."""
-        if self.policy.mode == 'local_spare':
+        if self.policy.spares_per_su:
             for event in simultaneous:
                 fault = faults[event.name]
-                if fault.scope != 'link':
+                if fault.scope not in ('link', 'job'):
                     repaired = now + event.detect_s * self.scale + event.repair_s * self.scale
                     for card in self.layout.members(fault.scope, event.target):
                         self.physical_down[card] = max(self.physical_down.get(card, 0), repaired)
 
-    def _hard_fault(self, now, detected, repaired, members):
-        policy = self.policy
-        ready = {}
+    def _workers(self, now, control, repaired, members, *, use_spares=False, standby=None):
+        """Reserve healthy local spares, comparing time to usable workers on each path."""
+        cold_s = standby.restart_s * self.scale if standby else 0.0
+        link_saving = ((standby.rebuild_s - standby.standby_rebuild_s) * self.scale
+                       if standby and standby.standby_rebuild_s is not None else 0.0)
+        prepare_s = cold_s + max(0.0, link_saving)
+        workers = []
         for card in members:
             unit = self.binding.get(card, self.layout.unit(card))
             if unit is None:
                 continue
-            available = repaired
-            if policy.mode == 'local_spare':
-                available = self.physical_down[card]
+            available = max(control, repaired, self.physical_down.get(card, 0))
+            swapped = False
+            if use_spares:
                 spares = self._pool(card // self.layout.su_size)
-                # Reserve within the SU at incident time, then detect and switch.
-                # A common-mode outage has already disabled all affected spares.
-                spare = min((p for p in spares if self.physical_down.get(p, -inf) <= now
+                # A returned standby must finish prewarming after its last physical outage.
+                spare = min((p for p in spares if self.physical_down.get(p, -inf) + prepare_s <= now
                              and p not in members), default=None)
-                switch_at = detected + policy.swap_s * self.scale
-                if spare is not None and switch_at < available:
+                switch_at = control + self.policy.swap_s * self.scale
+                if spare is not None and switch_at < available + cold_s + link_saving:
                     self.binding[card], self.binding[spare] = None, unit
                     spares.remove(spare)
                     spares.add(card)
                     self.swaps += 1
                     available = switch_at
+                    swapped = True
                 elif spare is None:
                     self.spare_misses += 1
-            ready[unit] = max(ready.get(unit, 0), available)
-        return ready
+            workers.append(Worker(unit, available, swapped))
+        return workers
+
+    def _tiered_fault(self, record, action, progress):
+        now, detected = record['at_s'], record['detection_due_s']
+        repaired = record['physical_repair_due_s']
+        # Repairs run on calendar time. Collective membership / checkpoint transitions are serialized.
+        control = max(detected, self.barrier)
+        active = len(self.layout.unit_of_slot)
+        process = isinstance(action, ProcessRestart)
+        if record['scope'] == 'job':
+            n_affected, n_swapped = active, 0
+            affected_units = range(len(self.layout.tokens_by_unit))
+            available = max(control, repaired)
+        else:
+            members = self.layout.members(record['scope'], record['target'])
+            workers = self._workers(now, control, repaired, members,
+                                    use_spares=process and action.replacement != 'in_place',
+                                    standby=action if process and action.replacement == 'hot_standby' else None)
+            if not workers:
+                return {**record, 'effect': 'standby_only'}
+            n_affected, n_swapped = len(workers), sum(w.swapped for w in workers)
+            affected_units = sorted({w.unit for w in workers})
+            available = max(w.available for w in workers)
+
+        readers, restarted = n_affected, 0
+        rollback_s = maintenance_s = reschedule_s = restart_s = rebuild_s = 0.0
+        if isinstance(action, StepRetry):
+            rollback_s = action.rollback_s
+            if action.state_source == 'resident':
+                readers = 0
+        elif isinstance(action, GlobalMaintenance):
+            restarted = readers = active
+            maintenance_s, restart_s, rebuild_s = action.maintenance_s, action.restart_s, action.rebuild_s
+            reschedule_s = action.reschedule_s
+        else:
+            warm = n_swapped if action.replacement == 'hot_standby' else 0
+            restarted = n_affected - warm
+            restart_s = action.restart_s if restarted else 0.0
+            rebuild_s = (action.standby_rebuild_s if not restarted and action.standby_rebuild_s is not None
+                         else action.rebuild_s)
+        # Surviving ranks can keep their state only if it matches the completed host generation.
+        if readers and progress.steps != progress.saved_steps:
+            readers = active
+        phases = {
+            'detection': detected - now, 'control_wait': control - detected, 'worker_wait_or_switch': available - control,
+            'step_rollback': rollback_s * self.scale, 'maintenance': maintenance_s * self.scale,
+            'reschedule': reschedule_s * self.scale, 'process_restart': restart_s * self.scale,
+            'rebuild': rebuild_s * self.scale,
+            'host_load': self.host_checkpoint.transfer_s(readers) * self.scale if readers else 0.0,
+        }
+        process_ready = available + phases['step_rollback'] + phases['maintenance'] + phases['reschedule'] + phases['process_restart']
+        linked = process_ready + phases['rebuild']
+        self.barrier = linked + phases['host_load']
+        previous_steps, previous_tokens = progress.steps, progress.tokens
+        interrupted_step = progress.steps + 1 if progress.partial else None
+        partial_before = progress.partial_lost
+        progress.interrupt(rollback=bool(readers))
+        return {**record, 'effect': action.kind, 'affected_units': list(affected_units),
+                'affected_ranks': n_affected, 'swapped_ranks': n_swapped, 'restarted_ranks': restarted,
+                'host_restore_ranks': readers, 'host_restore_bytes': readers * self.host_checkpoint.shard_bytes if readers else 0,
+                'interrupted_step': interrupted_step, 'resume_step': progress.steps, 'resume_tokens': progress.tokens,
+                'rollback_steps': previous_steps - progress.steps, 'rollback_tokens': previous_tokens - progress.tokens,
+                'discarded_partial_token_equivalent': progress.partial_lost - partial_before,
+                'phase_durations_s': phases, 'workers_available_due_s': available, 'process_ready_due_s': process_ready,
+                'communication_ready_due_s': linked, 'state_loaded_due_s': self.barrier}
 
     def fault(self, event, fault, progress):
         now = event.at_s
@@ -264,18 +345,36 @@ class Recovery:
         record = {'at_s': now, 'fault': event.name, 'scope': fault.scope, 'target': event.target, 'origin': event.origin,
                   'detection_due_s': detected, 'physical_repair_due_s': repaired,
                   'first_commit_at_s': None, 'full_capacity_at_s': None, 'full_throughput_at_s': None}
+        if self.checkpoint_lost_at is not None:
+            return {**record, 'effect': 'job_unrecoverable'}
+        if fault.destroys_host_checkpoint:
+            self.checkpoint_lost_at = now
+            self.barrier = inf
+            lost = progress.tokens
+            progress.saved_steps = progress.saved_tokens = 0
+            progress.interrupt(rollback=True)
+            return {**record, 'effect': 'host_checkpoint_lost', 'rollback_tokens': lost}
         if fault.scope == 'link':
             self.links[event.name] = max(self.links.get(event.name, 0), repaired)
             return {**record, 'effect': 'bandwidth_degraded'}
-        ready = self._hard_fault(now, detected, repaired, self.layout.members(fault.scope, event.target))
+        if self.policy.mode == 'tiered':
+            return self._tiered_fault(record, self.policy.actions[event.name], progress)
+        workers = self._workers(now, detected, repaired, self.layout.members(fault.scope, event.target),
+                                use_spares=self.policy.mode == 'local_spare' and fault.scope != 'job')
+        ready = {}
+        for worker in workers:
+            ready[worker.unit] = max(ready.get(worker.unit, 0), worker.available)
         if not ready:
             return {**record, 'effect': 'standby_only'}
         newly_out = ready.keys() - self.units.keys()
-        rebuild = (self.policy.rebuild_s + self.policy.restore_s) * self.scale
+        global_restart = (self.policy.mode != 'replica_isolation' or self.global_restart
+                          or len(self.units) + len(newly_out) == len(self.layout.tokens_by_unit))
+        restore_s = self.policy.restore_s
+        if global_restart and self.host_checkpoint:
+            restore_s = self.host_checkpoint.transfer_s(len(self.layout.unit_of_slot))
+        rebuild = (self.policy.rebuild_s + restore_s) * self.scale
         for unit, at in ready.items():
             self.units[unit] = max(self.units.get(unit, 0), at + rebuild)
-        global_restart = (self.policy.mode != 'replica_isolation' or self.global_restart
-                          or len(self.units) == len(self.layout.tokens_by_unit))
         if global_restart:
             self.global_restart = True
             self.barrier = max(self.barrier, *self.units.values())
@@ -293,8 +392,14 @@ class Recovery:
 
 def simulate_trial(campaign, policy, layout, target, step_time, events, *, recovery_factor=1.0):
     """Replay one installed-fleet trace; repairs and faults continue during job stalls."""
-    recovery = Recovery(layout, policy, recovery_factor)
-    work = Progress(target, campaign.checkpoint_interval_steps, campaign.checkpoint_write_s)
+    campaign.check_policy(policy)
+    host = campaign.host_checkpoint
+    recovery = Recovery(layout, policy, recovery_factor, host)
+    active = len(layout.unit_of_slot)
+    write_s = host.transfer_s(active, write=True) if host else campaign.checkpoint_write_s
+    shards_by_unit = (Counter(layout.unit_of_slot)
+                      if host and policy.mode == 'replica_isolation' and not policy.wait_for_full_batch else None)
+    work = Progress(target, campaign.checkpoint_interval_steps, write_s)
     healthy_width = sum(layout.tokens_by_unit)
     healthy_step_s = step_time(())
     now = stalled = degraded = 0.0
@@ -336,6 +441,9 @@ def simulate_trial(campaign, policy, layout, target, step_time, events, *, recov
         width = healthy_width - sum(layout.tokens_by_unit[u] for u in recovery.units)
         duration = step_time(tuple(sorted(recovery.links)))
         first_width = work.partial_width if work.partial else width
+        if shards_by_unit is not None:
+            writers = active - sum(shards_by_unit[u] for u in recovery.units)
+            work.write_s = host.transfer_s(writers, write=True)
         end, first_commit, first_start = work.advance(now, stop, duration, width)
         if recovery.units or recovery.links:
             degraded += end - now
@@ -349,21 +457,26 @@ def simulate_trial(campaign, policy, layout, target, step_time, events, *, recov
                 row['first_commit_tokens'] = first_width
             wait_commit.clear()
         now = end
-    active = len(layout.unit_of_slot)
     recovery.refresh(now)
     if not recovery.units and not recovery.links and recovery.barrier <= now:
         for incident in wait_full:
             incident['full_capacity_at_s'] = now
+    recovery_cutoff = now if recovery.checkpoint_lost_at is None else recovery.checkpoint_lost_at
     for incident in records:
-        for observed, due in (('detected_at_s', 'detection_due_s'), ('physical_repaired_at_s', 'physical_repair_due_s')):
-            incident[observed] = incident[due] if incident[due] <= now else None
+        for observed, due in (('detected_at_s', 'detection_due_s'), ('physical_repaired_at_s', 'physical_repair_due_s'),
+                              ('workers_available_at_s', 'workers_available_due_s'), ('process_ready_at_s', 'process_ready_due_s'),
+                              ('communication_ready_at_s', 'communication_ready_due_s'), ('state_loaded_at_s', 'state_loaded_due_s')):
+            if due in incident:
+                cutoff = now if observed in ('detected_at_s', 'physical_repaired_at_s') else recovery_cutoff
+                incident[observed] = incident[due] if incident[due] <= cutoff else None
     ideal_s = work.tokens * healthy_step_s / healthy_width
     idle_spare_hours = (layout.installed - active) * now / 3600
     reserved_hours = layout.installed // layout.su_size * layout.spares_per_su * now / 3600
     active_loss_hours = active * (now - ideal_s) / 3600
     if active_loss_hours < 0 and isclose(now, ideal_s, rel_tol=1e-14):
         active_loss_hours = 0.0
-    row = {'completed': work.tokens == target, 'wall_s': now, 'net_tokens': work.tokens,
+    row = {'completed': work.tokens == target, 'unrecoverable': recovery.checkpoint_lost_at is not None,
+           'wall_s': now, 'net_tokens': work.tokens,
            'net_tokens_s': work.tokens / now, 'effective_training_fraction': ideal_s / now,
            'lost_card_hours': idle_spare_hours + active_loss_hours, 'reserved_card_hours': reserved_hours,
            'unassigned_card_hours': idle_spare_hours - reserved_hours,
@@ -388,9 +501,10 @@ def trace_digest(events):
 
 
 def summarize(trials):
-    """Nearest-rank quantiles. Censored completions sort beyond the observation horizon."""
+    """Censored and unrecoverable trials sort beyond all observed completions."""
     result = {'trials': len(trials), 'completed': sum(r['completed'] for r in trials)}
-    result['censored'] = result['trials'] - result['completed']
+    result['unrecoverable'] = sum(r.get('unrecoverable', False) for r in trials)
+    result['censored'] = result['trials'] - result['completed'] - result['unrecoverable']
     for key in ('wall_s', 'net_tokens_s', 'effective_training_fraction', 'lost_card_hours', 'rollback_tokens',
                 'global_stall_s', 'checkpoint_write_s'):
         values = sorted(r[key] for r in trials if key != 'wall_s' or r['completed'])

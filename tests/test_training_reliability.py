@@ -4,7 +4,7 @@ from pathlib import Path
 import pytest
 
 from supernode_sim.analysis import run
-from supernode_sim.config import Config, FaultCampaign, TrainingRecovery, load_config
+from supernode_sim.config import Config, FaultCampaign, PretrainReliability, TrainingRecovery, load_config
 from supernode_sim.reliability import Placement, fault_trace, simulate_trial, summarize
 from supernode_sim.training_reliability import run_study
 
@@ -173,3 +173,137 @@ def test_native_rank_placement_and_shared_fsdp_state():
     data['execution']['fsdp'] = 2
     case = run(Config.model_validate(data))['training_reliability']['cases'][0]
     assert case['recovery_units'] == 1 and case['first_trial_incidents'][0]['effect'] == 'global_restart'
+
+
+# Four 10-byte rank shards, 2 s for a complete save, 1 s per rank for a shared-bus restore.
+HOST = dict(weight_shard_bytes=8, other_state_shard_bytes=2, d2h_Bps=10, h2d_Bps=10,
+            aggregate_d2h_Bps=20, aggregate_h2d_Bps=10)
+
+
+@pytest.mark.parametrize(('at', 'interrupted', 'wall'), [(10, None, 36), (15, 2, 41)])
+def test_step_retry_rewinds_only_the_in_flight_step(at, interrupted, wall):
+    row, (event,) = replay([{'at_s': at, 'fault': 'ecc'}], target=12,
+                           faults={'ecc': dict(scope='card', detect_s=1, repair_s=2)},
+                           policy=dict(mode='tiered', actions={'ecc': dict(kind='step_retry', rollback_s=3)}))
+    assert event['interrupted_step'] == interrupted and event['resume_step'] == 1
+    assert event['rollback_tokens'] == event['restarted_ranks'] == event['host_restore_bytes'] == 0
+    assert event['first_commit_at_s'] == at + 6 + 10
+    assert row['global_stall_s'] == 6 and row['wall_s'] == wall
+    assert row['discarded_partial_token_equivalent'] == (2 if interrupted else 0)
+
+
+@pytest.mark.parametrize(('at', 'resume', 'readers'), [(11, 0, 4), (12, 1, 1)])
+def test_step_retry_from_host_selects_only_a_complete_generation(at, resume, readers):
+    row, (event,) = replay([{'at_s': at, 'fault': 'bad_state'}], target=12,
+                           faults={'bad_state': dict(scope='card', repair_s=0)},
+                           policy=dict(mode='tiered', actions={'bad_state': dict(kind='step_retry', state_source='host_memory')}),
+                           checkpoint_interval_steps=1, host_checkpoint=HOST)
+    assert event['resume_step'] == resume and event['restarted_ranks'] == 0
+    assert event['host_restore_bytes'] == readers * 10
+    assert event['phase_durations_s']['host_load'] == readers
+    assert event['first_commit_at_s'] == at + readers + 10
+    assert row['rollback_tokens'] == 4 * (1 - resume)
+
+
+def test_paired_tiered_study_accounts_for_replacement_standby_and_global_restart():
+    replace, standby = run_study(EXAMPLES / 'training_reliability_tiered.yaml')['cases']
+    assert replace['trials'][0]['trace_sha256'] == standby['trials'][0]['trace_sha256']
+    for case, started, reconnect in ((replace, 1, 51), (standby, 0, 7)):
+        assert case['summary']['completed'] == 1
+        storage = case['checkpoint_profile']
+        assert storage['storage'] == 'host_memory' and storage['shards'] == 8192
+        assert storage['full_write_s'] == 1 and storage['full_load_s'] == 2
+        step, rank, job = case['first_trial_incidents']
+        assert step['first_commit_at_s'] - step['at_s'] == 27
+        assert rank['swapped_ranks'] == rank['host_restore_ranks'] == 1
+        assert rank['restarted_ranks'] == started and rank['phase_durations_s']['rebuild'] == reconnect
+        assert rank['first_commit_at_s'] < rank['physical_repaired_at_s']
+        assert job['restarted_ranks'] == job['host_restore_ranks'] == storage['shards']
+        assert job['host_restore_bytes'] == storage['snapshot_bytes']
+        assert job['first_commit_at_s'] - job['at_s'] == pytest.approx(288 + 121.2 + 108 + 65.4 + 2 + 20)
+        for event in (step, rank, job):
+            assert sum(event['phase_durations_s'].values()) == pytest.approx(event['state_loaded_at_s'] - event['at_s'])
+    assert replace['trials'][0]['global_stall_s'] - standby['trials'][0]['global_stall_s'] == pytest.approx(110)
+
+
+def test_standby_common_mode_outage_falls_back_to_a_fresh_process():
+    layout = Placement(4, 4, 2, 1, (0, 0, 0), (3,))
+    row, (event,) = replay([{'at_s': 5, 'fault': 'host', 'target': 1}], layout=layout,
+                           faults={'host': dict(scope='host', repair_s=20)},
+                           policy=dict(mode='tiered', spares_per_su=1, swap_s=1, actions={
+                               'host': dict(kind='process_restart', replacement='hot_standby',
+                                            restart_s=4, rebuild_s=9, standby_rebuild_s=2)}), host_checkpoint=HOST)
+    assert row['spare_misses'] == 1 and row['spare_swaps'] == 0
+    assert event['workers_available_at_s'] == 25 and event['process_ready_at_s'] == 29
+    assert event['communication_ready_at_s'] == 38 and event['first_commit_at_s'] == 49
+
+
+def test_returned_standby_finishes_background_setup_before_reuse():
+    layout = Placement(4, 4, 2, 1, (0, 0, 0), (3,))
+    row, events = replay([{'at_s': t, 'fault': 'card', 'target': card, 'repair_s': repair}
+                          for t, card, repair in [(1, 0, 2), (10, 1, 20), (45, 3, 20)]],
+                         layout=layout, host_checkpoint=HOST,
+                         policy=dict(mode='tiered', spares_per_su=1, swap_s=1, actions={
+                             'card': dict(kind='process_restart', replacement='hot_standby',
+                                          restart_s=5, rebuild_s=8, standby_rebuild_s=2)}))
+    # Card 0 is physically back at 3 s. Launch plus advance link setup run until 14 s.
+    assert [e['swapped_ranks'] for e in events] == [1, 0, 1]
+    assert [e['restarted_ranks'] for e in events] == [0, 1, 0]
+    assert row['spare_misses'] == 1
+
+
+@pytest.mark.parametrize(('fixed_batch', 'write_total', 'first_commit'), [(False, 2, 22), (True, 3, 48)])
+def test_interrupted_host_save_retries_with_ranks_available_on_resume(fixed_batch, write_total, first_commit):
+    row, (event,) = replay([{'at_s': 11, 'fault': 'card', 'repair_s': 25}], target=6,
+                           policy=dict(mode='replica_isolation', wait_for_full_batch=fixed_batch),
+                           host_checkpoint=HOST, checkpoint_interval_steps=1)
+    assert row['checkpoint_write_s'] == write_total and row['rollback_tokens'] == 0
+    assert event['first_commit_at_s'] == first_commit
+
+
+def test_checkpoint_loss_is_terminal_and_cancels_pending_recovery_milestones():
+    row, (crash, power, later) = replay(
+        [{'at_s': 25, 'fault': 'crash'}, {'at_s': 26, 'fault': 'power'}, {'at_s': 70, 'fault': 'crash'}],
+        faults={'crash': dict(scope='card', repair_s=5), 'power': dict(scope='job', repair_s=30, destroys_host_checkpoint=True)},
+        policy=dict(mode='tiered', actions={'crash': dict(kind='process_restart', restart_s=10, rebuild_s=3),
+                                           'power': dict(kind='global_maintenance', maintenance_s=1, restart_s=1, rebuild_s=1)}),
+        checkpoint_interval_steps=2, host_checkpoint=HOST)
+    assert row['durable_checkpoints'] == 1 and row['durable_tokens'] == row['net_tokens'] == 0
+    assert power['effect'] == 'host_checkpoint_lost' and power['rollback_tokens'] == 8
+    assert crash['physical_repaired_at_s'] == 30 and crash['process_ready_at_s'] is None
+    assert later['effect'] == 'job_unrecoverable' and later['first_commit_at_s'] is None
+    assert row['wall_s'] == 100 and row['global_stall_s'] == 75
+    summary = summarize([row])
+    assert summary['unrecoverable'] == 1 and summary['censored'] == 0 and summary['wall_s_p50'] is None
+
+
+def test_native_tiered_restart_uses_routed_steps_and_serializes_overlapping_recovery():
+    data = load_config(EXAMPLES / 'training_reliability_atlas950.yaml').model_dump()
+    campaign = data['workload']['training']['pretrain']['reliability']
+    campaign.pop('checkpoint_write_s')
+    campaign.update(host_checkpoint=HOST, policy=dict(mode='tiered', actions={
+        'card_loss': dict(kind='process_restart', restart_s=3, rebuild_s=2)}),
+        trace=[{'at_s': 0, 'fault': 'protected_port', 'repair_s': 20}, {'at_s': 0, 'fault': 'card_loss'},
+               {'at_s': 1, 'fault': 'card_loss', 'target': 2}])
+    case = run(Config.model_validate(data))['training_reliability']['cases'][0]
+    first, second = [e for e in case['first_trial_incidents'] if e['effect'] == 'process_restart']
+    assert case['degraded_step_profiles'] and first['state_loaded_at_s'] == 6.5
+    assert second['phase_durations_s']['control_wait'] == pytest.approx(6.5 - 1.1)
+    assert second['state_loaded_at_s'] == 12.5
+    assert first['first_commit_at_s'] == pytest.approx(12.5 + case['degraded_step_profiles'][0]['step_time_s'])
+    assert case['checkpoint_profile']['full_load_s'] == 4
+
+
+@pytest.mark.parametrize('update', [
+    {'host_checkpoint': None}, {'checkpoint_write_s': 1},
+    {'policy': dict(mode='tiered', actions={'typo': dict(kind='step_retry')})},
+    {'policy': dict(mode='tiered', actions={'f': dict(kind='step_retry', state_source='host_memory')})},
+    {'policy': dict(mode='tiered', actions={'f': dict(kind='process_restart', replacement='hot_standby', restart_s=1, rebuild_s=2)})},
+    {'faults': {'f': dict(scope='job', repair_s=0)}},
+])
+def test_invalid_tiered_policies_fail_at_config_validation(update):
+    config = dict(horizon_s=100, faults={'f': dict(scope='card', repair_s=0)},
+                  checkpoint_interval_steps=2, host_checkpoint=HOST,
+                  policy=dict(mode='tiered', actions={'f': dict(kind='process_restart', restart_s=1, rebuild_s=2)}))
+    with pytest.raises(ValueError):
+        PretrainReliability.model_validate({**config, **update})

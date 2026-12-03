@@ -623,15 +623,18 @@ class TrainingDataSpec(Spec):
 
 
 class TrainingFault(Spec):
-    scope: Literal['card', 'host', 'su', 'link']
+    scope: Literal['card', 'host', 'su', 'link', 'job']
     rate_per_unit_hour: float = Field(default=0, ge=0)
     detect_s: float = Field(default=0, ge=0)
     repair_s: float = Field(ge=0, description='Time from detection to physical repair.')
+    destroys_host_checkpoint: bool = Field(default=False, description='Job-wide reset also erases the last complete host-memory copy.')
     resources: list[str] = Field(default_factory=list)
     bandwidth_fraction: float | None = Field(default=None, gt=0, lt=1)
 
     @model_validator(mode='after')
     def link_parameters(self):
+        if self.destroys_host_checkpoint and self.scope != 'job':
+            raise ValueError('Use a job-wide fault for simultaneous loss of training state and all host checkpoint copies')
         if self.scope == 'link':
             if self.bandwidth_fraction is None or not self.resources:
                 raise ValueError('A link fault needs bandwidth_fraction and affected bandwidth resource IDs')
@@ -645,13 +648,67 @@ class TrainingFault(Spec):
 class TrainingFaultEvent(Spec):
     at_s: float = Field(ge=0)
     fault: str = Field(min_length=1)
-    target: StrictInt = Field(default=0, ge=0, description='Installed physical card, host or SU index; 0 for a named link group.')
+    target: StrictInt = Field(default=0, ge=0, description='Installed card, host or SU index. A named link group or the job has index 0.')
     detect_s: float | None = Field(default=None, ge=0)
     repair_s: float | None = Field(default=None, ge=0)
 
 
+class StepRetry(Spec):
+    kind: Literal['step_retry']
+    rollback_s: float = Field(default=0, ge=0, description='Quiesce and rewind overhead, excluding useful step execution.')
+    state_source: Literal['resident', 'host_memory'] = 'resident'
+
+
+class ProcessRestart(Spec):
+    kind: Literal['process_restart']
+    replacement: Literal['in_place', 'hot_replace', 'hot_standby'] = 'in_place'
+    restart_s: float = Field(ge=0, description='Exposed launch and warmup of a fresh process.')
+    rebuild_s: float = Field(ge=0, description='Communicator setup with a freshly started rank.')
+    standby_rebuild_s: float | None = Field(default=None, ge=0, description='Exposed reconnect with preinitialized ranks.')
+
+    @model_validator(mode='after')
+    def standby_timing(self):
+        if self.standby_rebuild_s is not None and self.replacement != 'hot_standby':
+            raise ValueError('standby_rebuild_s applies only to hot_standby')
+        return self
+
+
+class GlobalMaintenance(Spec):
+    kind: Literal['global_maintenance']
+    maintenance_s: float = Field(ge=0, description='Additional stop-time inspection or servicing after physical repair.')
+    reschedule_s: float = Field(default=0, ge=0, description='Job cleanup, allocation and rescheduling.')
+    restart_s: float = Field(ge=0, description='Exposed launch and warmup of the whole worker group.')
+    rebuild_s: float = Field(ge=0, description='Full communicator setup.')
+
+
+RecoveryAction = Annotated[StepRetry | ProcessRestart | GlobalMaintenance, Field(discriminator='kind')]
+
+
+class HostCheckpoint(Spec):
+    """Uniform shards in surviving host DRAM. Rates include contention on the actual copy path."""
+    weight_shard_bytes: StrictInt = Field(gt=0)
+    other_state_shard_bytes: StrictInt = Field(default=0, ge=0)
+    d2h_Bps: float = Field(gt=0)
+    h2d_Bps: float = Field(gt=0)
+    aggregate_d2h_Bps: float | None = Field(default=None, gt=0)
+    aggregate_h2d_Bps: float | None = Field(default=None, gt=0)
+
+    @property
+    def shard_bytes(self):
+        return self.weight_shard_bytes + self.other_state_shard_bytes
+
+    def transfer_s(self, ranks, *, write=False):
+        if not ranks:
+            return 0.0
+        per_rank, shared = ((self.d2h_Bps, self.aggregate_d2h_Bps) if write
+                            else (self.h2d_Bps, self.aggregate_h2d_Bps))
+        single_s = self.shard_bytes / per_rank
+        return max(single_s, ranks * self.shard_bytes / shared) if shared is not None else single_s
+
+
 class TrainingRecovery(Spec):
-    mode: Literal['global_restart', 'local_spare', 'replica_isolation'] = 'global_restart'
+    mode: Literal['global_restart', 'local_spare', 'replica_isolation', 'tiered'] = 'global_restart'
+    actions: dict[str, RecoveryAction] = Field(default_factory=dict, description='Tiered recovery action by fault name.')
     wait_for_full_batch: bool = False
     spares_per_su: StrictInt = Field(default=0, ge=0)
     swap_s: float = Field(default=0, ge=0)
@@ -661,6 +718,15 @@ class TrainingRecovery(Spec):
 
     @model_validator(mode='after')
     def applicable(self):
+        if self.mode == 'tiered':
+            if self.wait_for_full_batch or self.isolate_s or self.rebuild_s or self.restore_s:
+                raise ValueError('tiered uses per-action timings and synchronous full-batch training')
+            uses_spares = any(isinstance(a, ProcessRestart) and a.replacement != 'in_place' for a in self.actions.values())
+            if (uses_spares or self.swap_s) and not self.spares_per_su:
+                raise ValueError('Hot replacement and swap_s require spares_per_su')
+            return self
+        if self.actions:
+            raise ValueError('Per-fault actions require tiered recovery')
         if (self.mode == 'local_spare') != bool(self.spares_per_su):
             raise ValueError('local_spare requires a positive spares_per_su reserved within each SU')
         if self.swap_s and self.mode != 'local_spare':
@@ -678,21 +744,52 @@ class FaultCampaign(Spec):
     trials: StrictInt = Field(default=1, ge=1)
     checkpoint_interval_steps: StrictInt | None = Field(default=None, ge=1)
     checkpoint_write_s: float = Field(default=0, ge=0)
+    host_checkpoint: HostCheckpoint | None = None
     faults: dict[str, TrainingFault] = Field(default_factory=dict)
     trace: list[TrainingFaultEvent] = Field(default_factory=list)
 
     @model_validator(mode='after')
     def check_trace(self):
+        if self.host_checkpoint and self.checkpoint_write_s:
+            raise ValueError('Choose either host_checkpoint or checkpoint_write_s for D2H timing')
+        if self.host_checkpoint is None and any(f.destroys_host_checkpoint for f in self.faults.values()):
+            raise ValueError('destruction of host checkpoints requires host_checkpoint')
         if self.checkpoint_write_s and self.checkpoint_interval_steps is None:
             raise ValueError('checkpoint_write_s requires checkpoint_interval_steps')
         for event in self.trace:
             if event.fault not in self.faults or event.at_s > self.horizon_s:
                 raise ValueError(f'Unknown fault or event outside horizon: {event}')
+            if event.target and self.faults[event.fault].scope in ('job', 'link'):
+                raise ValueError('A job or named link group has only target 0')
         return self
+
+    def check_policy(self, policy):
+        if self.host_checkpoint and policy.restore_s and policy.mode != 'replica_isolation':
+            raise ValueError('Choose either host_checkpoint or restore_s for checkpoint loading time')
+        if policy.mode != 'tiered':
+            return
+        hard_faults = {name for name, fault in self.faults.items() if fault.scope != 'link'}
+        if hard_faults != policy.actions.keys():
+            raise ValueError(f'tiered actions must cover exactly the non-link faults {sorted(hard_faults)}')
+        for name, action in policy.actions.items():
+            if self.faults[name].scope == 'job' and not isinstance(action, GlobalMaintenance):
+                raise ValueError('A job-wide interruption requires global_maintenance')
+            if isinstance(action, StepRetry):
+                if action.state_source == 'resident':
+                    continue
+                if self.checkpoint_interval_steps != 1:
+                    raise ValueError('Step retry from host_memory requires checkpoint_interval_steps: 1')
+            if self.host_checkpoint is None:
+                raise ValueError(f'{name} requires a host_checkpoint for state restoration')
 
 
 class PretrainReliability(FaultCampaign):
     policy: TrainingRecovery = Field(default_factory=TrainingRecovery)
+
+    @model_validator(mode='after')
+    def recovery_actions(self):
+        self.check_policy(self.policy)
+        return self
 
 
 class PretrainingSpec(Spec):

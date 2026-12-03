@@ -50,9 +50,11 @@ class ReliabilityStudy(FaultCampaign):
     sources: dict[str, Source] = Field(default_factory=dict)
 
     @model_validator(mode='after')
-    def link_timing(self):
+    def validate_policies(self):
         if any(f.scope == 'link' for f in self.faults.values()):
             raise ValueError('Link faults need routed bandwidth resources. Use pretrain.reliability in a native training config.')
+        for policy in self.policies.values():
+            self.check_policy(policy)
         return self
 
 
@@ -67,7 +69,10 @@ def _case(campaign, policy, layout, target, step_time, variant):
         if index == 0:
             sample = records
         for record in records:
-            for key in ('detected_at_s', 'first_commit_at_s', 'full_capacity_at_s', 'full_throughput_at_s', 'physical_repaired_at_s'):
+            for key in ('detected_at_s', 'workers_available_at_s', 'process_ready_at_s', 'communication_ready_at_s',
+                        'state_loaded_at_s', 'first_commit_at_s', 'full_capacity_at_s', 'full_throughput_at_s', 'physical_repaired_at_s'):
+                if key not in record:
+                    continue
                 if record['effect'] == 'standby_only' and key not in ('detected_at_s', 'physical_repaired_at_s'):
                     continue
                 at = record[key]
@@ -96,12 +101,23 @@ def _case(campaign, policy, layout, target, step_time, variant):
     exposure_hours = sum(row['wall_s'] for row in trials) / 3600
     summary['observed_physical_events_per_hour'] = sum(row['faults_observed'] for row in trials) / exposure_hours
     summary['observed_global_stall_episodes_per_hour'] = sum(row['global_stall_episodes'] for row in trials) / exposure_hours
-    return {'installed_cards': layout.installed, 'active_cards': len(layout.unit_of_slot),
+    active = len(layout.unit_of_slot)
+    case = {'installed_cards': layout.installed, 'active_cards': active,
             'installed_su_size': layout.su_size, 'recovery_units': len(layout.tokens_by_unit),
             'target_tokens': target, 'healthy_step_s': step_time(()), 'healthy_tokens_per_step': width,
             'healthy_duration_s': ((target + width - 1) // width) * step_time(()),
             'policy': policy.model_dump(), 'stochastic_fault_rates': rates, 'summary': summary, 'trials': trials,
             'first_trial_incidents': sample, 'recovery_latency_by_fault': by_fault}
+    host = campaign.host_checkpoint
+    if host:
+        case['checkpoint_profile'] = {
+            'storage': 'host_memory', **host.model_dump(exclude_none=True),
+            'shards': active, 'snapshot_bytes': active * host.shard_bytes,
+            'full_write_s': host.transfer_s(active, write=True),
+            'one_rank_load_s': host.transfer_s(1) * variant.recovery_time_factor,
+            'full_load_s': host.transfer_s(active) * variant.recovery_time_factor,
+        }
+    return case
 
 
 def _native_placement(config, graph, policy, step_tokens):

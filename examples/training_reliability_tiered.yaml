@@ -1,0 +1,75 @@
+# A paired sensitivity study. Transfer rates are decimal B/s and durations are seconds.
+target_tokens: 67108864
+horizon_s: 2400
+checkpoint_interval_steps: 2
+host_checkpoint:
+  weight_shard_bytes: 2000000000
+  other_state_shard_bytes: 6000000000
+  d2h_Bps: 22554800000
+  h2d_Bps: 22865700000
+  aggregate_d2h_Bps: 65536000000000
+  aggregate_h2d_Bps: 32768000000000
+clusters:
+  training_8k:
+    installed_cards: 8320
+    su_size: 520
+    cards_per_host: 8
+    cards_per_replica: 8
+    tokens_per_replica_step: 1024
+    step_time_s: 20
+    source: {status: assumed, description: 'Synthetic workload with 8192 training ranks and 128 reserved cards. FT-HSDP reports typical 20 s steps on its 98k H100 job.', uri: 'https://arxiv.org/html/2602.00277v1'}
+faults:
+  transient_device_error: {scope: card, detect_s: 2, repair_s: 4}
+  lost_device: {scope: card, detect_s: 10, repair_s: 600}
+  scheduled_maintenance: {scope: job, detect_s: 0, repair_s: 0}
+trace:
+  - {at_s: 25, fault: transient_device_error, target: 2}
+  - {at_s: 100, fault: lost_device, target: 8}
+  - {at_s: 430, fault: scheduled_maintenance}
+policies:
+  hot_replacement: &base
+    mode: tiered
+    spares_per_su: 8
+    swap_s: 2
+    actions: &actions
+      transient_device_error: {kind: step_retry, state_source: resident, rollback_s: 1}
+      lost_device: &replace {kind: process_restart, replacement: hot_replace, restart_s: 66, rebuild_s: 51}
+      scheduled_maintenance: {kind: global_maintenance, maintenance_s: 288, reschedule_s: 121.2, restart_s: 108, rebuild_s: 65.4}
+  hot_standby:
+    <<: *base
+    actions:
+      <<: *actions
+      lost_device: {<<: *replace, replacement: hot_standby, standby_rebuild_s: 7}
+sources:
+  step_retry:
+    status: public
+    description: 'MindCluster 7.0.RC1 describes retry from the previous step boundary with surviving processes and communicators for eligible faults.'
+    uri: https://www.hiascend.com/document/detail/zh/mindcluster/70rc1/clustersched/dlug/dl_resume_027.html
+  step_timing:
+    status: assumed
+    description: '2 s detection, 4 s clearance and 1 s rewind are sensitivity inputs. The MindCluster 3B example reports device discovery <5 s and handling <30 s under its own conditions.'
+    uri: https://www.hiascend.com/document/detail/zh/mindcluster/70rc1/clustersched/dlug/dl_resume_104.html
+  lost_device_detection:
+    status: public
+    description: 'ByteRobust Table 3 reports 10 s for GPU Lost with inspection in its production environment.'
+    uri: https://arxiv.org/html/2509.16293v1
+  replacement:
+    status: assumed
+    description: 'TrainMover Fig. 15, GPT-5.12T MoE, reports 51 s full vs 7 s incremental CCL and about 30% warmup in a 221 s baseline. We adopt 66 s as a fresh-process startup proxy. The 2 s handoff and 600 s physical repair are scenario inputs.'
+    uri: https://arxiv.org/html/2412.12636v3
+  maintenance_inspection:
+    status: assumed
+    description: 'Illustrative planned fabric check with the job stopped. ByteRobust Table 6 reports 288 s for selective InfiniBand stress testing. We charge this time to network inspection.'
+    uri: https://arxiv.org/html/2509.16293v1
+  global_relaunch:
+    status: public
+    description: 'TrainMover Table 1, 8192 GPUs. Stop/cleanup + rescheduling = (0.52+1.50) min, cold warmup = 1.80 min, NCCL = 1.09 min. Host-memory reload replaces its remote checkpoint stage.'
+    uri: https://arxiv.org/html/2412.12636v3
+  host_link:
+    status: public
+    description: 'HGX A100 guide, one A100-SXM4-40GB, 33554432-byte pinned copy. D2H 22554.8 MB/s and H2D 22865.7 MB/s.'
+    uri: https://docs.nvidia.com/datacenter/tesla/hgx-software-guide/index.html
+  host_checkpoint:
+    status: assumed
+    description: '2 GB weights and 6 GB matching optimizer/master state per rank. Effective shared bandwidth and shard sizes are synthetic. A complete committed copy and matching RNG/data cursor survive on host DRAM outside the affected domain, including job maintenance. Gemini motivates peer-host placement.'
+    uri: https://www.amazon.science/publications/gemini-fast-failure-recovery-in-distributed-training-with-in-memory-checkpoints

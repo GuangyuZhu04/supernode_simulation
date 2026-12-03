@@ -371,6 +371,8 @@ def training_task_markdown(result: dict) -> list[str]:
                           f"| {r['completed']}/{r['trials']} | {_number(r['wall_s_p50'])} | {_number(r['wall_s_p95'])} | "
                           f"{_number(r['net_tokens_s_p50'])} | {_number(r['rollback_tokens_p50'])} | {_number(r['lost_card_hours_p50'])} |",
                           '', '超过观测窗口的工期分位显示为缺失。首条轨迹的事件时刻、各故障的恢复分位与损失卡时见 [故障仿真结果](training_reliability.json)。']
+                if r.get('unrecoverable'):
+                    lines += ['', f"有 {r['unrecoverable']} 次试验在全局停机时丢失了全部 Host 内存检查点，无法恢复。"]
     else:
         lines += ['', '没有完整可行执行，阶段时间和吞吐不可用；上表仅为计划工作量。']
     lines += ['', '各角色的逻辑状态容量见 model_metadata.training_task.role_logical_memory_bytes；张量 metadata.training_role 区分 actor/reference/reward/critic。']
