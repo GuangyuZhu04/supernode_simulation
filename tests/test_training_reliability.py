@@ -93,6 +93,80 @@ def test_fixed_batch_isolation_retains_state_and_waits_for_complete_replicas():
     assert early['first_commit_at_s'] == 35 and early['first_commit_tokens'] == 2
 
 
+@pytest.mark.parametrize(('batch_policy', 'first', 'full_start', 'net', 'degraded_work'), [
+    ('wait_for_all', 33, 23, 192, None),
+    ('fixed_reshuffle', 11.25, 33.75, 384, (96, 9, 3, 33.75)),
+    ('shrink', 10, 30, 456, (88, 8, 3, 30)),
+])
+def test_hsdp_batch_policies_rejoin_only_at_a_step_boundary(batch_policy, first, full_start, net, degraded_work):
+    layout = Placement(12, 4, 2, 0, tuple(range(12)), (8,) * 12)
+    row, (event,) = replay([{'at_s': 0, 'fault': 'card', 'repair_s': 23}], layout=layout, horizon=52,
+                           policy=dict(mode='replica_isolation', batch_policy=batch_policy, microbatches_per_replica_step=8))
+    assert event['full_capacity_at_s'] == 23 and event['full_throughput_at_s'] == full_start
+    assert event['training_runnable_at_s'] == event['interruption_stall_s'] == (23 if batch_policy == 'wait_for_all' else 0)
+    assert event['first_commit_at_s'] == first and event['first_commit_tokens'] == (88 if batch_policy == 'shrink' else 96)
+    profiles = {p['active_replicas']: p for p in row['replica_step_profiles']}
+    assert sum(p['retained_tokens'] for p in profiles.values()) == row['net_tokens'] == net
+    assert row['net_tokens_s'] == net / 52
+    assert sum(p['execution_s'] for p in profiles.values()) + row['global_stall_s'] == 52
+    if degraded_work:
+        degraded = profiles[11]
+        assert (degraded['global_microbatches_per_step'], degraded['max_microbatches_per_replica_step'],
+                degraded['committed_steps'], degraded['execution_s']) == degraded_work
+    else:
+        assert set(profiles) == {12}
+
+
+def test_fixed_reshuffle_charges_only_redistributable_work_and_per_step_overhead():
+    layout = Placement(12, 4, 2, 0, tuple(range(12)), (8,) * 12)
+    campaign = FaultCampaign(horizon_s=26, faults={
+        'card': dict(scope='card', repair_s=50),
+        'link': dict(scope='link', repair_s=50, resources=['nic'], bandwidth_fraction=0.5)},
+        trace=[dict(at_s=0, fault='card'), dict(at_s=0, fault='link')])
+    policy = TrainingRecovery(mode='replica_isolation', batch_policy='fixed_reshuffle', microbatches_per_replica_step=8,
+                              redistributable_step_fraction=0.4, reshuffle_overhead_s=0.7)
+    row, incidents = simulate_trial(campaign, policy, layout, 4000, lambda links: 20 if links else 10,
+                                    fault_trace(campaign, layout, 0))
+    assert all(e['first_commit_at_s'] == pytest.approx(21.2) for e in incidents)
+    assert row['net_tokens'] == 96 and row['replica_step_profiles'][0]['execution_s'] == 26
+
+
+@pytest.mark.parametrize(('second_target', 'first_commit', 'partial_lost'), [(0, 11.25, False), (1, 18.25, True)])
+def test_fault_during_rejoin_interrupts_only_participating_replicas(second_target, first_commit, partial_lost):
+    layout = Placement(12, 4, 2, 0, tuple(range(12)), (8,) * 12)
+    policy = dict(mode='replica_isolation', batch_policy='fixed_reshuffle', microbatches_per_replica_step=8)
+    row, incidents = replay([dict(at_s=0, fault='card'), dict(at_s=7, fault='card', target=second_target, repair_s=20)],
+                            layout=layout, horizon=40, policy=policy)
+    assert all(e['first_commit_at_s'] == first_commit for e in incidents)
+    assert (row['discarded_partial_token_equivalent'] > 0) == partial_lost
+
+
+def test_reshuffle_profiles_track_rollback_checkpoint_time_and_partial_final_budget():
+    layout = Placement(2, 2, 1, 0, (0, 1), (8, 8))
+    row, events = replay([dict(at_s=25, fault='card', repair_s=50), dict(at_s=65, fault='card', target=1)],
+                         layout=layout, policy=dict(mode='replica_isolation', batch_policy='fixed_reshuffle',
+                                                    microbatches_per_replica_step=8),
+                         checkpoint_interval_steps=2, checkpoint_write_s=2, target=75, horizon=110)
+    assert events[1]['effect'] == 'global_restart' and row['wall_s'] == 107
+    assert row['rollback_tokens'] == 32 and row['net_tokens'] == 75
+    degraded, healthy = row['replica_step_profiles']
+    assert (degraded['committed_steps'], degraded['retained_tokens'], degraded['execution_s']) == (2, 0, 40)
+    assert (healthy['committed_steps'], healthy['retained_tokens'], healthy['execution_s']) == (5, 75, 53)
+    assert 40 + 53 + row['global_stall_s'] + row['checkpoint_write_s'] == 107
+
+
+@pytest.mark.parametrize('options', [
+    dict(mode='replica_isolation', batch_policy='fixed_reshuffle'),
+    dict(mode='replica_isolation', batch_policy='fixed_reshuffle', microbatches_per_replica_step=0),
+    dict(mode='replica_isolation', batch_policy='shrink', wait_for_full_batch=True),
+    dict(mode='global_restart', batch_policy='shrink'),
+    dict(mode='replica_isolation', batch_policy='shrink', reshuffle_overhead_s=1),
+])
+def test_invalid_replica_batch_policy_rejected(options):
+    with pytest.raises(ValueError):
+        TrainingRecovery(**options)
+
+
 def test_overlapping_degraded_links_keep_each_limit_until_its_own_repair():
     layout = Placement(4, 4, 2, 0, (0, 0, 1, 1), (2, 2))
     spec = FaultCampaign(horizon_s=65, faults={
@@ -103,6 +177,7 @@ def test_overlapping_degraded_links_keep_each_limit_until_its_own_repair():
                                  fault_trace(spec, layout, 0))
     assert a['full_capacity_at_s'] == b['full_capacity_at_s'] == 30
     assert a['first_commit_at_s'] == b['first_commit_at_s'] == 25
+    assert a['interruption_stall_s'] == b['interruption_stall_s'] == 0
     assert a['full_throughput_at_s'] == 37.5
     assert row['global_stall_s'] == 0 and row['degraded_window_s'] == 30
 
@@ -128,6 +203,7 @@ def test_trace_durations_override_the_cause_and_unobserved_milestones_stay_missi
     assert event['origin'] == 'trace' and event['detected_at_s'] == 9
     assert event['physical_repair_due_s'] == 49 and event['physical_repaired_at_s'] is None
     assert event['first_commit_at_s'] is None
+    assert event['training_runnable_at_s'] is None and event['interruption_stall_s'] is None
 
 
 def test_ft_hsdp_fixed_window():
@@ -136,6 +212,11 @@ def test_ft_hsdp_fixed_window():
     assert sync['trials'][0]['trace_sha256'] == local['trials'][0]['trace_sha256']
     assert sync['trials'][0]['global_stall_s'] == 600 and local['trials'][0]['global_stall_s'] == 180
     assert local['trials'][0]['degraded_window_s'] == 420
+    assert local['summary']['degraded_replica_committed_steps_total'] == 21
+    assert local['summary']['degraded_replica_execution_s_total'] == 420
+    assert local['summary']['degraded_replica_net_tokens_per_execution_s'] == pytest.approx(11 / 20)
+    assert sync['summary']['degraded_replica_net_tokens_per_execution_s'] is None
+    assert local['recovery_latency_by_fault']['unavailable']['training_runnable_at_s']['observed_p95_s'] == 180
     assert sync['summary']['effective_training_fraction_p50'] == pytest.approx(8 / 18)
     assert local['summary']['effective_training_fraction_p50'] == pytest.approx((8 + 7 * 11 / 12) / 18)
     assert local['summary']['wall_s_p50'] is None
@@ -173,6 +254,25 @@ def test_native_rank_placement_and_shared_fsdp_state():
     data['execution']['fsdp'] = 2
     case = run(Config.model_validate(data))['training_reliability']['cases'][0]
     assert case['recovery_units'] == 1 and case['first_trial_incidents'][0]['effect'] == 'global_restart'
+
+
+def test_native_compute_slowdown_preserves_progress_and_requires_flop_resources():
+    data = load_config(EXAMPLES / 'training_reliability_atlas950.yaml').model_dump()
+    campaign = data['workload']['training']['pretrain']['reliability']
+    slow = dict(scope='compute', capacity_fraction=0.01, resources=['npu0.compute'], repair_s=0.1)
+    campaign.update(faults={'slow': slow}, trace=[dict(at_s=0, fault='slow')],
+                    policy={'mode': 'tiered', 'actions': {}})
+    case = run(data)['training_reliability']['cases'][0]
+    profile, = case['degraded_step_profiles']
+    event, = case['first_trial_incidents']
+    assert profile['resource_capacity_fractions'] == {'npu0.compute': 0.01}
+    assert profile['step_time_s'] > case['healthy_step_s']
+    assert event['effect'] == 'compute_degraded'
+    assert event['first_commit_at_s'] < event['physical_repaired_at_s']
+    assert case['trials'][0]['global_stall_s'] == case['trials'][0]['rollback_tokens'] == 0
+    slow['resources'] = ['cpu0.nic.tx']
+    with pytest.raises(ValueError, match='FLOP/s'):
+        run(data)
 
 
 # Four 10-byte rank shards, 2 s for a complete save, 1 s per rank for a shared-bus restore.

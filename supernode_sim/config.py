@@ -623,32 +623,46 @@ class TrainingDataSpec(Spec):
 
 
 class TrainingFault(Spec):
-    scope: Literal['card', 'host', 'su', 'link', 'job']
+    scope: Literal['card', 'host', 'su', 'link', 'compute', 'job']
+    behavior: Literal['standard', 'silent_corruption'] = 'standard'
     rate_per_unit_hour: float = Field(default=0, ge=0)
     detect_s: float = Field(default=0, ge=0)
     repair_s: float = Field(ge=0, description='Time from detection to physical repair.')
     destroys_host_checkpoint: bool = Field(default=False, description='Job-wide reset also erases the last complete host-memory copy.')
     resources: list[str] = Field(default_factory=list)
     bandwidth_fraction: float | None = Field(default=None, gt=0, lt=1)
+    capacity_fraction: float | None = Field(default=None, gt=0, lt=1,
+        description='Remaining FLOP/s on each named compute resource during a fail-slow event.')
+
+    @property
+    def is_degradation(self):
+        return self.scope in ('link', 'compute')
 
     @model_validator(mode='after')
-    def link_parameters(self):
+    def validate_fault_parameters(self):
+        if self.behavior == 'silent_corruption' and (
+                self.is_degradation or self.destroys_host_checkpoint or self.rate_per_unit_hour):
+            raise ValueError('Silent corruption uses an explicit onset trace and a retained trusted checkpoint')
         if self.destroys_host_checkpoint and self.scope != 'job':
             raise ValueError('Use a job-wide fault for simultaneous loss of training state and all host checkpoint copies')
-        if self.scope == 'link':
-            if self.bandwidth_fraction is None or not self.resources:
-                raise ValueError('A link fault needs bandwidth_fraction and affected bandwidth resource IDs')
+        if self.is_degradation:
+            if not self.resources:
+                raise ValueError(f'A {self.scope} fault requires affected resource IDs')
             if len(set(self.resources)) != len(self.resources):
-                raise ValueError('Duplicate bandwidth resource in one link fault')
-        elif self.resources or self.bandwidth_fraction is not None:
-            raise ValueError('Bandwidth changes only apply to link faults')
+                raise ValueError('Duplicate resource in one degradation event')
+        elif self.resources:
+            raise ValueError('Affected resource IDs apply only to link and compute degradation')
+        if (self.scope == 'link') != (self.bandwidth_fraction is not None):
+            raise ValueError('bandwidth_fraction is required exclusively for link faults')
+        if (self.scope == 'compute') != (self.capacity_fraction is not None):
+            raise ValueError('capacity_fraction is required exclusively for compute faults')
         return self
 
 
 class TrainingFaultEvent(Spec):
     at_s: float = Field(ge=0)
     fault: str = Field(min_length=1)
-    target: StrictInt = Field(default=0, ge=0, description='Installed card, host or SU index. A named link group or the job has index 0.')
+    target: StrictInt = Field(default=0, ge=0, description='Installed card, host or SU index. A named resource group or the job has index 0.')
     detect_s: float | None = Field(default=None, ge=0)
     repair_s: float | None = Field(default=None, ge=0)
 
@@ -681,7 +695,12 @@ class GlobalMaintenance(Spec):
     rebuild_s: float = Field(ge=0, description='Full communicator setup.')
 
 
-RecoveryAction = Annotated[StepRetry | ProcessRestart | GlobalMaintenance, Field(discriminator='kind')]
+class TrustedRollback(Spec):
+    kind: Literal['trusted_rollback']
+    rebuild_s: float = Field(default=0, ge=0, description='Exposed communication rebuild after isolating the source.')
+
+
+RecoveryAction = Annotated[StepRetry | ProcessRestart | GlobalMaintenance | TrustedRollback, Field(discriminator='kind')]
 
 
 class HostCheckpoint(Spec):
@@ -710,14 +729,32 @@ class TrainingRecovery(Spec):
     mode: Literal['global_restart', 'local_spare', 'replica_isolation', 'tiered'] = 'global_restart'
     actions: dict[str, RecoveryAction] = Field(default_factory=dict, description='Tiered recovery action by fault name.')
     wait_for_full_batch: bool = False
+    batch_policy: Literal['wait_for_all', 'fixed_reshuffle', 'shrink'] | None = None
+    microbatches_per_replica_step: StrictInt | None = Field(default=None, ge=1)
+    redistributable_step_fraction: float = Field(default=1.0, ge=0, le=1,
+        description='Fraction of the healthy step that scales with local microbatch count.')
+    reshuffle_overhead_s: float = Field(default=0, ge=0,
+        description='Extra exposed scheduling or synchronization time per redistributed step.')
     spares_per_su: StrictInt = Field(default=0, ge=0)
     swap_s: float = Field(default=0, ge=0)
     isolate_s: float = Field(default=0, ge=0)
     rebuild_s: float = Field(default=0, ge=0)
     restore_s: float = Field(default=0, ge=0)
 
+    @property
+    def isolation_batch_policy(self):
+        return self.batch_policy or ('wait_for_all' if self.wait_for_full_batch else 'shrink')
+
     @model_validator(mode='after')
     def applicable(self):
+        if self.mode != 'replica_isolation' and (self.batch_policy is not None or self.microbatches_per_replica_step is not None):
+            raise ValueError('Batch policy and microbatch counts apply only to replica_isolation')
+        if self.wait_for_full_batch and self.isolation_batch_policy != 'wait_for_all':
+            raise ValueError('wait_for_full_batch conflicts with the explicit batch_policy')
+        if self.isolation_batch_policy == 'fixed_reshuffle' and self.microbatches_per_replica_step is None:
+            raise ValueError('fixed_reshuffle requires microbatches_per_replica_step')
+        if self.isolation_batch_policy != 'fixed_reshuffle' and (self.redistributable_step_fraction != 1 or self.reshuffle_overhead_s):
+            raise ValueError('Redistribution timings apply only to fixed_reshuffle')
         if self.mode == 'tiered':
             if self.wait_for_full_batch or self.isolate_s or self.rebuild_s or self.restore_s:
                 raise ValueError('tiered uses per-action timings and synchronous full-batch training')
@@ -759,20 +796,23 @@ class FaultCampaign(Spec):
         for event in self.trace:
             if event.fault not in self.faults or event.at_s > self.horizon_s:
                 raise ValueError(f'Unknown fault or event outside horizon: {event}')
-            if event.target and self.faults[event.fault].scope in ('job', 'link'):
-                raise ValueError('A job or named link group has only target 0')
+            if event.target and self.faults[event.fault].scope in ('job', 'link', 'compute'):
+                raise ValueError('A job or named resource group has only target 0')
         return self
 
     def check_policy(self, policy):
+        for name, fault in self.faults.items():
+            if (fault.behavior == 'silent_corruption') != isinstance(policy.actions.get(name), TrustedRollback):
+                raise ValueError(f'{name}: silent_corruption requires tiered trusted_rollback and vice versa')
         if self.host_checkpoint and policy.restore_s and policy.mode != 'replica_isolation':
             raise ValueError('Choose either host_checkpoint or restore_s for checkpoint loading time')
         if policy.mode != 'tiered':
             return
-        hard_faults = {name for name, fault in self.faults.items() if fault.scope != 'link'}
+        hard_faults = {name for name, fault in self.faults.items() if not fault.is_degradation}
         if hard_faults != policy.actions.keys():
-            raise ValueError(f'tiered actions must cover exactly the non-link faults {sorted(hard_faults)}')
+            raise ValueError(f'tiered actions must cover exactly the faults requiring recovery {sorted(hard_faults)}')
         for name, action in policy.actions.items():
-            if self.faults[name].scope == 'job' and not isinstance(action, GlobalMaintenance):
+            if self.faults[name].scope == 'job' and not isinstance(action, (GlobalMaintenance, TrustedRollback)):
                 raise ValueError('A job-wide interruption requires global_maintenance')
             if isinstance(action, StepRetry):
                 if action.state_source == 'resident':

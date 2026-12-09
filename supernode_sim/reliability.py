@@ -93,6 +93,26 @@ def fault_trace(spec: FaultCampaign, layout: Placement, trial: int, card_rate_fa
     return events
 
 
+@dataclass(slots=True)
+class ReplicaStepProfile:
+    active_replicas: int
+    tokens_per_step: int
+    global_microbatches_per_step: int | None
+    max_microbatches_per_replica_step: int | None
+    extra_step_s: float
+    execution_s: float = 0.0
+    committed_steps: int = 0
+    retained_tokens: int = 0
+    saved_tokens: int = 0
+
+    def report(self):
+        return {'active_replicas': self.active_replicas, 'tokens_per_step': self.tokens_per_step,
+                'global_microbatches_per_step': self.global_microbatches_per_step,
+                'max_microbatches_per_replica_step': self.max_microbatches_per_replica_step,
+                'extra_step_s': self.extra_step_s, 'execution_s': self.execution_s,
+                'committed_steps': self.committed_steps, 'retained_tokens': self.retained_tokens}
+
+
 class Progress:
     """Only finished optimizer steps advance the data cursor. Checkpoints commit atomically."""
 
@@ -103,6 +123,9 @@ class Progress:
         self.tokens = self.steps = self.saved_tokens = self.saved_steps = 0
         self.partial = 0.0
         self.partial_width = 0
+        self.partial_profile = None
+        self.partial_excluded = frozenset()
+        self.profiles = {}
         self.write_left: float | None = 0.0
         self.checkpoints = 0
         self.writing_s = 0.0
@@ -110,14 +133,23 @@ class Progress:
         self.partial_lost = 0.0
         self.committed_widths = set()
 
-    def _save(self):
+    def _save(self, count=1):
         self.saved_tokens, self.saved_steps = self.tokens, self.steps
-        self.checkpoints += 1
+        self.checkpoints += count
+        for profile in self.profiles.values():
+            profile.saved_tokens = profile.retained_tokens
 
-    def _commit(self, steps, width):
+    def _record_steps(self, steps, width, profile):
         self.committed_widths.add(width)
         self.steps += steps
-        self.tokens = min(self.target, self.tokens + steps * width)
+        committed = min(self.target - self.tokens, steps * width)
+        self.tokens += committed
+        if profile is not None:
+            profile.committed_steps += steps
+            profile.retained_tokens += committed
+
+    def _commit(self, steps, width, profile):
+        self._record_steps(steps, width, profile)
         if self.tokens < self.target and self.interval and self.steps % self.interval == 0:
             self.write_left = self.write_s
             if not self.write_left:
@@ -129,13 +161,16 @@ class Progress:
         if rollback:
             self.rollback_tokens += self.tokens - self.saved_tokens
             self.tokens, self.steps = self.saved_tokens, self.saved_steps
+            for profile in self.profiles.values():
+                profile.retained_tokens = profile.saved_tokens if self.saved_steps else 0
             self.write_left = 0.0
         elif self.write_left:
             # Retry the whole save with the writers present when training resumes.
             self.write_left = None
 
-    def advance(self, now, end, step_s, width):
+    def advance(self, now, end, routed_step_s, width, profile=None, excluded=()):
         """Batch complete steps and checkpoint cycles until the next external transition."""
+        step_s = routed_step_s + (profile.extra_step_s if profile is not None else 0.0)
         if self.write_left is None:
             self.write_left = self.write_s
         first_commit = None
@@ -151,12 +186,17 @@ class Progress:
                     self._save()
                 continue
             if self.partial:
-                remaining = (1 - self.partial) * step_s
+                # Repaired replicas rejoin at the next step. Link rates can change mid-step.
+                previous = self.partial_profile
+                partial_step_s = routed_step_s + (previous.extra_step_s if previous is not None else 0.0)
+                remaining = (1 - self.partial) * partial_step_s
+                if previous is not None:
+                    previous.execution_s += min(available, remaining)
                 if available < remaining:
-                    self.partial = min(nextafter(1.0, 0.0), self.partial + available / step_s)
+                    self.partial = min(nextafter(1.0, 0.0), self.partial + available / partial_step_s)
                     return end, first_commit, first_start
                 now = min(end, now + remaining)
-                self._commit(1, self.partial_width)
+                self._commit(1, self.partial_width, previous)
                 self.partial = 0.0
                 if first_commit is None:
                     first_commit = now
@@ -169,14 +209,13 @@ class Progress:
                 cycle_s = self.interval * step_s + self.write_s
                 cycles = min(floor(available / cycle_s), (to_goal - 1) // self.interval)
                 if cycles:
-                    self.committed_widths.add(width)
                     if first_commit is None:
                         first_commit = now + step_s
                     count = cycles * self.interval
-                    self.steps += count
-                    self.tokens += count * width
-                    self.saved_steps, self.saved_tokens = self.steps, self.tokens
-                    self.checkpoints += cycles
+                    self._record_steps(count, width, profile)
+                    self._save(cycles)
+                    if profile is not None:
+                        profile.execution_s += count * step_s
                     self.writing_s += cycles * self.write_s
                     now = min(end, now + cycles * cycle_s)
                     continue
@@ -186,11 +225,17 @@ class Progress:
             if not count:
                 self.partial = min(nextafter(1.0, 0.0), available / step_s)
                 self.partial_width = width
+                self.partial_profile = profile
+                self.partial_excluded = frozenset(excluded)
+                if profile is not None:
+                    profile.execution_s += available
                 return end, first_commit, first_start
             if first_commit is None:
                 first_commit = min(end, now + step_s)
             now = min(end, now + count * step_s)
-            self._commit(count, width)
+            self._commit(count, width, profile)
+            if profile is not None:
+                profile.execution_s += count * step_s
         return now, first_commit, first_start
 
 
@@ -208,10 +253,12 @@ class Recovery:
         self.layout, self.policy, self.scale = layout, policy, scale
         self.host_checkpoint = host_checkpoint
         self.checkpoint_lost_at = None
+        self.contaminations = []
+        self.detection_at = inf
         self.barrier = 0.0
         self.global_restart = False
         self.units = {}  # unavailable recovery unit -> earliest time it can contribute
-        self.links = {}  # degraded resource group -> physical repair time
+        self.degradations = {}  # named compute or link impairment -> physical repair time
         self.binding = {}  # changes to the initial physical placement after swaps
         self.free_spares = {}
         self.physical_down = {}
@@ -219,13 +266,16 @@ class Recovery:
 
     def refresh(self, now):
         self.units = {unit: at for unit, at in self.units.items() if at > now}
-        self.links = {name: at for name, at in self.links.items() if at > now}
+        self.degradations = {name: at for name, at in self.degradations.items() if at > now}
         if self.barrier <= now:
             self.global_restart = False
 
     def next_transition(self, now):
-        return min((t for t in (self.barrier, *self.units.values(), *self.links.values())
+        return min((t for t in (self.barrier, self.detection_at, *self.units.values(), *self.degradations.values())
                     if t > now), default=inf)
+
+    def at_full_capacity(self, now):
+        return not (self.units or self.degradations or self.contaminations) and self.barrier <= now
 
     def _pool(self, domain):
         if domain not in self.free_spares:
@@ -238,7 +288,7 @@ class Recovery:
         if self.policy.spares_per_su:
             for event in simultaneous:
                 fault = faults[event.name]
-                if fault.scope not in ('link', 'job'):
+                if not fault.is_degradation and fault.scope != 'job' and fault.behavior != 'silent_corruption':
                     repaired = now + event.detect_s * self.scale + event.repair_s * self.scale
                     for card in self.layout.members(fault.scope, event.target):
                         self.physical_down[card] = max(self.physical_down.get(card, 0), repaired)
@@ -338,6 +388,53 @@ class Recovery:
                 'phase_durations_s': phases, 'workers_available_due_s': available, 'process_ready_due_s': process_ready,
                 'communication_ready_due_s': linked, 'state_loaded_due_s': self.barrier}
 
+    def _contaminate(self, record, progress):
+        members = self.layout.members(record['scope'], record['target'])
+        units = [self.binding.get(card, self.layout.unit(card)) for card in members]
+        affected = [unit for unit in units if unit is not None]
+        if not affected:
+            return {**record, 'effect': 'standby_only'}
+        first = self.contaminations[0] if self.contaminations else None
+        record.update(effect='trusted_rollback', affected_ranks=len(affected), affected_units=sorted(set(affected)),
+                      quarantined_at_s=None,
+                      trusted_checkpoint_step=first['trusted_checkpoint_step'] if first else progress.saved_steps,
+                      trusted_checkpoint_tokens=first['trusted_checkpoint_tokens'] if first else progress.saved_tokens)
+        self.contaminations.append(record)
+        self.detection_at = min(self.detection_at, record['detection_due_s'])
+        return record
+
+    def detect_corruption(self, now, progress):
+        if now < self.detection_at:
+            return
+        # All descendants share the last trusted generation. Quarantine at the first alarm,
+        # then wait for every implicated source to be diagnosed and corrected before loading it.
+        first = self.contaminations[0]
+        prev_steps, prev_tokens = progress.steps, progress.tokens
+        latest_written = progress.saved_steps
+        progress.saved_steps = first['trusted_checkpoint_step']
+        progress.saved_tokens = first['trusted_checkpoint_tokens']
+        partial_before = progress.partial_lost
+        progress.interrupt(rollback=True)
+        available = max(self.barrier, max(row['physical_repair_due_s'] for row in self.contaminations))
+        rebuild_s = max(self.policy.actions[row['fault']].rebuild_s for row in self.contaminations) * self.scale
+        readers = len(self.layout.unit_of_slot)
+        linked = available + rebuild_s
+        load_s = self.host_checkpoint.transfer_s(readers) * self.scale
+        self.barrier = linked + load_s
+        for row in self.contaminations:
+            row.update(quarantined_at_s=now, resume_step=progress.steps, resume_tokens=progress.tokens,
+                       latest_written_checkpoint_at_quarantine=latest_written,
+                       phase_durations_s={'latent': now - row['at_s'], 'quarantine_wait': available - now,
+                                          'rebuild': rebuild_s, 'host_load': load_s},
+                       rollback_steps=prev_steps - progress.steps if row is first else 0,
+                       rollback_tokens=prev_tokens - progress.tokens if row is first else 0,
+                       discarded_partial_token_equivalent=progress.partial_lost - partial_before if row is first else 0,
+                       host_restore_ranks=readers if row is first else 0,
+                       host_restore_bytes=readers * self.host_checkpoint.shard_bytes if row is first else 0,
+                       workers_available_due_s=available, communication_ready_due_s=linked, state_loaded_due_s=self.barrier)
+        self.contaminations.clear()
+        self.detection_at = inf
+
     def fault(self, event, fault, progress):
         now = event.at_s
         detected = now + event.detect_s * self.scale
@@ -349,14 +446,19 @@ class Recovery:
             return {**record, 'effect': 'job_unrecoverable'}
         if fault.destroys_host_checkpoint:
             self.checkpoint_lost_at = now
+            self.contaminations.clear()
+            self.detection_at = inf
             self.barrier = inf
             lost = progress.tokens
             progress.saved_steps = progress.saved_tokens = 0
             progress.interrupt(rollback=True)
             return {**record, 'effect': 'host_checkpoint_lost', 'rollback_tokens': lost}
-        if fault.scope == 'link':
-            self.links[event.name] = max(self.links.get(event.name, 0), repaired)
-            return {**record, 'effect': 'bandwidth_degraded'}
+        if fault.behavior == 'silent_corruption':
+            return self._contaminate(record, progress)
+        if fault.is_degradation:
+            self.degradations[event.name] = max(self.degradations.get(event.name, 0), repaired)
+            effect = 'bandwidth_degraded' if fault.scope == 'link' else 'compute_degraded'
+            return {**record, 'effect': effect}
         if self.policy.mode == 'tiered':
             return self._tiered_fault(record, self.policy.actions[event.name], progress)
         workers = self._workers(now, detected, repaired, self.layout.members(fault.scope, event.target),
@@ -379,7 +481,8 @@ class Recovery:
             self.global_restart = True
             self.barrier = max(self.barrier, *self.units.values())
             progress.interrupt(rollback=True)
-        elif newly_out:
+        elif newly_out and not (progress.partial and newly_out <= progress.partial_excluded):
+            # A repaired replica may fail again before joining the in-flight step.
             self.barrier = max(self.barrier, detected + self.policy.isolate_s * self.scale)
             progress.interrupt(rollback=False)
         available = max(ready.values())
@@ -390,25 +493,62 @@ class Recovery:
                 'affected_units': sorted(ready)}
 
 
+def _replica_profile(policy, profiles, total, live, width, healthy_width, healthy_step_s):
+    """Freeze integer microbatch assignment when the optimizer step starts."""
+    key = live, width
+    if key not in profiles:
+        microbatches = policy.microbatches_per_replica_step
+        global_count = live * microbatches if microbatches is not None else None
+        maximum = microbatches
+        extra_s = 0.0
+        if policy.isolation_batch_policy == 'fixed_reshuffle' and live < total:
+            width = healthy_width
+            global_count = total * microbatches
+            maximum = (global_count + live - 1) // live
+            extra_s = (healthy_step_s * policy.redistributable_step_fraction * (maximum / microbatches - 1)
+                       + policy.reshuffle_overhead_s)
+        profiles[key] = ReplicaStepProfile(live, width, global_count, maximum, extra_s)
+    return profiles[key]
+
+
+def _observe_runnable(pending, now):
+    latent = []
+    for record in pending:
+        interruption = record.get('quarantined_at_s') if record['effect'] == 'trusted_rollback' else record['at_s']
+        if interruption is None:
+            latent.append(record)
+        else:
+            record['training_runnable_at_s'] = now
+            record['interruption_stall_s'] = now - interruption
+    return latent
+
+
 def simulate_trial(campaign, policy, layout, target, step_time, events, *, recovery_factor=1.0):
     """Replay one installed-fleet trace; repairs and faults continue during job stalls."""
     campaign.check_policy(policy)
     host = campaign.host_checkpoint
     recovery = Recovery(layout, policy, recovery_factor, host)
     active = len(layout.unit_of_slot)
+    replicas = len(layout.tokens_by_unit)
+    isolated = policy.mode == 'replica_isolation'
+    wait_for_all = policy.isolation_batch_policy == 'wait_for_all'
+    if policy.isolation_batch_policy == 'fixed_reshuffle' and len(set(layout.tokens_by_unit)) != 1:
+        raise ValueError('fixed_reshuffle requires equal healthy token contributions per replica')
     write_s = host.transfer_s(active, write=True) if host else campaign.checkpoint_write_s
     shards_by_unit = (Counter(layout.unit_of_slot)
-                      if host and policy.mode == 'replica_isolation' and not policy.wait_for_full_batch else None)
+                      if host and isolated and not wait_for_all else None)
     work = Progress(target, campaign.checkpoint_interval_steps, write_s)
     healthy_width = sum(layout.tokens_by_unit)
     healthy_step_s = step_time(())
     now = stalled = degraded = 0.0
+    verification_wait = 0.0
     stall_episodes = 0
     was_stalled = False
     index = 0
     records, wait_commit, wait_full, wait_step = [], [], [], []
+    wait_runnable = []
     effects = defaultdict(int)
-    while now < campaign.horizon_s and work.tokens < target:
+    while now < campaign.horizon_s and (work.tokens < target or recovery.contaminations):
         recovery.refresh(now)
         start = index
         while index < len(events) and events[index].at_s <= now:
@@ -420,17 +560,20 @@ def simulate_trial(campaign, policy, layout, target, step_time, events, *, recov
             effects[row['effect']] += 1
             records.append(row)
             if row['effect'] != 'standby_only':
+                row.update(training_runnable_at_s=None, interruption_stall_s=None)
+                wait_runnable.append(row)
                 wait_commit.append(row)
                 wait_full.append(row)
                 wait_step.append(row)
+        recovery.detect_corruption(now, work)
         recovery.refresh(now)
-        if not recovery.units and not recovery.links and recovery.barrier <= now:
+        if recovery.at_full_capacity(now):
             for row in wait_full:
                 row['full_capacity_at_s'] = now
             wait_full.clear()
         stop = min(campaign.horizon_s, recovery.next_transition(now),
                    events[index].at_s if index < len(events) else inf)
-        if recovery.barrier > now or (policy.wait_for_full_batch and recovery.units):
+        if recovery.barrier > now or (wait_for_all and recovery.units):
             if not was_stalled:
                 stall_episodes += 1
             was_stalled = True
@@ -438,27 +581,42 @@ def simulate_trial(campaign, policy, layout, target, step_time, events, *, recov
             now = stop
             continue
         was_stalled = False
+        if wait_runnable:
+            wait_runnable = _observe_runnable(wait_runnable, now)
+        if work.tokens == target:
+            # A nominally finished run still needs its silent-corruption check.
+            verification_wait += stop - now
+            now = stop
+            continue
         width = healthy_width - sum(layout.tokens_by_unit[u] for u in recovery.units)
-        duration = step_time(tuple(sorted(recovery.links)))
+        duration = step_time(tuple(sorted(recovery.degradations)))
+        profile = None
+        if isolated:
+            profile = _replica_profile(policy, work.profiles, replicas, replicas - len(recovery.units),
+                                       width, healthy_width, healthy_step_s)
+            width = profile.tokens_per_step
         first_width = work.partial_width if work.partial else width
         if shards_by_unit is not None:
             writers = active - sum(shards_by_unit[u] for u in recovery.units)
             work.write_s = host.transfer_s(writers, write=True)
-        end, first_commit, first_start = work.advance(now, stop, duration, width)
-        if recovery.units or recovery.links:
+        end, first_commit, first_start = work.advance(now, stop, duration, width, profile, recovery.units)
+        if recovery.units or recovery.degradations:
             degraded += end - now
-        elif first_start is not None:
+        elif first_start is not None and not recovery.contaminations:
             for row in wait_step:
                 row['full_throughput_at_s'] = first_start
             wait_step.clear()
-        if first_commit is not None:
+        if first_commit is not None and not recovery.contaminations:
             for row in wait_commit:
                 row['first_commit_at_s'] = first_commit
                 row['first_commit_tokens'] = first_width
             wait_commit.clear()
         now = end
+    recovery.detect_corruption(now, work)
     recovery.refresh(now)
-    if not recovery.units and not recovery.links and recovery.barrier <= now:
+    if recovery.barrier <= now and not (wait_for_all and recovery.units):
+        _observe_runnable(wait_runnable, now)
+    if recovery.at_full_capacity(now):
         for incident in wait_full:
             incident['full_capacity_at_s'] = now
     recovery_cutoff = now if recovery.checkpoint_lost_at is None else recovery.checkpoint_lost_at
@@ -469,25 +627,32 @@ def simulate_trial(campaign, policy, layout, target, step_time, events, *, recov
             if due in incident:
                 cutoff = now if observed in ('detected_at_s', 'physical_repaired_at_s') else recovery_cutoff
                 incident[observed] = incident[due] if incident[due] <= cutoff else None
-    ideal_s = work.tokens * healthy_step_s / healthy_width
+    trusted = recovery.contaminations[0]['trusted_checkpoint_tokens'] if recovery.contaminations else None
+    retained_tokens = work.tokens if trusted is None else trusted
+    ideal_s = retained_tokens * healthy_step_s / healthy_width
     idle_spare_hours = (layout.installed - active) * now / 3600
     reserved_hours = layout.installed // layout.su_size * layout.spares_per_su * now / 3600
     active_loss_hours = active * (now - ideal_s) / 3600
     if active_loss_hours < 0 and isclose(now, ideal_s, rel_tol=1e-14):
         active_loss_hours = 0.0
-    row = {'completed': work.tokens == target, 'unrecoverable': recovery.checkpoint_lost_at is not None,
-           'wall_s': now, 'net_tokens': work.tokens,
-           'net_tokens_s': work.tokens / now, 'effective_training_fraction': ideal_s / now,
+    row = {'completed': retained_tokens == target, 'unrecoverable': recovery.checkpoint_lost_at is not None,
+           'wall_s': now, 'net_tokens': retained_tokens,
+           'net_tokens_s': retained_tokens / now, 'effective_training_fraction': ideal_s / now,
            'lost_card_hours': idle_spare_hours + active_loss_hours, 'reserved_card_hours': reserved_hours,
            'unassigned_card_hours': idle_spare_hours - reserved_hours,
            'active_loss_card_hours': active_loss_hours,
            'rollback_tokens': work.rollback_tokens, 'discarded_partial_token_equivalent': work.partial_lost,
            'observed_tokens_per_committed_step': sorted(work.committed_widths),
            'checkpoint_write_s': work.writing_s, 'durable_checkpoints': work.checkpoints,
-           'durable_tokens': work.saved_tokens, 'global_stall_s': stalled, 'global_stall_episodes': stall_episodes,
+           'durable_tokens': work.saved_tokens if trusted is None else trusted,
+           'global_stall_s': stalled, 'global_stall_episodes': stall_episodes,
            'degraded_window_s': degraded,
            'faults_observed': index, 'effects': dict(effects), 'spare_swaps': recovery.swaps,
            'spare_misses': recovery.spare_misses}
+    if isolated:
+        row['replica_step_profiles'] = [p.report() for _, p in sorted(work.profiles.items()) if p.execution_s > 0]
+    if any(f.behavior == 'silent_corruption' for f in campaign.faults.values()):
+        row.update(pending_rollback_tokens=work.tokens - retained_tokens, verification_wait_s=verification_wait)
     return row, records
 
 

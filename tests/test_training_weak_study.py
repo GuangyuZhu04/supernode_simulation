@@ -7,9 +7,11 @@ from pydantic import ValidationError
 
 from supernode_sim.case_studies.weak_scaling.inputs import Bucket, Dataset, Study, installation
 from supernode_sim.case_studies.weak_scaling.performance import local_peer_fraction
+from supernode_sim.case_studies.weak_scaling.recovery import Policy, Replay
 from supernode_sim.case_studies.weak_scaling.report import _dataset_totals, run_bundle
 from supernode_sim.case_studies.weak_scaling.study import Experiment, Point, design
 from supernode_sim.config import read_data
+from supernode_sim.reliability import Incident
 
 
 EXAMPLES = Path(__file__).resolve().parents[1] / 'examples'
@@ -82,6 +84,32 @@ def test_matrix_membership_feasible_rounding_and_effective_mfu():
     assert sum(row['recovery_wall_fractions'].values()) == pytest.approx(1)
     assert row['observed_global_batch_sizes'] == [row['global_batch_size']]
     assert experiment.baseline('20T', dataset.buckets[0],2048)['active'] > 1024
+
+
+def test_three_outer_dp_policies_share_the_fault_and_charge_the_reassigned_work(monkeypatch):
+    study = Study.model_validate(read_data(MANIFEST))
+    recovery = study.recovery.model_copy(update={'horizon_s': 1200, 'trials': 1, 'checkpoint_write_s': 0})
+    replay = Replay(recovery)
+    def one_failure(campaign, layout, trial):
+        device = campaign.faults['device']
+        return [Incident(10, 'device', 0, device.detect_s, device.repair_s, 'trace')]
+    monkeypatch.setattr('supernode_sim.case_studies.weak_scaling.recovery.fault_trace', one_failure)
+    row = dict(step_time_s=5, effective_tokens=1200, mfu=.6, global_batch_size=12,
+               gradient_accumulation=1, redistributable_step_fraction=.5)
+    policies = {p.policy.batch_policy: p.policy for p in design(study) if p.policy.mode == 'replica_isolation'}
+    results = {name: replay.evaluate((8, 4, 8, 2), policy, row, 6, detail=True) for name, policy in policies.items()}
+    wait, fixed, shrink = (results[k] for k in ('wait_for_all', 'fixed_reshuffle', 'shrink'))
+    assert wait['trace_sha256'] == fixed['trace_sha256'] == shrink['trace_sha256']
+    assert wait['observed_global_batch_sizes'] == fixed['observed_global_batch_sizes'] == [12]
+    assert shrink['observed_global_batch_sizes'] == [9, 12]
+    assert shrink['first_commit_latency_s']['p50'] == 35
+    assert fixed['first_commit_latency_s']['p50'] == 37.5
+    assert wait['first_commit_latency_s']['p50'] == wait['full_capacity_latency_s']['p50'] + 5 == 725
+    assert fixed['full_throughput_latency_s']['p50'] >= fixed['full_capacity_latency_s']['p50']
+    assert fixed['degraded_window_fraction'] > wait['degraded_window_fraction'] == 0
+    spare = replay.evaluate((8, 4, 6, 2), Policy(mode='local_spare', spares=1), row, 6, detail=True)
+    assert spare['first_trial_incidents'][0]['state_loaded_at_s'] - 10 == spare['single_card_state_ready_budget_s'] == 180
+    assert spare['first_trial_incidents'][0]['physical_repaired_at_s'] - 10 == 615
 
 
 def test_dataset_distribution_uses_time_weighting_and_complete_coverage():

@@ -1,0 +1,24 @@
+# Isolate the effect of outer-DP membership and indivisible microbatch rounds.
+target_tokens: 9600
+horizon_s: 1200
+clusters:
+  twelve_domains:
+    installed_cards: 98304
+    su_size: 1024
+    cards_per_host: 8
+    cards_per_replica: 8192
+    tokens_per_replica_step: 8
+    step_time_s: 8
+    source: {status: assumed, description: 'Twelve independent HSDP domains with eight equal one-second microbatch rounds per step. Each round contributes one normalized token unit per domain.'}
+faults:
+  lost_card: {scope: card, repair_s: 288}
+trace: [{at_s: 0, fault: lost_card, target: 0}]
+policies:
+  original_dp: {mode: replica_isolation, batch_policy: wait_for_all, microbatches_per_replica_step: 8}
+  same_batch: {mode: replica_isolation, batch_policy: fixed_reshuffle, microbatches_per_replica_step: 8, redistributable_step_fraction: 1}
+  smaller_batch: {mode: replica_isolation, batch_policy: shrink, microbatches_per_replica_step: 8}
+sources:
+  comparison:
+    status: assumed
+    description: 'Synthetic replay of the 12-to-11-domain example. The 288 s outage is divisible by both degraded step lengths. Detection, membership change, state transfer and data movement take zero exposed time in this compute-only comparison.'
+    uri: https://chatgpt.com/share/6b16a76b-69f4-83e8-bc95-9951b392cfd6

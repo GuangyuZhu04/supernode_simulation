@@ -48,10 +48,14 @@ def design(study):
     for name in ('960DT', '970DT'):
         equal = round(base.target*study.hardware['950DT'].fp8_flops/study.hardware[name].fp8_flops)
         add(4, replace(base, hardware=name, target=equal, variant='equal_peak'))
-    regimes = {f'mttr_{v}s': Policy(mttr=v) for v in study.recovery.mttr_s if v != 180}
+    # Sweep fast recovery at the same installed fleet and spare reserve.
+    fast_spares = min(study.recovery.spares_per_su)
+    regimes = {f'mttr_{v}s': Policy(mttr=v, mode='local_spare', spares=fast_spares)
+               for v in study.recovery.mttr_s if v != 180}
     regimes.update(rebuild_30s=Policy(rebuild_override=30), rebuild_120s=Policy(rebuild_override=120),
-                   local_fixed=Policy(mode='replica_isolation', full_batch=True),
-                   local_elastic=Policy(mode='replica_isolation'), half_mtbf=Policy(rate_factor=2),
+                   local_fixed=Policy(mode='replica_isolation', full_batch=True, batch_policy='wait_for_all'),
+                   local_fixed_reshuffle=Policy(mode='replica_isolation', batch_policy='fixed_reshuffle'),
+                   local_elastic=Policy(mode='replica_isolation', batch_policy='shrink'), half_mtbf=Policy(rate_factor=2),
                    twice_checkpoint_interval=Policy(checkpoint_factor=2))
     for n in study.recovery.spares_per_su:
         regimes[f'spares_{n}'] = Policy(mode='local_spare', spares=n)
@@ -90,7 +94,7 @@ class Experiment:
         self.inventory = {name: model.inventory() for name, model in study.models.items()}
         self.replay = Replay(study.recovery)
 
-    def evaluate(self, point, bucket, local, domains, *, installed=None, exact=False):
+    def evaluate(self, point, bucket, local, domains, *, installed=None, exact=False, fixed_layout=None):
         study, model = self.study, self.study.models[point.model]
         ident = point_id(point, local, bucket.name)
         row = dict(id=ident, model=point.model, hardware=point.hardware, target=point.target, su=point.su,
@@ -120,6 +124,8 @@ class Experiment:
             work = bucket.workload(local, active, self.dataset.max_documents_per_step)
             geometry = (fleet, point.su, active, unit)
             for ep, mapping, (sname, schedule) in product(study.ep_sizes, ('contiguous_ep', 'striped_ep'), study.schedules.items()):
+                if fixed_layout and (ep, mapping, sname) != fixed_layout:
+                    continue
                 if model.experts % ep or fsdp % ep:
                     reasons['EP must divide routed experts and the physical HSDP island in this placement'] += 1
                     continue
@@ -143,7 +149,13 @@ class Experiment:
                     self.emit(dict(trial, reason=perf['reason']))
                     continue
                 degraded = timing(study.recovery.network_bandwidth_fraction)['step_time_s']
-                trial.update(step_time_s=perf['step_time_s'], mfu=perf['mfu'])
+                # Forward/backward and exposed CP/EP traffic repeat with the busiest replica's
+                # microbatches. The optimizer, FSDP/DP sync and offload retain one charge per step.
+                repeatable_s = (perf['compute_service_s'] - perf['operator_service_s']['adam']
+                                + sum(perf['traffic_by_axis'][axis]['exposed_s'] for axis in ('cp', 'ep')))
+                trial.update(step_time_s=perf['step_time_s'], mfu=perf['mfu'],
+                             gradient_accumulation=work['gradient_accumulation'],
+                             redistributable_step_fraction=repeatable_s/perf['step_time_s'])
                 trial.update(self.replay.evaluate(geometry, point.policy, trial, degraded))
                 self.emit(trial)
                 # Closest feasible installation first. Rank strategies by Effective MFU on that installation.
@@ -189,6 +201,8 @@ class Experiment:
             cache = {}
             for point, cases in matrix.items():
                 fleet = None
+                fixed_layout = None
+                domains = self.study.fsdp_sizes
                 if point.policy != Policy():
                     reference = cache[replace(point, variant='reference', policy=Policy())]
                     fleet = reference.get('installed')
@@ -197,7 +211,11 @@ class Experiment:
                                       policy=asdict(point.policy), reason='No feasible reference installation')
                         cache[point] = dict(failed, cases=cases)
                         continue
-                row = self.evaluate(point, bucket, local, self.study.fsdp_sizes, installed=fleet)
+                    if point.policy.mode == 'replica_isolation':
+                        # Vary only DP membership and batch semantics on the reference candidate.
+                        domains = [reference['fsdp']]
+                        fixed_layout = (reference['ep'], reference['mapping'], reference['schedule'])
+                row = self.evaluate(point, bucket, local, domains, installed=fleet, fixed_layout=fixed_layout)
                 cache[point] = row
                 row['cases'] = cases
             for row in [*baselines.values(), *cache.values()]:

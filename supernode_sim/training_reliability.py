@@ -51,8 +51,8 @@ class ReliabilityStudy(FaultCampaign):
 
     @model_validator(mode='after')
     def validate_policies(self):
-        if any(f.scope == 'link' for f in self.faults.values()):
-            raise ValueError('Link faults need routed bandwidth resources. Use pretrain.reliability in a native training config.')
+        if any(f.is_degradation for f in self.faults.values()):
+            raise ValueError('Link or compute degradation needs a training graph. Use pretrain.reliability in a native training config.')
         for policy in self.policies.values():
             self.check_policy(policy)
         return self
@@ -70,13 +70,16 @@ def _case(campaign, policy, layout, target, step_time, variant):
             sample = records
         for record in records:
             for key in ('detected_at_s', 'workers_available_at_s', 'process_ready_at_s', 'communication_ready_at_s',
-                        'state_loaded_at_s', 'first_commit_at_s', 'full_capacity_at_s', 'full_throughput_at_s', 'physical_repaired_at_s'):
+                        'state_loaded_at_s', 'training_runnable_at_s', 'interruption_stall_s', 'first_commit_at_s',
+                        'full_capacity_at_s', 'full_throughput_at_s', 'physical_repaired_at_s'):
                 if key not in record:
                     continue
                 if record['effect'] == 'standby_only' and key not in ('detected_at_s', 'physical_repaired_at_s'):
                     continue
-                at = record[key]
-                recovery_times[record['fault']][key].append(None if at is None else at - record['at_s'])
+                duration = record[key]
+                if duration is not None and key != 'interruption_stall_s':
+                    duration -= record['at_s']
+                recovery_times[record['fault']][key].append(duration)
     by_fault = {}
     for name, milestones in recovery_times.items():
         by_fault[name] = {}
@@ -98,6 +101,15 @@ def _case(campaign, policy, layout, target, step_time, variant):
             rates[name]['healthy_active_card_events_per_hour'] = active_rate
             rates[name]['healthy_active_card_mean_interval_h'] = 1 / active_rate if active_rate else None
     summary = summarize(trials)
+    reduced = [p for trial in trials for p in trial.get('replica_step_profiles', ())
+               if p['active_replicas'] < len(layout.tokens_by_unit)]
+    reduced_execution_s = sum(p['execution_s'] for p in reduced)
+    reduced_tokens = sum(p['retained_tokens'] for p in reduced)
+    summary.update(degraded_replica_committed_steps_total=sum(p['committed_steps'] for p in reduced),
+                   degraded_replica_execution_s_total=reduced_execution_s,
+                   degraded_replica_retained_tokens_total=reduced_tokens,
+                   degraded_replica_net_tokens_per_execution_s=reduced_tokens / reduced_execution_s
+                   if reduced_execution_s else None)
     exposure_hours = sum(row['wall_s'] for row in trials) / 3600
     summary['observed_physical_events_per_hour'] = sum(row['faults_observed'] for row in trials) / exposure_hours
     summary['observed_global_stall_episodes_per_hour'] = sum(row['global_stall_episodes'] for row in trials) / exposure_hours
@@ -169,19 +181,21 @@ def native_reliability(config, graph, metrics):
     for fault in campaign.faults.values():
         for name in fault.resources:
             resource = graph.resources.get(name)
-            if resource is None or resource.unit != 'byte/s':
-                raise ValueError(f'Unknown or non-bandwidth resource in link fault: {name}')
+            unit = 'FLOP/s' if fault.scope == 'compute' else 'byte/s'
+            if resource is None or resource.unit != unit:
+                raise ValueError(f'{fault.scope} fault requires a {unit} resource in the training graph: {name}')
     timings = []
 
     @lru_cache(maxsize=None)
-    def step_time(links):
-        if not links:
+    def step_time(degradations):
+        if not degradations:
             return metrics['step_time_s']
         limits = {}
-        for name in links:
+        for name in degradations:
             fault = campaign.faults[name]
+            fraction = fault.capacity_fraction if fault.scope == 'compute' else fault.bandwidth_fraction
             for key in fault.resources:
-                limits[key] = min(limits.get(key, 1.0), fault.bandwidth_fraction)
+                limits[key] = min(limits.get(key, 1.0), fraction)
         resources = graph.resources.copy()
         for key, fraction in limits.items():
             r = resources[key]
@@ -189,9 +203,9 @@ def native_reliability(config, graph, metrics):
                 (t, cap * fraction) for t, cap in r.capacity_schedule))
         execution = simulate_graph(replace(graph, resources=resources), retain_event_payload=False)
         if execution['status'] != 'feasible':
-            raise ValueError(f'Degraded training step infeasible for {links}: {execution["diagnostics"]}')
+            raise ValueError(f'Degraded training step infeasible for {degradations}: {execution["diagnostics"]}')
         mean_s = execution['duration_s'] / steps
-        timings.append({'faults': list(links), 'resource_capacity_fractions': limits, 'step_time_s': mean_s})
+        timings.append({'faults': list(degradations), 'resource_capacity_fractions': limits, 'step_time_s': mean_s})
         return mean_s
 
     case = _case(campaign, campaign.policy, layout, pretrain.dataset_tokens * pretrain.epochs,

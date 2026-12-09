@@ -145,6 +145,18 @@ class Assumptions(Spec):
     source: Source
 
 
+class FaultTiming(Spec):
+    detect_s: float = Field(ge=0)
+    repair_s: float = Field(ge=0)
+
+
+class FaultTimings(Spec):
+    device: FaultTiming = Field(default_factory=lambda: FaultTiming(detect_s=15, repair_s=600))
+    process: FaultTiming = Field(default_factory=lambda: FaultTiming(detect_s=5, repair_s=30))
+    supernode: FaultTiming = Field(default_factory=lambda: FaultTiming(detect_s=30, repair_s=600))
+    network: FaultTiming = Field(default_factory=lambda: FaultTiming(detect_s=0, repair_s=60))
+
+
 class RecoveryInputs(Spec):
     horizon_s: Rate
     trials: Count
@@ -154,6 +166,7 @@ class RecoveryInputs(Spec):
     su_mtbf_hours: Rate
     network_group_mtbf_hours: Rate
     network_bandwidth_fraction: float = Field(gt=0, lt=1)
+    fault_timings: FaultTimings = Field(default_factory=FaultTimings)
     checkpoint_steps: Count
     checkpoint_write_s: float = Field(ge=0)
     mttr_s: list[Count] = Field(min_length=1)

@@ -62,7 +62,8 @@ python -m supernode_sim simulate examples/demo_inference.yaml -o outputs/demo-in
 | --- | --- |
 | 单个超节点扩到多个，训练效率如何变化？ | `training-scaling` 从同一份已解析模型、硬件速率和软件配置出发。强扩展固定全局每步 token，弱扩展固定每卡每步 token。分列每卡发送量、每卡暴露通信、步关键路径通信和峰值 HBM。留出实测只用于评分。[跨规模训练验证](references/training.md#跨规模训练验证) |
 | 10T MoE 扩到十万至二十万卡，每卡 2K/4K 如何选 CP 和 HSDP？ | `training-weak-study` 用数据集完整序列长度和每卡本地长度推导 CP、全局 batch 和每步 token。按实际参训卡数算线性度，以 Effective MFU（健康 MFU × TTR）选布局。未绑定数据集时先生成计划，已绑定时交付 `report.html`、候选数据和 `reproduce.py`。[昇腾弱扩展研究](references/training-weak-study.md) |
-| Step 重跑、进程重启建链、全局检修或副本隔离会怎样影响工期？ | 原生 `simulate` 提供路由和步时，已有步时用 `training-reliability` 重放同一故障轨迹。选 `tiered` 按根因区分恢复动作，按 Host 内存分片和有效带宽计算权重检查点读写。比较恢复就绪、首次提交、回滚 token 和净吞吐。[恢复策略、时延依据与算例](references/training-reliability.md) |
+| 故障会影响哪些 rank、哪些更新，如何恢复？ | 从物理故障、通信与状态传播、可信进度三个范围选路。原生 `simulate` 可对慢卡和受损链路重算步时；已有步时用 `training-reliability` 重放。按根因选 Step 重试、进程换备、全组恢复或静默损坏后的可信回滚。[故障分类与恢复条件](references/training-faults.md) · [配置和计时](references/training-reliability.md) |
+| 一个 HSDP 域离线后，谁能提交模型更新，global batch 怎么变？ | 在同一布局和轨迹上比较原 DP 成员等待、健康域重分配 microbatch 保持 batch、健康域按缩小的 batch 更新。记录每步有效 token、最忙域轮数、首次提交、恢复满吞吐及相同 token 预算的工期。[三种策略与 12 域算例](references/training-reliability.md#hsdp-域隔离与外层-dp-更新) |
 
 ## 哪些输入会改变结论
 

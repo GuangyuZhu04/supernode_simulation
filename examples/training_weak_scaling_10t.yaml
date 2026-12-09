@@ -60,12 +60,18 @@ recovery:
   process_mtbf_hours: 200000
   su_mtbf_hours: 10000
   network_group_mtbf_hours: 24
-  network_bandwidth_fraction: 0.5
+  network_bandwidth_fraction: 0.75
+  # Synthetic detection and physical repair/clearance, independent of training resumption.
+  fault_timings:
+    device: {detect_s: 15, repair_s: 600}
+    process: {detect_s: 5, repair_s: 30}
+    supernode: {detect_s: 30, repair_s: 600}
+    network: {detect_s: 0, repair_s: 60}
   checkpoint_steps: 50
   checkpoint_write_s: 5
   mttr_s: [30, 60, 180, 300, 600, 1800]
   spares_per_su: [8, 16]
-  source: {status: assumed, description: 'Screening fault calendar. Device and process rates are per NPU-hour, SU loss per SU-hour and shared network impairment per cluster-hour.'}
+  source: {status: assumed, description: 'Device/process rates per NPU-hour, SU loss per SU-hour and network impairment per cluster-hour. A 60 s shared SO impairment retains 75% of link bandwidth. The 180 s single-card restart target assumes a usable spare and recoverable state; all timings are scenario assumptions.'}
 sources:
   hardware: {status: user, description: 'A/B/C study hypotheses. FP8 decimal FLOP/s, decimal GB/TB and one-way endpoint bandwidth.'}
   model: {status: user, description: 'DSV4 extrapolated MoE dimensions and rounded total/active budgets.'}

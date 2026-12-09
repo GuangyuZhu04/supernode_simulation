@@ -9,22 +9,26 @@ python -m supernode_sim validate examples/training_reliability_atlas950.yaml
 python -m supernode_sim simulate examples/training_reliability_atlas950.yaml -o outputs/reliability/atlas950
 python -m supernode_sim training-reliability examples/training_reliability_scaling.yaml -o outputs/reliability/scaling
 python -m supernode_sim training-reliability examples/training_reliability_ft_hsdp.yaml -o outputs/reliability/ft_hsdp
+python -m supernode_sim training-reliability examples/training_reliability_hsdp_batch.yaml -o outputs/reliability/hsdp_batch
 python -m supernode_sim training-reliability examples/training_reliability_tiered.yaml -o outputs/reliability/tiered
+python -m supernode_sim training-reliability examples/training_reliability_sdc.yaml -o outputs/reliability/sdc
 ```
 
 - 原生场景在 `workload.training.pretrain.reliability` 填故障试验。健康步时、每步有效 token、并行组和链路直接来自当前配置。预留备卡时 `hardware.npu_count` 表示参与计算的卡，每个 SU 末尾另计预留位置。Web 可选“预训练故障 · Atlas 950 保护端口降速与掉卡”预设，或在高级 JSON 中编辑。[原生配置](../../../examples/training_reliability_atlas950.yaml)
-- 规模研究的 `clusters` 填装机卡数、物理 SU 大小、每主机卡数、完整副本卡数、每副本每步 token、该规模的步时与来源。热备从装机预算中扣除，剩余位置按物理顺序组成完整副本。模型在缺副本时保持每个健康副本的批量和步时，全局 batch 随之变化。固定全局 batch 的部署需要提供对应的执行模型。示例对 10,240 与 102,400 卡各比较两种 SU 大小、三种策略和七组故障率或恢复时长。规模示例中的步时、故障率和维修时长均为假设。[规模配置](../../../examples/training_reliability_scaling.yaml)
+- 规模研究的 `clusters` 填装机卡数、物理 SU 大小、每主机卡数、完整副本卡数、每副本每步 token、该规模的步时与来源。热备从装机预算中扣除，剩余位置按物理顺序组成完整副本。按部署的外层 DP 成员和 batch 约束选隔离策略。该入口使用给定的健康步时；要定位慢卡或链路降速在关键路径上的影响，使用原生训练图。规模示例的步时、故障率与维修时长均为假设。[规模配置](../../../examples/training_reliability_scaling.yaml)
 
 ## 故障日历
+
+先把故障日志中的物理根因映射到受影响的 rank、完整状态副本和最后可信的训练进度。例如，同一次掉卡、通信超时和作业重启只注入一次。设备仍在线但变慢、通信挂起和更新已污染，需要不同的计时起点。[十类故障与恢复选路](training-faults.md)
 
 | 输入 | 单位与含义 |
 |---|---|
 | `horizon_s`、`trials`、`seed` | 观察墙钟窗口、重复次数、伪随机种子。停机期间继续计时和采样 |
-| `faults.<名称>.scope` | `card`、`host`、`su`、`link` 或 `job`。主机与 SU 按物理成员影响副本。整作业检修用 `job`，事件率的分母是一个作业，目标编号为 0 |
-| `rate_per_unit_hour` | 每个物理单元每小时的独立泊松根因事件率。分母含装机备卡。每个命名链路组算一个单元。默认仅执行显式注入 |
-| `trace` | 每行含 `at_s`、`fault` 和从零起的物理 `target`。可填该条日志对应的 `detect_s`、`repair_s` 覆盖类别默认值。命名链路组的 target 为 0。显式事件与随机事件叠加 |
+| `faults.<名称>.scope` | `card`、`host`、`su` 按其物理成员影响副本。命名的网络或计算资源组用 `link`、`compute`，整作业用 `job`，这三者的目标编号为 0 |
+| `rate_per_unit_hour` | 每个物理单元每小时的独立泊松根因事件率。分母含装机备卡。每个命名计算或链路资源组算一个单元。默认仅执行显式注入 |
+| `trace` | 每行含 `at_s`、`fault` 和从零起的物理 `target`。可填该条日志对应的 `detect_s`、`repair_s` 覆盖类别默认值。显式事件与随机事件叠加；静默污染只用显式注入的首次错误时刻 |
 | `detect_s`、`repair_s` | 从故障到检测、从检测到该根因物理维修完成的时间，均为秒 |
-| `resources`、`bandwidth_fraction` | 原生链路事件指定受影响的带宽资源及剩余比例。引擎重新运行同一张训练图。多个故障命中同一资源时取最低容量上限 |
+| `resources`、`bandwidth_fraction`、`capacity_fraction` | 原生 `link` 事件填带宽资源及剩余带宽比例；`compute` 事件填 FLOP/s 资源及剩余算力比例，如 `{scope: compute, resources: [npu0.compute], capacity_fraction: 0.5, repair_s: 60}`。故障期间继续推进，用同一张训练图计算各降速组合的步时。多个故障命中同一资源时取最低容量上限 |
 | `checkpoint_interval_steps`、`checkpoint_write_s` | 按已提交优化步周期同步保存，写完才更新可用于恢复的 token 游标。省略间隔时仅有初始恢复点。与激活重计算各自配置 |
 | `host_checkpoint` | 按每 rank 的权重分片、附加训练状态和两个方向的有效带宽计算同步保存与恢复时延。配置后省略固定的 `checkpoint_write_s` 和检查点加载 `restore_s` |
 
@@ -36,10 +40,24 @@ python -m supernode_sim training-reliability examples/training_reliability_tiere
 |---|---|
 | `global_restart` | 退回最近一次写完的检查点。待设备可用，重建通信组 `rebuild_s`、恢复训练状态 `restore_s`，再开始优化步 |
 | `local_spare` | 同样回滚。在故障发生时预留同 SU 的健康备卡，检测后用 `swap_s` 切换。备卡不足或原卡修好更快时等待原卡。被换下的卡修好后可用于以后替换 |
-| `replica_isolation` | 故障单元退出，所有副本丢弃故障瞬间尚未完成的步。默认由存活副本续训，恢复单元在后续优化步加入。设置 `wait_for_full_batch: true` 时保留幸存状态，等完整逻辑批量恢复后提交。若全部完整状态副本都受损，回退为全局检查点恢复 |
+| `replica_isolation` | 一般故障按 HSDP 状态域隔离。丢弃受中断的未提交步，由 `batch_policy` 决定后续哪些 DP 成员共同更新、每步提交多少 token。若全部完整状态副本都受损，回退为全局检查点恢复 |
 | `tiered` | 在 `policy.actions`（规模研究用 `policies.<策略名>.actions`）为每个非降速根因指定一个动作。进程恢复期间保留健康进程，所有 rank 在一致的优化步边界恢复同步训练 |
 
-原生训练按 `rank_order` 放置完整 PP 阶段，通过稠密及专家 FSDP 分片组归并共享状态的外层 DP 副本。降容阶段按剩余完整副本计算每步贡献。快速恢复所需的软件协议及状态传输时间由策略输入给出。独立故障率与固定恢复时长可换成基于日志的分类型事件和时长。原生链路降速保持通信路由。每组降速状态重算代表步，发生在步内的链路切换按剩余步进度折算。交换机失效还可作为 SU 级中断单独建模。
+原生训练按 `rank_order` 放置完整 PP 阶段，通过稠密及专家 FSDP 分片组归并共享状态的外层 DP 副本。一个物理 SU 可能横跨多个恢复单元。核对每个命中单元是否仍有完整的参数、优化器与数据状态。原生资源降速在原训练图与路由上重算代表步时，再折算步内进度。缩容对照用成员数和 batch 模型估计额外工作量；若新成员集合改变了拓扑或移除了慢卡，须对新布局单独校准步时。
+
+### HSDP 域隔离与外层 DP 更新
+
+设原来有 `D` 个等大、各自持有完整训练状态的域，现在有 `d` 个健康域。每域健康时执行 `m` 轮等大的 microbatch。每次 optimizer step 需要外层 DP 当前全体成员对同代梯度完成聚合。只有运行时能变更成员、修复通信域，并让故障域取得同代状态后重新加入，才可选择后两种策略。
+
+| `mode: replica_isolation` 下的 `batch_policy` | 如何提交与计时 |
+|---|---|
+| `wait_for_all` | 原逻辑成员必须到齐。从中断到原成员恢复就绪，仿真暂停训练，再按原 batch 重跑。保留幸存状态。旧配置 `wait_for_full_batch: true` 沿用此语义。实机若能在同步前做部分计算，需另测暴露的等待。 |
+| `fixed_reshuffle` | 缩为 `d` 个域，重新分派原来的 `D × m` 轮，提交原步的 token 数。填正整数 `microbatches_per_replica_step: m`，最忙域做 `ceil(D × m / d)` 轮。健康步的 `redistributable_step_fraction` 部分随额外轮数增长，另加每个降级步的暴露重分配开销 `reshuffle_overhead_s`。默认占比 1、额外开销 0，适合纯计算对照。 |
+| `shrink`（默认） | 缩为 `d` 个域，各域仍做原工作量。等大域每步提交原 token 的 `d/D`，相同 token 目标可能需要更多次更新。默认代表步时沿用当前资源状态；实机若因通信组变化而改变步时，吞吐比应按 `(d/D) × 健康步时 / 降级步时` 复核。 |
+
+**可复跑的对照。** 12 个 HSDP 域每域 8 轮，按每轮 1 秒、1 单位有效 token 的纯计算假设，健康时 8 秒提交 96 单位。1 域离线后，固定 batch 时 8 个域做 9 轮、3 个域做 8 轮，9 秒提交 96 单位，吞吐为健康值的 **88.9%**；缩小 batch 时 8 秒提交 88 单位，吞吐为 **91.7%**。原 DP 成员固定时离线期间提交数为零。算例把修复设为 288 秒以包含两种整数步长，三案重放同一物理事件。[三策略配置](../../../examples/training_reliability_hsdp_batch.yaml) · [分享对话中的推导](https://chatgpt.com/share/6b16a76b-69f4-83e8-bc95-9951b392cfd6)
+
+按 `trials[].replica_step_profiles` 核对实际参训域数、最忙域轮数、提交数、执行秒数和最终保留的 token。域在步中修好时，当前步保持原分工，下一步才可重新入组。引擎核算工作量和游标；要求本步训练同一批样本时，部署还须迁移对应样本 ID、游标和随机数状态。每个域返回平均梯度时按实际参与损失的 token 数加权，尤其要计入 padding mask、packing 及多做的一轮。
 
 ### 按根因选择恢复动作
 
@@ -49,8 +67,11 @@ python -m supernode_sim training-reliability examples/training_reliability_tiere
 | 故障进程重启，`process_restart` | 默认 `replacement: in_place` 等原设备可用。单卡单进程部署中，进程退出且设备健康可填 `scope: card`、`repair_s: 0`。用 `hot_replace` 可切到同 SU 的健康备卡，再花 `restart_s` 拉起进程，花 `rebuild_s` 重建通信组，然后从 Host 加载分片。只有受损进程重启。若幸存 rank 已越过检查点，所有 rank 需恢复到同一代权重 |
 | 预启动热备，`process_restart` + `hot_standby` | 预留 `spares_per_su` 张卡，切换花 `swap_s`。热备进程已启动，可填 `standby_rebuild_s` 表示切换后剩余的组网时间。没有可用备卡或原地恢复更快时，执行原地启动和常规建链。被换下的卡在物理维修和预热完成后重新具备热备资格 |
 | 作业级检修，`global_maintenance` | 所有 rank 停止。依次等待设备可用、执行 `maintenance_s` 停机检查、执行 `reschedule_s` 清理与重调度、执行 `restart_s` 全组启动预热、执行 `rebuild_s` 全量建链，再从 Host 读取完整检查点。预先安排的检修可在 `trace` 中注入一个 `scope: job`、`detect_s: 0` 的事件 |
+| 已知首次污染时刻的 SDC，`trusted_rollback` | 对应故障设 `behavior: silent_corruption`。从注入到检测，训练和保存仍可进行，但新状态可能已污染。检出后隔离或修正根因、按需建链，全组读取污染前最后一代完整 Host 检查点。假定该代独立留存，轨迹给出的 `detect_s`、`repair_s` 要覆盖检测和处置成本。[可信回滚算例](../../../examples/training_reliability_sdc.yaml) |
 
-硬故障从注入时刻停止该步。遇到重叠事件，物理检测和维修在墙钟上继续，分级策略按事件顺序串行变更通信成员和训练状态。每次事件的 `phase_durations_s` 给出检测、等上次恢复结束、等待设备或切换、Step 回退、检修、清理与重调度、进程启动、建链和 Host 加载的分项。它们的和等于该事件到计划恢复就绪的时间。计算重跑使用当时链路状态下的完整步时，记在就绪后的训练执行中。查看首次成功提交用 `first_commit_at_s - at_s`，重叠事件的全停时长按时间区间并集记入 `global_stall_s`。
+硬故障从注入时刻停止该步。遇到重叠事件，物理检测和维修在墙钟上继续，分级策略按事件顺序串行变更通信成员和训练状态。Step 重试、进程和作业重启的 `phase_durations_s` 给出检测、控制等待、切换、回退、检修、重调度、进程启动、建链和 Host 加载各段；总和为该事件到计划就绪的时间。重跑使用当时资源状态下的步时，记在就绪后的训练执行中。SDC 可查 `trusted_checkpoint_step`、`quarantined_at_s`、`rollback_tokens` 以及窗口结束时待回滚的 `pending_rollback_tokens`。全停按墙钟区间并集计入 `global_stall_s`。
+
+在随仓 SDC 算例中，第 2 步的检查点在 21 秒写完，24 秒首次污染。到 72 秒检出时，第 4、6 步已先后写完，两代都继承了污染。全组回到第 2 步，丢弃其后的 32 个已提交 token；78 秒恢复就绪，88 秒首次重新提交。48 秒检测窗口和 6 秒全停在账本中分别可查。[配置与假设](../../../examples/training_reliability_sdc.yaml)
 
 ### Host 内存检查点
 
@@ -80,12 +101,15 @@ python -m supernode_sim training-reliability examples/training_reliability_tiere
 
 ## 读取结果与校准
 
+比较恢复方案时，以同模型、同满编规模、同 batch 和序列长度的健康吞吐 `Q0` 为基线。等效 TTR = 最终保留的有效 token / (`Q0` × 观察墙钟)；有效 MFU = 健康 MFU × 等效 TTR。分列健康期检查点或在线校验开销、全停秒数、降级运行秒数及吞吐、回滚的完整步与未完成步。若健康基线已含某项常态开销，就沿用该基线。相互独立的损失可折算为全停时间、降级期间相对健康吞吐的缺口、被丢弃进度的健康等效秒数；若已量到追回原进度，避免再叠加同一段重算。
+
 `training_reliability.csv` 给出每种规模、策略、敏感性条件的汇总。`training_reliability.json` 保存每次试验、输入、首轮试验的全部事件记录和按故障类型汇总的恢复分位。相同装机拓扑、种子和故障率下，核对各策略的 `trace_sha256` 即可确认使用同一物理轨迹。降低单卡率时在基准轨迹中按概率保留事件，升高时叠加独立事件。其余根因和显式注入沿用原时刻与物理位置。半恢复时间场景缩放检测、物理维修、替换、隔离、重建和加载耗时，检查点写入时间单独控制。
 
 - `wall_s_p50/p95` 按所有试验求最近秩分位。观察结束时尚未完工记为右删失，超出可观测范围的工期分位为 `null`。净吞吐与卡时按每次试验实际观察到的进度计算。
 - `rollback_tokens` 是已提交后又被回滚的 token。故障时未完成的步以 `discarded_partial_token_equivalent` 记录。净吞吐的分子只计最终保留的有效 token。完工时刻取最后一次优化步提交，周期性保存只在后面还有训练工作时执行。
 - `lost_card_hours` 等于总装机卡时减去产生已保留 token 所需的等效健康在用卡时，包含预留卡时与活跃卡损失。`effective_training_fraction` 按健康吞吐折算有效训练时间。最后一批超出预算的 token 不计收益。
-- 事件的 `first_commit_at_s` 记录故障后首次成功提交优化步，`full_capacity_at_s` 记录当前全部受损资源和通信恢复就绪，`full_throughput_at_s` 记录首个满编、健康步的开始。物理维修另计，各 `*_due_s` 是单次事件的计划时刻。按根因汇总的 `observed_p50_s/p95_s` 仅对观测到的终点计算，并列出尚未观测到的个数。
+- 按根因查看 `recovery_latency_by_fault` 的 P50/P95 和未观测数量。`interruption_stall_s` 是该事件的实际全停（SDC 从隔离起算），资源降速期间可继续训练时为零。`first_commit_at_s` 记录首次成功提交，`full_capacity_at_s` 记录受损资源与通信就绪，`full_throughput_at_s` 记录首个满编健康步开始。单次事件的 `*_due_s` 是计划时刻。多个事件若共享停顿，试验总量取 `global_stall_s`。
+- 只看缺少副本期间的吞吐，用 `degraded_replica_net_tokens_per_execution_s`。它以这些步最终保留的 token 除以执行秒数，排除全停和保存；计算整场工期或有效 MFU 时使用包含这些时间的总墙钟。
 
 规模示例以 100 亿有效 token 为目标，每组 32 条轨迹。在 102,400 卡、每 SU 1,024 卡的基准场景，全局重启、域内热备、按副本续训的 P50 工期依次为 17.94、11.48、9.96 小时。全局重启时，256 卡 SU 基准为 19.88 小时。只将大 SU 方案的各项恢复时长增加 20% 或 40%，对应 P50 为 19.59 或 21.42 小时。这两个样本点展示了恢复代价如何改变排序，实际选型应替换两种拓扑各自的步时和故障参数。[参数与随机种子](../../../examples/training_reliability_scaling.yaml)
 

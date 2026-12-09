@@ -21,7 +21,8 @@ CASES = {1: '10T 随集群扩展', 2: '10T 随超节点扩展', 3: '模型与集
          4: '硬件与等算力对照', 5: '故障、恢复与主备资源'}
 CSV_FIELDS = ('id target installed active resource_utilization target_delta reserved_cards idle_cards cp ep fsdp '
               'expert_fsdp outer_dp recovery_unit mapping schedule status reason hbm_peak_bytes hbm_limit_bytes '
-              'global_batch_size effective_tokens step_time_s mfu ttr effective_mfu fleet_effective_mfu').split()
+              'global_batch_size effective_tokens gradient_accumulation redistributable_step_fraction '
+              'step_time_s mfu ttr effective_mfu fleet_effective_mfu').split()
 
 
 def _json(path, obj):
@@ -72,6 +73,11 @@ def _comparisons(rows):
         elif 4 in r['cases'] and r['variant'] in ('reference', 'equal_peak'):
             hw, target = '950DT', 100_000
         ref = refs.get((r['model'], hw, r['bucket'], r['local_sequence_length'], target, su))
+        if r['variant'].startswith('mttr_') and r['policy'].get('spares'):
+            spare_variant = f"spares_{r['policy']['spares']}"
+            ref = next((s for s in rows if s['variant'] == spare_variant and s['model'] == r['model']
+                        and s['target'] == target and s['bucket'] == r['bucket']
+                        and s['local_sequence_length'] == r['local_sequence_length']), None)
         if r['variant'] == 'half_hbm_ddr':
             ref = next((s for s in rows if s['variant'] == 'half_hbm_capacity' and
                         s['bucket'] == r['bucket'] and s['local_sequence_length'] == r['local_sequence_length']), None)
@@ -215,7 +221,7 @@ def render(bundle):
             for case,name in CASES.items()]))
     else:
         out.append('<p>单卡吞吐使用实际参训卡数与有效 token。两列线性度取同桶、同模型、同本地长度的 950DT 基线。'
-                   '收益为候选域内重新选优后的百分点差值。所有策略数值均可在原始候选表中复查。</p>')
+                   '外层 DP 的三种批量策略固定参照布局，其余收益为候选域内重新选优后的百分点差值。各策略数值可在原始候选表中复查。</p>')
         out.append('<h2>950DT 十万与二十万卡的主要瓶颈</h2>'+_table(
             ['场景','最大暴露通信域','该域占步时 %','HBM 准入余量 GB/卡','可靠性损失 MFU 百分点'],
             [(r['case'],r['axis'].upper(),r['axis_exposed_step_pct'],r['hbm_headroom_GB'],r['recovery_mfu_cost_pp'])
@@ -242,14 +248,20 @@ def render(bundle):
                     [(r['id'],d['fsdp'],d['outer_dp'],d['active'],d['ep'],100*d['effective_mfu'],d['global_batch_size'],
                       d['step_time_s']) for r in selected for d in r.get('best_by_fsdp',{}).values()])+'</details>')
             if case == 5:
-                out.append('<details><summary>故障后提交、备用卡与恢复时间</summary>'+_table(
-                    ['场景','预留卡','健康 GBS','观测到的提交 GBS','建链预算 s','故障至首次提交 P50 s','全停墙钟 %','检查点墙钟 %'],
-                    [(r['id'],r['reserved_cards'],r['global_batch_size'],r['observed_global_batch_sizes'],
-                      r['recovery_policy']['rebuild_s'],r['first_commit_latency_s']['p50'],
+                out.append('<details><summary>故障后提交、备用卡与恢复时间</summary>'
+                    '<p>三种外层 DP 策略使用同一布局与故障轨迹。180 秒是单卡故障时有健康备卡、可读状态的快恢假设。'
+                    'MTTR 扫描与同备卡档的 180 秒场景比较，原卡先修好时按实际可用时间恢复。'
+                    '满编就绪表示所有受损资源可用，满吞吐表示首个健康满编步开始。P50 按观测到的终点计算，删失数见 study.json。</p>'+_table(
+                    ['场景','成员与批量策略','预留卡','健康 GBS','观测提交 GBS','单卡状态就绪预算 s','首次提交 P50 s',
+                     '满编就绪 P50 s','满吞吐 P50 s','降级墙钟 %','全停墙钟 %','检查点墙钟 %'],
+                    [(r['id'],r['policy'].get('batch_policy'),r['reserved_cards'],r['global_batch_size'],r['observed_global_batch_sizes'],
+                      r.get('single_card_state_ready_budget_s', r.get('single_fault_restart_budget_s')),r['first_commit_latency_s']['p50'],
+                      r.get('full_capacity_latency_s', {}).get('p50'),r.get('full_throughput_latency_s', {}).get('p50'),
+                      _metric_pct(r, 'degraded_window_fraction'),
                       100*r['recovery_wall_fractions']['stalled'],100*r['recovery_wall_fractions']['checkpoint'])
                      for r in selected if r['status']=='feasible'])+'</details>')
         if bundle['design_deltas']:
-            out.append('<h2>可优先验证的设计改动</h2><p>下表按设备、网络、存储、掩盖和恢复各列出有效 MFU 正向增益最大的对照。各点均按固定本地负载重新选优，实际选型还需用实测校准并核算成本。</p>')
+            out.append('<h2>可优先验证的设计改动</h2><p>下表按设备、网络、存储、掩盖和恢复各列出有效 MFU 正向增益最大的对照。外层 DP 恢复策略沿用参照布局，其他候选按固定本地负载选优。</p>')
             selected = {}
             for change in bundle['design_deltas']:
                 name = change['change']

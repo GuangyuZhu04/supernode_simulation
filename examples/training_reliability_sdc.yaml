@@ -1,0 +1,27 @@
+# The next two checkpoints inherit the corruption before the detector fires.
+target_tokens: 64
+horizon_s: 180
+clusters:
+  four_ranks:
+    installed_cards: 4
+    su_size: 4
+    cards_per_host: 2
+    cards_per_replica: 2
+    tokens_per_replica_step: 4
+    step_time_s: 10
+    source: {status: assumed, description: 'Two independent replicas produce eight normalized useful tokens together per step.'}
+checkpoint_interval_steps: 2
+host_checkpoint: {weight_shard_bytes: 250, other_state_shard_bytes: 750, d2h_Bps: 1000, h2d_Bps: 1000}
+faults:
+  numerical_corruption: {scope: card, behavior: silent_corruption, detect_s: 48, repair_s: 3}
+trace: [{at_s: 24, fault: numerical_corruption, target: 0}]
+policies:
+  verified_checkpoint:
+    mode: tiered
+    actions:
+      numerical_corruption: {kind: trusted_rollback, rebuild_s: 2}
+sources:
+  trusted_state:
+    status: assumed
+    description: 'Keep the last complete pre-onset generation on an independent host. Onset, detection delay, repair and effective copy rates are synthetic.'
+    uri: https://chatgpt.com/share/6b16a76b-69f4-83e8-bc95-9951b392cfd6
