@@ -140,6 +140,7 @@ function renderForm() {
   $('#topology-select').disabled = Boolean(hasExplicit);
   $('#topology-select option[value="explicit"]').disabled = !hasExplicit;
   $('#explicit-topology-note').hidden = !hasExplicit;
+  $('#rail-settings').hidden = config.hardware?.topology !== 'rail_clos';
   $('#su-bandwidth').disabled = Boolean(hasExplicit);
   $('#so-bandwidth').disabled = Boolean(hasExplicit);
   text('#model-name', config.model && config.model.name || '自定义模型');
@@ -620,6 +621,7 @@ function attachEvents() {
     else if (input.type === 'number') value = editedValue === '' ? null : Number(editedValue) * (Number(input.dataset.scale) || 1);
     else value = editedValue;
     setPath(input.dataset.path, value);
+    if (input.dataset.path === 'hardware.topology') clearInactiveRailSettings(state.config);
     if (input.dataset.path === 'execution.sequence_parallel' && state.config.features?.sequence_parallel != null) setPath('features.sequence_parallel', value);
     if (input.dataset.path === 'workload.batch_size' && state.scenario === 'training') {
       setPath('workload.input_lengths', []); setPath('workload.output_lengths', []);
@@ -918,12 +920,18 @@ function renderInputTopology(config) {
     ['拓扑类型', h.topology, 'hardware.topology'], ['路由策略', h.routing_policy, 'hardware.routing_policy'],
     ['NPU 总数 / 每 SU 卡数', inputScalar(npu) + ' / ' + inputScalar(su), 'hardware.npu_count / hardware.su_size'],
     ['Scale-up 域数', suCount], ['主机数', hosts],
-    ['Scale-out 域数', '原生配置未单独声明，不从 SU 数推断'],
+    ...(h.topology === 'rail_clos' ? [
+      ['SO 轨数', h.scale_out?.rail_count, 'hardware.scale_out.rail_count'],
+      ['SO 互通方式', h.scale_out?.rail_connectivity, 'hardware.scale_out.rail_connectivity'],
+    ] : [['Scale-out 域数', '原生配置未单独声明，不从 SU 数推断']]),
     ['Mesh 宽度', h.mesh_width, 'hardware.mesh_width'], ['Leaf 分组大小', h.leaf_size, 'hardware.leaf_size'],
     ['显式有向链路', Array.isArray(h.explicit_links) ? h.explicit_links.length + ' 条' : inputScalar(h.explicit_links), 'hardware.explicit_links'],
     ['指定路由', h.routes && typeof h.routes === 'object' && !Array.isArray(h.routes) ? Object.keys(h.routes).length + ' 条' : inputScalar(h.routes), 'hardware.routes']
   ]);
   inputExtraFacts(host, [['NPU 总数', 'hardware.npu_count'], ['每 SU 卡数', 'hardware.su_size']]);
+  if (h.topology === 'rail_clos' && h.scale_out?.group_clos != null) {
+    inputFields(host, h.scale_out.group_clos, 'hardware.scale_out.group_clos', 'Group 一级与分轨二级交换机端口');
+  }
   inputNote(host, 'SU / SO 是链路类别。显式图的边、路由与共享组保留在下方；域成员不能由型号名称、链路类别或域数量猜测。');
   const topology = {};
   ['topology', 'routing_policy', 'npu_count', 'su_size', 'npus_per_host', 'mesh_width', 'leaf_size', 'explicit_links', 'routes'].forEach(key => { if (Object.hasOwn(h, key)) topology[key] = h[key]; });
@@ -1275,6 +1283,16 @@ function ensureInputEditorReady() {
   }
   if (!state.config) throw new Error('尚无当前配置，请先选择预设或导入 JSON。');
 }
+function clearInactiveRailSettings(config) {
+  const hardware = config.hardware;
+  if (hardware.topology === 'rail_clos' || !hardware.scale_out) return;
+  for (const key of ['rail_count', 'rail_connectivity', 'group_clos']) {
+    if (hardware.scale_out[key] != null) {
+      delete hardware.scale_out[key];
+      inputMarkSource(config, ['hardware', 'scale_out', key], '切换拓扑时移除多轨 Clos 字段。');
+    }
+  }
+}
 function commitInputValue(tokens, value) {
   ensureInputEditorReady();
   assertInputFinite(value);
@@ -1283,6 +1301,7 @@ function commitInputValue(tokens, value) {
   const next = tokens.length ? clone(previous) : clone(value);
   if (!next || typeof next !== 'object' || Array.isArray(next)) throw new Error('完整配置必须是 JSON 对象。');
   if (tokens.length) inputSetOwn(next, tokens, value);
+  if (tokens.join('.') === 'hardware.topology') clearInactiveRailSettings(next);
   if (tokens.join('.') === 'execution.sequence_parallel' && next.features?.sequence_parallel != null) {
     next.features.sequence_parallel = value;
     inputMarkSource(next, ['features', 'sequence_parallel'], 'SP 开关修改同步至已有的顶层同名配置。');
@@ -1345,7 +1364,9 @@ addInputSpecs('execution.fsdp_domain.dense_degree execution.fsdp_domain.expert_d
 inputEditSpecs.set('execution.fsdp_domain.implementation', {type: 'select', choices: ['fsdp', 'fsdp2']});
 addInputSpecs('targets.throughput_tokens_s', {type: 'number', unit: 'tokens/s', nullable: true});
 addInputSpecs('model.architecture.tie_embeddings execution.sequence_parallel execution.reshard_after_forward execution.sync_each_microbatch execution.prefetch execution.features.optimizer_offload execution.features.activation_checkpointing execution.features.engram.enabled hardware.remote.enabled hardware.ssd.enabled', {type: 'boolean'});
-inputEditSpecs.set('hardware.topology', {type: 'select', choices: ['full_mesh', 'mesh', 'clos', 'fat_tree', 'explicit']});
+inputEditSpecs.set('hardware.topology', {type: 'select', choices: ['full_mesh', 'mesh', 'clos', 'rail_clos', 'fat_tree', 'explicit']});
+addInputSpecs('hardware.scale_out.rail_count', {type: 'number', integer: true});
+inputEditSpecs.set('hardware.scale_out.rail_connectivity', {type: 'select', choices: ['all_cards', 'same_number']});
 inputEditSpecs.set('hardware.routing_policy', {type: 'select', choices: ['shortest_hop', 'su_so']});
 inputEditSpecs.set('model.attention_kind', {type: 'select', choices: ['mha', 'gqa', 'mqa', 'latent']});
 inputEditSpecs.set('workload.scenario', {type: 'select', choices: ['inference', 'training']});

@@ -6,6 +6,21 @@ const assert = require('node:assert/strict');
 const {test} = require('node:test');
 const {fixture, harness} = require('./web_frontend_harness.cjs');
 
+test('rail Clos input controls edit routing and shed rail fields when leaving the template', async () => {
+  const h = harness();
+  await h.call('beginInputEditing');
+  await h.call('commitInputValue', ['hardware', 'topology'], 'rail_clos');
+  await h.call('commitInputValue', ['hardware', 'scale_out', 'rail_count'], 16);
+  await h.call('commitInputValue', ['hardware', 'scale_out', 'rail_connectivity'], 'same_number');
+  await h.call('commitInputValue', ['hardware', 'scale_out', 'group_clos'], {ubls_per_group: 8});
+  assert.equal(h.json('state.config.hardware.scale_out.rail_count'), 16);
+  assert.equal(h.json('state.config.hardware.scale_out.rail_connectivity'), 'same_number');
+  await h.call('commitInputValue', ['hardware', 'topology'], 'clos');
+  assert.equal(h.evaluate("'rail_count' in state.config.hardware.scale_out"), false);
+  assert.equal(h.evaluate("'rail_connectivity' in state.config.hardware.scale_out"), false);
+  assert.equal(h.evaluate("'group_clos' in state.config.hardware.scale_out"), false);
+});
+
 test('PD pool counts stay consistent in the form, overview and live edits', async () => {
   const config = fixture();
   config.execution.features.prefill_decode_disaggregation = {enabled: true};

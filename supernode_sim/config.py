@@ -237,10 +237,156 @@ class LinkSpec(Spec):
         return self
 
 
+class UplinkFabricSpec(Spec):
+    """Per-group access units and the fleet-wide ingress budget of each upper rail."""
+    group_access_units: Annotated[StrictInt, Field(gt=0)]
+    switches_per_rail: Annotated[StrictInt, Field(gt=0, description="Switch count per rail, or position limit for a legacy aggregate budget")]
+    # Legacy profiles supply one aggregate port count for the entire rail.
+    rail_capacity_ports: StrictInt | None = Field(default=None, gt=0)
+    ports_per_switch: StrictInt | None = Field(default=None, gt=0)
+    active_ports_per_switch: StrictInt | None = Field(default=None, gt=0)
+
+    @model_validator(mode='after')
+    def validate_port_counts(self):
+        if self.rail_capacity_ports is not None:
+            if self.ports_per_switch is not None or self.active_ports_per_switch is not None:
+                raise ValueError('use either rail_capacity_ports or per-switch port counts')
+        elif self.ports_per_switch is None or self.active_ports_per_switch is None:
+            raise ValueError('a switch inventory requires ports_per_switch and active_ports_per_switch')
+        elif self.active_ports_per_switch > self.ports_per_switch:
+            raise ValueError('active_ports_per_switch exceeds ports_per_switch')
+        return self
+
+    @model_serializer(mode='wrap')
+    def omit_unused_port_counts(self, handler):
+        return {key: value for key, value in handler(self).items() if value is not None}
+
+    def active_ports_per_rail(self):
+        """Enabled upper port count (port equivalents for legacy budgets)."""
+        if self.rail_capacity_ports is not None:
+            return self.rail_capacity_ports
+        return self.switches_per_rail * self.active_ports_per_switch
+
+
+class GroupClosSpec(Spec):
+    """Two-tier SO with shared slot lines or dedicated NPU-to-rail-leaf ports."""
+    ubls_per_group: Annotated[StrictInt, Field(gt=0)] = 8
+    leaf_down_ports: Annotated[StrictInt, Field(gt=0)] = 128
+    leaf_down_port_Bps: float = Field(default=50e9, gt=0)
+    leaf_up_ports: Annotated[StrictInt, Field(gt=0)] = 64
+    leaf_up_port_Bps: float = Field(default=100e9, gt=0)
+    spine_ports_per_side: Annotated[StrictInt, Field(gt=0)] = 100
+    spine_port_Bps: float = Field(default=50e9, gt=0)
+    card_links_per_npu: Annotated[StrictInt, Field(gt=0)] | None = None
+    card_line_Bps: float | None = Field(default=None, gt=0)
+    card_so_ports_per_attachment: Annotated[StrictInt, Field(gt=0)] | None = None
+    leaf_down_lanes_per_port: Annotated[StrictInt, Field(gt=0)] | None = None
+    uplink_fabric: UplinkFabricSpec | None = None
+
+    @model_validator(mode='after')
+    def coherent_card_port(self):
+        fields = (self.card_links_per_npu, self.card_line_Bps,
+                  self.card_so_ports_per_attachment, self.leaf_down_lanes_per_port)
+        if any(x is not None for x in fields) and any(x is None for x in fields):
+            raise ValueError('dedicated group_clos needs card_links_per_npu, card_line_Bps, '
+                             'card_so_ports_per_attachment and leaf_down_lanes_per_port together')
+        if self.uplink_fabric is not None and self.card_links_per_npu is not None:
+            raise ValueError('uplink_fabric uses one SO line per NPU')
+        return self
+
+    @model_serializer(mode='wrap')
+    def omit_unused_card_port_fields(self, handler):
+        data = handler(self)
+        if self.uplink_fabric is not None:
+            data.pop('spine_ports_per_side', None)
+        return {key: value for key, value in data.items() if value is not None}
+
+    def card_attachment_Bps(self):
+        """One logical attachment, bounded by endpoint lines and one full-width L1 port."""
+        if self.card_links_per_npu is None:
+            raise ValueError('card_attachment_Bps requires dedicated group_clos card ports')
+        return min(self.card_links_per_npu * self.card_line_Bps, self.leaf_down_port_Bps)
+
+    def validate_wiring(self, cards, ubl_size, slot_size, rails):
+        group_size = self.ubls_per_group * ubl_size
+        if cards % group_size or ubl_size % slot_size:
+            raise ValueError('group_clos requires complete groups, UBLs and slots')
+        if self.uplink_fabric is not None:
+            units = self.uplink_fabric.group_access_units
+            if rails % units or self.leaf_up_ports % rails:
+                raise ValueError('uplink_fabric requires equal rail counts per access unit and equal uplink bundles per rail')
+            if group_size // units > self.leaf_down_ports:
+                raise ValueError('uplink_fabric access unit needs one downlink per attached NPU')
+            return
+        if self.card_links_per_npu is not None:
+            # One switch per rail receives one same-number NPU from each slot.
+            if group_size // rails > self.leaf_down_ports:
+                raise ValueError('group_clos rail leaf needs one dedicated downlink per same-number NPU')
+        else:
+            if group_size // slot_size > self.leaf_down_ports:
+                raise ValueError('group_clos leaf needs one downlink for each slot in the group')
+            if rails > self.leaf_up_ports:
+                raise ValueError('group_clos leaf needs one uplink for each rail')
+        if cards // group_size > 2 * self.spine_ports_per_side:
+            raise ValueError('group_clos spine has fewer full-duplex ports than attached groups')
+
+    def uplink_Bps(self, configured_limit=None):
+        """Line rate for one group-to-rail link, before SO efficiency."""
+        if self.uplink_fabric is not None and self.uplink_fabric.active_ports_per_switch is not None:
+            # Group-side trunks and the upper switches' individual ports are
+            # different cuts. The upper port service is shared across senders.
+            port = self.leaf_up_port_Bps
+        else:
+            port = min(self.leaf_up_port_Bps, self.spine_port_Bps)
+        return min(port, configured_limit) if configured_limit is not None else port
+
+    def bundle_Bps(self, rails, configured_limit=None):
+        """Nominal one-way group-to-rail bandwidth across its parallel uplinks."""
+        if self.uplink_fabric is None:
+            return self.uplink_Bps(configured_limit)
+        if rails < 1 or self.leaf_up_ports % rails:
+            raise ValueError('group uplinks must divide evenly across upper rails')
+        bundle = self.leaf_up_ports // rails * self.uplink_Bps()
+        return min(bundle, configured_limit) if configured_limit is not None else bundle
+
+    def rail_capacity_Bps(self):
+        """Shared ingress service of one physical rail across all installed groups."""
+        if self.uplink_fabric is None:
+            raise ValueError('rail_capacity_Bps requires an uplink_fabric')
+        return self.uplink_fabric.active_ports_per_rail() * self.spine_port_Bps
+
+
 class ScaleOutLinkSpec(LinkSpec):
     host_injection_Bps: float | None = Field(default=None, gt=0,
         description='Aggregate scale-out NIC bandwidth per host and direction, before efficiency. '
                     'Omit to retain the per-device injection_Bps shared-host limit.')
+    rail_count: Literal[8, 16] | None = Field(default=None,
+        description='SO rails in the two-tier rail_clos fabric. Each NPU attaches to rank modulo rail_count.')
+    rail_connectivity: Literal['all_cards', 'same_number'] | None = Field(default=None,
+        description='all_cards shares the spine layer across rails. same_number has a separate spine per card position.')
+    group_clos: GroupClosSpec | None = Field(default=None,
+        description='Groups of UBLs connect to full-duplex rail spines. Dedicated card attachments '
+                    'use one leaf per group and rail, with one downlink per same-number card. '
+                    'Switch port rates are nominal bytes/s per direction before scale_out.efficiency.')
+
+
+def validate_rail_topology(kind, count, su_size, host_size, rails, connectivity, routes, links, group_clos=None):
+    if kind != 'rail_clos':
+        if rails is not None or connectivity is not None or group_clos is not None:
+            raise ValueError('scale_out rail settings require topology=rail_clos')
+        return
+    if rails not in (8, 16) or connectivity not in ('all_cards', 'same_number'):
+        raise ValueError('rail_clos requires scale_out.rail_count and scale_out.rail_connectivity')
+    if su_size <= 0 or host_size <= 0 or count <= 0 or count % su_size or su_size % rails:
+        raise ValueError('rail_clos requires complete SU domains and equal rail membership per SU')
+    if connectivity == 'same_number' and rails != host_size:
+        raise ValueError('same_number requires one rail per card position in the host')
+    if group_clos is not None:
+        if connectivity != 'same_number':
+            raise ValueError('group_clos requires same_number rail connectivity')
+        group_clos.validate_wiring(count, su_size, host_size, rails)
+    if routes or links:
+        raise ValueError('rail_clos defines its physical paths and does not accept routes or explicit_links')
 
 
 class ExternalMemorySpec(Spec):
@@ -562,7 +708,7 @@ class HardwareSpec(Spec):
     npu_count: int = Field(default=8, gt=0)
     su_size: int = Field(default=8, gt=0)
     npus_per_host: int = Field(default=8, gt=0)
-    topology: Literal['full_mesh', 'mesh', 'clos', 'fat_tree', 'explicit'] = 'full_mesh'
+    topology: Literal['full_mesh', 'mesh', 'clos', 'fat_tree', 'explicit', 'rail_clos'] = 'full_mesh'
     routing_policy: Literal['shortest_hop', 'su_so'] = 'shortest_hop'
     routing_algorithm: Literal['shortest_hop', 'ecmp_hash'] = 'shortest_hop'
     routing_seed: StrictInt = 0
@@ -589,6 +735,11 @@ class HardwareSpec(Spec):
         data = handler(self)
         if not self.bandwidth_schedules:
             data.pop('bandwidth_schedules', None)
+        if self.scale_out.rail_count is None:
+            for key in ('rail_count', 'rail_connectivity'):
+                data.get('scale_out', {}).pop(key, None)
+        if self.scale_out.group_clos is None:
+            data.get('scale_out', {}).pop('group_clos', None)
         return data
 
     @model_validator(mode='after')
@@ -600,6 +751,9 @@ class HardwareSpec(Spec):
             raise ValueError('su_size must divide npu_count')
         if self.topology == 'explicit' and not self.explicit_links:
             raise ValueError('explicit topology requires directed explicit_links')
+        validate_rail_topology(self.topology, self.npu_count, self.su_size, self.npus_per_host,
+                               self.scale_out.rail_count, self.scale_out.rail_connectivity,
+                               self.routes, self.explicit_links, self.scale_out.group_clos)
         ids = [e.id for e in self.explicit_links]
         if len(ids) != len(set(ids)):
             raise ValueError('explicit link IDs must be unique')

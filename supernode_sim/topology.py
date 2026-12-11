@@ -12,7 +12,7 @@ from copy import deepcopy
 from typing import Any
 
 from .cache import BoundedCache
-from .config import IOGroupSpec, validate_io_groups
+from .config import GroupClosSpec, IOGroupSpec, validate_io_groups, validate_rail_topology
 from .core import Allocation, Event, Graph, Resource
 from .routing import destination_hops, ecmp_path
 
@@ -74,8 +74,17 @@ class Topology:
         self.su = {"bandwidth_Bps": 4e11, "latency_s": 1e-6, "efficiency": .85, **hardware.get("scale_up", {})}
         self.so = {"bandwidth_Bps": 5e10, "latency_s": 5e-6, "efficiency": .8, **hardware.get("scale_out", {})}
         self.host = {"bandwidth_Bps": 64e9, "latency_s": 2e-6, "efficiency": .85, **hardware.get("host_link", {})}
-        self._build_resources()
-        self._build_network()
+        grouped = self.so.get('group_clos')
+        self.group_clos = GroupClosSpec.model_validate(grouped) if grouped is not None else None
+        self.dedicated_so = self.group_clos is not None and (
+            self.group_clos.card_links_per_npu is not None or self.group_clos.uplink_fabric is not None)
+        validate_rail_topology(self.kind, self.npu_count, self.su_size, self.npus_per_host,
+                               self.so.get('rail_count'), self.so.get('rail_connectivity'),
+                               self.routes, hardware.get('explicit_links'), self.group_clos)
+        self._build_shared_resources()
+        if self.kind != 'rail_clos':
+            self._build_all_endpoint_resources()
+            self._build_network()
 
     def _resource(self, key: str, capacity: float, unit: str = "byte/s", kind: str = "bandwidth") -> None:
         schedule = self.hardware.get('bandwidth_schedules', {}).get(key, ())
@@ -106,20 +115,28 @@ class Topology:
             return f"{endpoint}.dram"
         return f"{endpoint}.memory"
 
-    def _build_resources(self) -> None:
+    def _build_all_endpoint_resources(self) -> None:
+        hosts = math.ceil(self.npu_count / self.npus_per_host)
+        self._build_endpoint_resources(range(self.npu_count), range(hosts))
+
+    def _build_endpoint_resources(self, npu_indices, host_indices) -> None:
         npu = self.hardware.get("npu", {})
         cpu = self.hardware.get("cpu", {})
         flops = npu.get("flops", {"fp8": 2e15, "fp16": 1e15, "bf16": 1e15, "fp32": 5e13})
         effective_flops = flops.get(self.precision.get("compute", "fp16"), 1e15) if isinstance(flops, dict) else flops
-        for index in range(self.npu_count):
+        for index in npu_indices:
             node = f"npu{index}"
+            if f"{node}.hbm" in self.memory_caps:
+                continue
             self._memory(f"{node}.hbm", npu.get("hbm_bytes", 80e9), npu.get("hbm_Bps", 3e12))
             self._resource(f"{node}.compute", effective_flops * npu.get("efficiency", .6), "FLOP/s", "compute")
             for domain, params in (("SU", self.su), ("SO", self.so), ("host", self.host)):
                 for direction in ("tx", "rx"):
                     self._resource(f"{node}.{domain}.{direction}", (params.get("injection_Bps") or params["bandwidth_Bps"]) * params["efficiency"])
-        for index in range(math.ceil(self.npu_count / self.npus_per_host)):
+        for index in host_indices:
             node = f"cpu{index}"
+            if f"{node}.dram" in self.memory_caps:
+                continue
             self._memory(f"{node}.dram", cpu.get("dram_bytes", 2e12), cpu.get("dram_Bps", 4e11))
             self._resource(f"{node}.compute", cpu.get("flops", 1e12) * cpu.get("efficiency", .7), "FLOP/s", "compute")
             self._resource(f"{node}.iops", cpu.get("iops", 1e8), "operation/s", "iops")
@@ -128,8 +145,11 @@ class Topology:
                 # limit. An omitted override preserves the historical shared NIC.
                 host_injection = (self.so.get("host_injection_Bps") or
                                   self.so.get("injection_Bps") or self.so["bandwidth_Bps"])
-                self._resource(f"{node}.nic.{direction}", host_injection * self.so["efficiency"])
+                if not self.dedicated_so:
+                    self._resource(f"{node}.nic.{direction}", host_injection * self.so["efficiency"])
                 self._resource(f"{node}.host.{direction}", (self.host.get("injection_Bps") or self.host["bandwidth_Bps"]) * self.host["efficiency"])
+
+    def _build_shared_resources(self) -> None:
         for name in ("remote", "ssd"):
             params = self.hardware.get(name, {})
             if params.get("enabled", False):
@@ -140,12 +160,14 @@ class Topology:
             for direction in directions:
                 self._resource(f"io:{group['id']}.{direction}", group['bandwidth_Bps'] * group['efficiency'])
 
-    def _edge(self, eid: str, src: str, dst: str, params: dict[str, Any], domain: str, shared_group: str | None = None, shared_Bps: float | None = None) -> None:
+    def _edge(self, eid: str, src: str, dst: str, params: dict[str, Any], domain: str, shared_group: str | None = None,
+              shared_Bps: float | None = None, *, physical_id: str | None = None) -> None:
         if eid in self.links:
             raise ValueError(f"Duplicate directed link ID: {eid}")
         bandwidth = float(params["bandwidth_Bps"]) * params.get("efficiency", 1.0)
-        resource = f"link:{eid}"
-        self._resource(resource, bandwidth)
+        resource = f"link:{physical_id or eid}"
+        if resource not in self.resources:
+            self._resource(resource, bandwidth)
         shared = None
         if shared_group:
             shared = f"shared:{shared_group}"
@@ -225,6 +247,10 @@ class Topology:
                     self._pair(f"cpu{index}", f"{name}0", params, "remote")
 
     def populate(self, graph: Graph, *, training_hbm_fraction: float | None = None) -> None:
+        if self.kind == "rail_clos":
+            # Full event simulations may refer to compute and memory for any rank.
+            # Standalone route and transfer probes only instantiate touched endpoints.
+            self._build_all_endpoint_resources()
         graph.resources.update(self.resources)
         graph.memory_caps.update(self.memory_caps)
         if training_hbm_fraction is not None:
@@ -257,7 +283,187 @@ class Topology:
                 'full duplex separates directions, shared duplex sums both. These capacity constraints '
                 'do not add physical link bytes or imply GPU-NIC switching/rail selection.')
 
-    def path(self, src: str, dst: str) -> tuple[str, ...]:
+        if self.kind == 'rail_clos':
+            graph.metadata['topology'].update(
+                rail_count=self.so['rail_count'], rail_connectivity=self.so['rail_connectivity'],
+                clos_model='Two-tier SO leaf/spine, one SO port per card, shared directional leaf uplinks',
+                routing='SU within each physical SU domain, SO between domains')
+            if self.group_clos is not None and self.group_clos.uplink_fabric is not None:
+                graph.metadata['topology'].update(
+                    group_clos=self.group_clos.model_dump(),
+                    clos_model='Each NPU has one SO line to its group access unit. Each group has a '
+                               'parallel uplink bundle to every upper rail. Groups share the ingress '
+                               'capacity of each rail. Upper switch positions are represented as a rail fabric.')
+                fabric = self.group_clos.uplink_fabric
+                if fabric.active_ports_per_switch is not None:
+                    graph.metadata['topology'].update(
+                        installed_ports_per_upper_rail=fabric.switches_per_rail * fabric.ports_per_switch,
+                        active_ports_per_upper_rail=fabric.active_ports_per_rail(),
+                        effective_upper_rail_ingress_Bps=self.group_clos.rail_capacity_Bps() * self.so['efficiency'])
+            elif self.group_clos is not None:
+                attachment = ('Each NPU bonds its SO ports into one dedicated downlink on its rail leaf.'
+                              if self.dedicated_so else 'One SO cable per slot to a shared group leaf.')
+                graph.metadata['topology'].update(
+                    group_clos=self.group_clos.model_dump(),
+                    clos_model=attachment + ' One spine per rail. Each group attaches once to each spine. '
+                               'Even/odd groups use sides A/B, with port index group // 2 on each side.')
+
+    def _rail_endpoint(self, node: str) -> int | None:
+        """Materialize a valid card/host and return its index; external memory has none."""
+        prefix, suffix = node[:3], node[3:]
+        if prefix in ('npu', 'cpu') and suffix.isascii() and suffix.isdigit():
+            index = int(suffix)
+            limit = self.npu_count if prefix == 'npu' else math.ceil(self.npu_count / self.npus_per_host)
+            if index < limit and node == f'{prefix}{index}':
+                if self.memory_for(node) not in self.resources:
+                    if prefix == 'npu':
+                        self._build_endpoint_resources((index,), (index // self.npus_per_host,))
+                    else:
+                        self._build_endpoint_resources((), (index,))
+                return index
+        if node in ('remote0', 'ssd0') and self.memory_for(node) in self.resources:
+            return None
+        raise ValueError(f'Unknown memory endpoint: {node}')
+
+    def _rail_edge(self, src, dst, params, domain, *, physical_ends=None, spine_group=None, leaf_down_port=None):
+        eid = f'{src}>{dst}:{domain}'
+        if eid not in self.links:
+            reverse = {'H2D': 'D2H', 'D2H': 'H2D'}.get(domain, domain)
+            a, b = physical_ends or (src, dst)
+            self._edge(eid, src, dst, params, domain, physical_id=f'{a}>{b}:{domain}')
+            back = f'{dst}>{src}:{reverse}'
+            self._edge(back, dst, src, params, reverse, physical_id=f'{b}>{a}:{reverse}')
+            if spine_group is not None:
+                port = f'{"AB"[spine_group % 2]}{spine_group // 2}'
+                self.links[eid]['spine_port'] = self.links[back]['spine_port'] = port
+            if leaf_down_port is not None:
+                self.links[eid]['leaf_down_port'] = self.links[back]['leaf_down_port'] = leaf_down_port
+        return eid
+
+    def _group_so_path(self, left: int, right: int, rail: int) -> tuple[str, ...]:
+        group_size = self.su_size * self.group_clos.ubls_per_group
+        src_group, dst_group = left // group_size, right // group_size
+        if self.group_clos.uplink_fabric is not None:
+            return self._fabric_uplink_path(left, right, rail, group_size, src_group, dst_group)
+        if self.dedicated_so:
+            suffix = f'rail{rail}.leaf'
+            src_end, dst_end = f'npu{left}', f'npu{right}'
+            src_port = left % group_size // self.npus_per_host
+            dst_port = right % group_size // self.npus_per_host
+            attachment = self.group_clos.card_attachment_Bps()
+        else:
+            suffix = 'leaf'
+            src_end, dst_end = f'so.slot{left // self.npus_per_host}', f'so.slot{right // self.npus_per_host}'
+            src_port = dst_port = None
+            attachment = self.group_clos.leaf_down_port_Bps
+        src_leaf, dst_leaf = f'so.group{src_group}.{suffix}', f'so.group{dst_group}.{suffix}'
+        downlink = {**self.so, 'bandwidth_Bps': min(self.so['bandwidth_Bps'], attachment)}
+        route = [self._rail_edge(f'npu{left}', src_leaf, downlink, 'SO',
+                                 physical_ends=(src_end, src_leaf), leaf_down_port=src_port)]
+        if src_leaf != dst_leaf:
+            spine = f'so.rail{rail}.spine'
+            uplink = {**self.so, 'bandwidth_Bps': self.group_clos.uplink_Bps(self.so.get('uplink_Bps'))}
+            route.append(self._rail_edge(src_leaf, spine, uplink, 'SO', spine_group=src_group))
+            route.append(self._rail_edge(spine, dst_leaf, uplink, 'SO', spine_group=dst_group))
+        route.append(self._rail_edge(dst_leaf, f'npu{right}', downlink, 'SO',
+                                     physical_ends=(dst_leaf, dst_end), leaf_down_port=dst_port))
+        return tuple(route)
+
+    def _fabric_uplink_path(self, left, right, rail, group_size, src_group, dst_group):
+        spec = self.group_clos
+        rails = self.so["rail_count"]
+        positions = rails // spec.uplink_fabric.group_access_units
+        unit, unit_position = divmod(rail, positions)
+        src_unit, dst_unit = f'so.group{src_group}.unit{unit}', f'so.group{dst_group}.unit{unit}'
+        # Each unit serves the same contiguous block of positions in every PC16.
+        left_port = left % group_size // rails * positions + unit_position
+        right_port = right % group_size // rails * positions + unit_position
+        down = {**self.so, "bandwidth_Bps": min(self.so["bandwidth_Bps"], spec.leaf_down_port_Bps)}
+        route = [self._rail_edge(f'npu{left}', src_unit, down, 'SO', leaf_down_port=left_port)]
+        if src_group != dst_group:
+            fabric = f'so.rail{rail}.fabric'
+            bundle = {**self.so, "bandwidth_Bps": spec.bundle_Bps(rails, self.so.get("uplink_Bps"))}
+            for node in (src_unit, dst_unit):
+                up = f'{node}>{fabric}:SO'
+                if up not in self.links:
+                    # A message consumes the rail-wide sender-side budget once.
+                    self._edge(up, node, fabric, bundle, 'SO', f'so.rail{rail}.ingress', spec.rail_capacity_Bps())
+                    self._edge(f'{fabric}>{node}:SO', fabric, node, bundle, 'SO')
+            route.extend((f'{src_unit}>{fabric}:SO', f'{fabric}>{dst_unit}:SO'))
+        route.append(self._rail_edge(dst_unit, f'npu{right}', down, 'SO', leaf_down_port=right_port))
+        return tuple(route)
+
+    def _rail_fabric_path(self, left: int, right: int, domain: str | None) -> tuple[str, ...]:
+        src, dst = f'npu{left}', f'npu{right}'
+        src_su, dst_su = left // self.su_size, right // self.su_size
+        domain = domain or ('SU' if src_su == dst_su else 'SO')
+        if domain == 'SU':
+            if src_su != dst_su:
+                raise ValueError(f'No directed SU route from {src} to {dst}')
+            width = self.hardware.get('leaf_size') or self.npus_per_host
+            src_leaf = f'su{src_su}.leaf{left % self.su_size // width}'
+            dst_leaf = f'su{dst_su}.leaf{right % self.su_size // width}'
+            spine, port = f'su{src_su}.spine', self.su
+        else:
+            rails = self.so['rail_count']
+            src_rail, dst_rail = left % rails, right % rails
+            isolated = self.so['rail_connectivity'] == 'same_number'
+            if isolated and src_rail != dst_rail:
+                raise ValueError(f'No directed SO route from {src} (rail {src_rail}) to {dst} (rail {dst_rail})')
+            if self.group_clos is not None:
+                return self._group_so_path(left, right, src_rail)
+            src_leaf = f'so.rail{src_rail}.leaf{src_su}'
+            dst_leaf = f'so.rail{dst_rail}.leaf{dst_su}'
+            spine = f'so.rail{src_rail}.spine' if isolated else 'so.spine'
+            width, port = self.su_size // rails, self.so
+        route = [self._rail_edge(src, src_leaf, port, domain)]
+        if src_leaf != dst_leaf:
+            uplink = {**port, 'bandwidth_Bps': port.get('uplink_Bps') or width * port['bandwidth_Bps']}
+            route.extend((self._rail_edge(src_leaf, spine, uplink, domain),
+                          self._rail_edge(spine, dst_leaf, uplink, domain)))
+        route.append(self._rail_edge(dst_leaf, dst, port, domain))
+        return tuple(route)
+
+    def _rail_clos_path(self, src: str, dst: str, domain: str | None) -> tuple[str, ...]:
+        left, right = self._rail_endpoint(src), self._rail_endpoint(dst)
+        if domain is not None and (domain not in ('SU', 'SO') or not (src.startswith('npu') and dst.startswith('npu'))):
+            raise ValueError('Explicit SU/SO paths require two NPU endpoints')
+        if src == dst:
+            return ()
+        if src.startswith('npu') and dst.startswith('npu'):
+            return self._rail_fabric_path(left, right, domain)
+        if left is None or right is None:
+            # Enabled external memory connects directly to each host.
+            peer, index = (dst, right) if left is None else (src, left)
+            host = self.host_for(index) if peer.startswith('npu') else peer
+            if index is None:
+                host = 'cpu0'
+            external = src if left is None else dst
+            params = {'bandwidth_Bps': 1e11 if external == 'remote0' else 1e10,
+                      'latency_s': 5e-6, **self.hardware[external[:-1]]}
+            if left is None:
+                return (self._rail_edge(src, host, params, 'remote'),) + self.path(host, dst)
+            return self.path(src, host) + (self._rail_edge(host, dst, params, 'remote'),)
+        # A host uses its local attachment. For a different host, use the
+        # matching card position as the network endpoint in each host.
+        width = self.npus_per_host
+        offset = 0
+        if src.startswith('npu'):
+            offset = left % width
+        elif dst.startswith('npu'):
+            offset = right % width
+        a = left if src.startswith('npu') else min(left * width + offset, self.npu_count - 1)
+        b = right if dst.startswith('npu') else min(right * width + offset, self.npu_count - 1)
+        ingress = (self._rail_edge(src, f'npu{a}', self.host, 'H2D'),) if src.startswith('cpu') else ()
+        egress = (self._rail_edge(f'npu{b}', dst, self.host, 'D2H'),) if dst.startswith('cpu') else ()
+        fabric = self._rail_fabric_path(a, b, None) if a != b else ()
+        return ingress + fabric + egress
+
+    def path(self, src: str, dst: str, *, domain: str | None = None) -> tuple[str, ...]:
+        if self.kind == 'rail_clos':
+            return self._rail_clos_path(src, dst, domain)
+        if domain is not None:
+            raise ValueError('Explicit fabric selection requires topology=rail_clos')
         if src == dst:
             return ()
         key = (src, dst)
@@ -340,10 +546,14 @@ class Topology:
         self._route_cache[key] = route
         return route
 
-    def transfer(self, id: str, src: str, dst: str, size_bytes: float, deps: tuple[str, ...] = (), metadata: dict[str, Any] | None = None) -> Event:
+    def transfer(self, id: str, src: str, dst: str, size_bytes: float, deps: tuple[str, ...] = (), metadata: dict[str, Any] | None = None,
+                 *, domain: str | None = None) -> Event:
         if not math.isfinite(size_bytes) or size_bytes < 0:
             raise ValueError("Transfer size must be finite and nonnegative")
-        route = self.path(src, dst) if size_bytes else ()
+        if not size_bytes and self.kind == 'rail_clos':
+            self._rail_endpoint(src)
+            self._rail_endpoint(dst)
+        route = self.path(src, dst, domain=domain) if size_bytes else ()
         work: dict[str, float] = defaultdict(float)
         for endpoint in dict.fromkeys((src, dst)):
             resource = self.memory_for(endpoint)
@@ -479,6 +689,17 @@ class Topology:
             return tuple(deps)
         previous = tuple(deps)
         direct_ends = []
+        # Check the actual sends before publishing any work to the graph or
+        # streaming sink. Ring collectives repeat just the same n neighbor pairs.
+        if self.kind == 'rail_clos' and self.so['rail_connectivity'] == 'same_number':
+            if kind == 'all_to_all_v':
+                for i, row in enumerate(payload_matrix):
+                    for j, amount in enumerate(row):
+                        if i != j and amount:
+                            self.path(ranks[i], ranks[j])
+            elif size_bytes:
+                for i, src in enumerate(ranks):
+                    self.path(src, ranks[(i + 1) % n])
         phases = ("reduce_scatter", "all_gather") if kind == "all_reduce" else (kind,)
         for phase in phases:
             for step in range(n - 1):

@@ -1,0 +1,42 @@
+# Wired 950DT configuration from the 2026-12-08 UBL study.
+source:
+  status: assumed
+  description: >-
+    16 cards per slot, 128 per UBL, 16 UBLs per 2048-card island and four islands
+    per installation module. Two-tier SO Clos with one SO attachment per card
+    and full-rate aggregate uplinks. A four-hop path has 5 us round-trip latency.
+  uri: outputs/ascend-ubl-study-100pct-20261208/scenario.json
+hardware:
+  name: Ascend 950DT UBL 8192
+  npu_count: 8192
+  su_size: 128
+  npus_per_host: 16
+  topology: rail_clos
+  routing_policy: su_so
+  leaf_size: 16
+  npu:
+    hbm_bytes: 144000000000
+    hbm_Bps: 4000000000000
+    flops: {fp8: 1.0e+15}
+    efficiency: 1.0
+  cpu: {efficiency: 1.0}
+  scale_up:
+    bandwidth_Bps: 320000000000
+    injection_Bps: 320000000000
+    uplink_Bps: 5120000000000
+    latency_s: 2.5e-7
+    efficiency: 1.0
+  scale_out:
+    rail_count: 8
+    rail_connectivity: all_cards
+    bandwidth_Bps: 40000000000
+    injection_Bps: 40000000000
+    host_injection_Bps: 640000000000
+    uplink_Bps: null   # Cards attached to this leaf × single-card SO bandwidth.
+    latency_s: 6.25e-7
+    efficiency: 1.0
+  host_link:
+    bandwidth_Bps: 64000000000
+    injection_Bps: 64000000000
+    latency_s: 2.0e-6
+    efficiency: 1.0

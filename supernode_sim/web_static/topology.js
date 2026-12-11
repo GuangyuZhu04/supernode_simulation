@@ -3,7 +3,7 @@
 // Bounded views of the same templates implemented by topology.Topology.
 const topologyView = {view: 'domain', domain: 0, page: 0, selected: null};
 const topologyInteger = (value, fallback = 0) => Number.isSafeInteger(Number(value)) && Number(value) > 0 ? Number(value) : fallback;
-const topologyKinds = {full_mesh: 'Full mesh · 全连接', mesh: 'Mesh · 网格', clos: 'Clos · 叶脊', fat_tree: 'Fat tree · 叶脊模板', explicit: 'Explicit · 显式有向图'};
+const topologyKinds = {full_mesh: 'Full mesh · 全连接', mesh: 'Mesh · 网格', clos: 'Clos · 叶脊', rail_clos: 'Rail Clos · 多轨叶脊', fat_tree: 'Fat tree · 叶脊模板', explicit: 'Explicit · 显式有向图'};
 
 function topologyRank(config, physical) {
   const e = {...config.execution, ...config.features?.parallelism}, tp = topologyInteger(e.tp, 1), ep = topologyInteger(e.ep, 1), pp = topologyInteger(e.pp, 1), dp = topologyInteger(e.dp, 1);
@@ -76,13 +76,14 @@ function buildTopologyModel(config, options = {}) {
     const start = pageFor(groupCount, 8), stop = Math.min(groupCount, start + 8);
     const columns = Math.min(4, stop - start);
     model.width = Math.max(340, columns * 204 + 4);
-    model.nodes.push({id: 'so.spine', label: 'SO spine', kind: 'switch', x: model.width / 2, y: 27});
+    if (kind !== 'rail_clos') model.nodes.push({id: 'so.spine', label: 'SO spine', kind: 'switch', x: model.width / 2, y: 27});
     for (let domain = start; domain < stop; domain++) {
       const offset = domain - start, first = domain * suSize, count = Math.min(suSize, npuCount - first);
       const firstHost = Math.floor(first / perHost), lastHost = Math.floor((first + count - 1) / perHost);
       const rowCount = Math.min(columns, stop - start - Math.floor(offset / columns) * columns);
       const node = {id: 'su' + domain, label: 'SU ' + domain, kind: 'su', domain, count, first, last: first + count - 1, hosts: lastHost - firstHost + 1, x: model.width / 2 + ((offset % columns) - (rowCount - 1) / 2) * 204, y: 117 + Math.floor(offset / columns) * 133};
       model.nodes.push(node);
+      if (kind === 'rail_clos') continue;
       let defaultUplink = so.bandwidth_Bps * node.hosts;
       if (so.host_injection_Bps != null) {
         const perDevice = Math.min(so.bandwidth_Bps, so.injection_Bps || so.bandwidth_Bps);
@@ -95,6 +96,7 @@ function buildTopologyModel(config, options = {}) {
     model.height = stop - start > 4 ? 320 : 190;
     model.shownNodes = stop - start;
     model.note = '集群概览：展示 ' + model.shownNodes + ' / ' + groupCount + ' 个 SU 域。连线为每个 SU gateway 到共享 SO spine 的聚合上联；点击 SU 查看域内链路与物理卡。';
+    if (kind === 'rail_clos') model.note = '本页展示 ' + model.shownNodes + ' / ' + groupCount + ' 个 SU 域。点击 SU 查看域内链路，SO 叶脊连接见上图。';
     return model;
   }
   const domain = Math.max(0, Math.min(groupCount - 1, Math.floor(Number(options.domain) || 0)));
@@ -102,7 +104,8 @@ function buildTopologyModel(config, options = {}) {
   const first = domain * suSize, count = Math.min(suSize, npuCount - first), limit = kind === 'full_mesh' ? 16 : 32;
   const start = pageFor(count, limit), stop = Math.min(count, start + limit), shown = stop - start;
   let width = kind === 'mesh' ? topologyInteger(h.mesh_width, Math.ceil(Math.sqrt(count))) : 8;
-  const leafSize = topologyInteger(h.leaf_size, Math.max(1, Math.min(8, suSize)));
+  const isClos = ['clos', 'fat_tree', 'rail_clos'].includes(kind);
+  const leafSize = topologyInteger(h.leaf_size, kind === 'rail_clos' ? perHost : Math.max(1, Math.min(8, suSize)));
   const columns = kind === 'full_mesh' && shown <= 4 ? Math.min(shown, 3) : kind === 'mesh' ? Math.min(width, 8, shown) : Math.min(8, shown);
   if (kind === 'full_mesh' && shown <= 4) { model.width = Math.max(320, columns * 120 + 40); model.height = shown <= 3 ? 110 : 180; }
   else if (kind !== 'full_mesh') model.width = Math.max(320, columns * 101 + 12);
@@ -131,7 +134,7 @@ function buildTopologyModel(config, options = {}) {
       }
     }
     model.height = Math.max(120, Math.ceil(shown / columns) * 62 + 25);
-  } else if (kind === 'clos' || kind === 'fat_tree') {
+  } else if (isClos) {
     const leaves = [...new Set(model.nodes.map(node => Math.floor((node.physical - first) / leafSize)))];
     model.nodes.push({id: 'su' + domain + '.spine', label: 'SU spine', kind: 'switch', x: model.width / 2, y: 24});
     leaves.forEach((leaf, i) => {
@@ -143,7 +146,7 @@ function buildTopologyModel(config, options = {}) {
     model.height = 147 + Math.ceil(shown / columns) * 59;
   }
   model.shownNodes = shown;
-  model.note = 'SU ' + domain + '：展示 ' + shown + ' / ' + count + ' 张物理卡（NPU ' + (first + start) + '–' + (first + stop - 1) + '），仅绘制本页域内双向链路。' + (kind === 'mesh' ? '网格宽度 ' + width + '；布局折行，连接以边为准。' : kind === 'clos' || kind === 'fat_tree' ? '每 leaf ' + leafSize + ' 卡；本引擎的 Clos / Fat tree 均使用单 spine 模板。' : '全连接每对卡都有独立方向链路。') + ' SO 接入、主机与 I/O 约束见设备详情。';
+  model.note = 'SU ' + domain + '：展示 ' + shown + ' / ' + count + ' 张物理卡（NPU ' + (first + start) + '–' + (first + stop - 1) + '），仅绘制本页域内双向链路。' + (kind === 'mesh' ? '网格宽度 ' + width + '；布局折行，连接以边为准。' : isClos ? '每 leaf ' + leafSize + ' 卡，每个 SU 共用一个 spine。' : '全连接每对卡都有独立方向链路。') + ' SO 接入、主机与 I/O 约束见设备详情。';
   return model;
 }
 
@@ -214,7 +217,26 @@ function renderTopology(config = state.config) {
       inspector.append(el('span', '', sp.label + (sp.enabled && r ? ' · SP 分片索引 ' + r.tp + '（与 TP 索引共用，从 0 开始）' : '')));
       const groups = (h.io_groups || []).filter(group => (group.members || []).includes(node.physical));
       if (groups.length) inspector.append(el('span', '', 'I/O 共享约束：' + groups.map(group => group.id + ' (' + number(group.bandwidth_Bps / 1e9) + ' GB/s)').join('、')));
-      if (model.kind !== 'explicit') inspector.append(el('span', '', 'SO 接入 su' + node.su + '.gateway · H2D / D2H 接入 cpu' + node.host));
+      if (model.kind === 'rail_clos') {
+        const rails = topologyInteger(h.scale_out?.rail_count);
+        const grouped = h.scale_out?.group_clos;
+        let attachment = rails ? 'SO 接入 so.rail' + (node.physical % rails) + '.leaf' + node.su : '待配置 SO 轨数';
+        if (grouped && rails) {
+          const g = Math.floor(node.su / (grouped.ubls_per_group ?? 8)), rail = node.physical % rails;
+          if (grouped.uplink_fabric != null) {
+            const units = grouped.uplink_fabric.group_access_units;
+            if (Number.isInteger(units) && units > 0 && rails % units === 0) {
+              const unit = Math.floor(rail / (rails / units));
+              attachment = 'PC' + h.npus_per_host + ' #' + node.host + ' 的 ' + rail + ' 号卡 → so.group' + g +
+                '.unit' + unit + ' → 同号二级轨 ' + rail;
+            } else attachment = '请填写可均分轨数的组内接入单元数。';
+          } else attachment = grouped.card_links_per_npu != null
+            ? 'PC' + h.npus_per_host + ' #' + node.host + ' 的 ' + rail + ' 号卡 · ' + grouped.card_links_per_npu +
+              ' 根物理线，' + grouped.card_so_ports_per_attachment + ' 个 SO 口聚合 → so.group' + g + '.rail' + rail + '.leaf → 轨 ' + rail
+            : 'SO 槽 ' + node.host + '（' + h.npus_per_host + ' 卡共享）→ Group ' + g + ' → 轨 ' + rail;
+        }
+        inspector.append(el('span', '', attachment + ' · H2D / D2H 接入 cpu' + node.host));
+      } else if (model.kind !== 'explicit') inspector.append(el('span', '', 'SO 接入 su' + node.su + '.gateway · H2D / D2H 接入 cpu' + node.host));
       else inspector.append(el('span', '', '显式图仅使用配置中的边；不会自动补充 SO 或主机连接。'));
     } else inspector.append(el('span', '', '端点 ' + node.id + ' · 相关链路参数可悬停查看。'));
   };
@@ -251,6 +273,118 @@ function topologyScaleOutUplink(h, domain, so) {
   const lastCount = firstHost === lastHost ? 0 : first + count - lastHost * perHost;
   return Math.min(so.host_injection_Bps, firstCount * perDevice) + Math.max(0, hosts - 2) * Math.min(so.host_injection_Bps, perHost * perDevice) + Math.min(so.host_injection_Bps, lastCount * perDevice);
 }
+function buildCardRailView(model, group, so, count, ublSize, pcSize, page) {
+  const rails = so.rail_count, pcPerGroup = group.ubls_per_group * ublSize / pcSize;
+  const g = Math.floor(page / pcPerGroup), pc = page % pcPerGroup;
+  const first = page * pcSize, ubl = Math.floor(first / ublSize);
+  const lines = group.card_links_per_npu, ports = group.card_so_ports_per_attachment, lanes = group.leaf_down_lanes_per_port;
+  if (![lines, ports, lanes].every(n => Number.isInteger(n) && n > 0) || !(group.card_line_Bps > 0)) {
+    model.note = '请填写每卡物理线数、单线带宽、聚合的 SO 口数和一级下行口的通道数。';
+    return model;
+  }
+  const efficiency = so.efficiency;
+  const cardBps = lines * group.card_line_Bps;
+  const downBps = Math.min(cardBps, group.leaf_down_port_Bps, so.bandwidth_Bps, so.injection_Bps ?? Infinity);
+  const upBps = Math.min(group.leaf_up_port_Bps, group.spine_port_Bps, so.uplink_Bps ?? Infinity);
+  const effectiveGBs = rate => number(rate * efficiency / 1e9, 2);
+  model.totalNodes = count + model.groupCount * rails + rails;
+  model.totalLinks = count + model.groupCount * rails;
+  model.width = 864;
+  model.height = 190 * Math.ceil(rails / 8);
+  for (let r = 0; r < rails; r++) {
+    const x = model.width * ((r % 8) + .5) / 8, y = Math.floor(r / 8) * 190;
+    const card = 'npu' + (first + r), leaf = 'so.group' + g + '.rail' + r + '.leaf', spine = 'so.rail' + r + '.spine';
+    model.nodes.push({id: card, label: 'NPU ' + (first + r), kind: 'endpoint', x, y: y + 151, width: 96},
+      {id: leaf, label: 'L1[' + r + ']', kind: 'leaf', x, y: y + 90, width: 90},
+      {id: spine, label: 'L2 · 轨 ' + r, kind: 'spine', x, y: y + 29, width: 90});
+    const edge = {domain: 'SO', efficiency, latency_s: so.latency_s, bidirectional: true};
+    model.edges.push({...edge, src: card, dst: leaf, bandwidth_Bps: downBps,
+      portLabel: ports + ' 个 SO 口聚合 → 独占 x' + lanes + ' 下行口 #' + pc + ' · 接入单向有效 ' + effectiveGBs(downBps) + ' GB/s'},
+      {...edge, src: leaf, dst: spine, bandwidth_Bps: upBps, lineCount: 1});
+  }
+  model.note = 'Group ' + g + '，UBL ' + ubl + '，组内 PC' + pcSize + ' #' + pc + '。每台一级交换机接入本组 ' +
+    pcPerGroup + ' 个 PC' + pcSize + ' 中的同号卡，各自上联对应的二级轨。';
+  model.details = '每卡 ' + lines + ' 根物理线，每根标称 ' + number(group.card_line_Bps / 1e9) + ' GB/s。' +
+    '每张 NPU 将 ' + ports + ' 个 SO 口聚合为 1 个接入端口，每个 ' + ublSize + ' 卡 UBL 共 ' +
+    number(ublSize * lines, 0) + ' 根物理线、' + ublSize + ' 个聚合口。\n' +
+    '每个 group 有 ' + rails + ' 台一级交换机。每台 ' + group.leaf_down_ports + ' 个 x' + lanes + ' 下行口，每口 ' +
+    lanes + ' × ' + number(group.leaf_down_port_Bps / 1e9 / lanes) + ' GB/s，配给一张卡，接入单向有效 ' +
+    effectiveGBs(downBps) + ' GB/s。上行端口规格为 ' + group.leaf_up_ports + ' × ' + number(group.leaf_up_port_Bps / 1e9) + ' GB/s。\n' +
+    '每台 L1 经一个全双工口连接本轨 L2，单向有效 ' + effectiveGBs(upBps) + ' GB/s。二级每侧 ' + group.spine_ports_per_side +
+    ' 个端口，Group ' + g + ' 占用 ' + (g % 2 ? 'B' : 'A') + ' 侧端口 ' + Math.floor(g / 2) + '。';
+  return model;
+}
+
+function buildSharedRailView(model, group, so, count, ublSize, pcSize, page) {
+  const fabric = group.uplink_fabric, rails = so.rail_count, units = fabric.group_access_units;
+  const switches = fabric.switches_per_rail, physicalPorts = fabric.ports_per_switch != null || fabric.active_ports_per_switch != null;
+  const rated = fabric.ports_per_switch, active = fabric.active_ports_per_switch;
+  if (physicalPorts && (fabric.rail_capacity_ports != null || !Number.isInteger(rated) ||
+      !Number.isInteger(active) || active < 1 || active > rated)) {
+    model.note = '请填写每台上层交换机的总口数和启用口数，启用口数须在设备规格内。';
+    return model;
+  }
+  const railPorts = physicalPorts ? switches * active : fabric.rail_capacity_ports;
+  const cardsPerGroup = group.ubls_per_group * ublSize, groups = count / cardsPerGroup;
+  const railsPerUnit = rails / units, portsPerRail = group.leaf_up_ports / rails;
+  if (![groups, units, switches, railPorts, railsPerUnit, portsPerRail, ublSize / pcSize].every(n => Number.isInteger(n) && n > 0) ||
+      cardsPerGroup / units > group.leaf_down_ports || group.card_links_per_npu != null) {
+    model.note = '请核对完整 group、组内接入单元数、上联口的轨间分配及每轨共享容量。';
+    return model;
+  }
+  model.groupCount = groups;
+  const g = Math.floor(page * pcSize / cardsPerGroup), pc = page % (cardsPerGroup / pcSize);
+  const cardRate = Math.min(so.bandwidth_Bps, so.injection_Bps ?? Infinity, group.leaf_down_port_Bps);
+  const unitPortRate = physicalPorts ? group.leaf_up_port_Bps : Math.min(group.leaf_up_port_Bps, group.spine_port_Bps);
+  const groupRailRate = Math.min(portsPerRail * unitPortRate, so.uplink_Bps ?? Infinity);
+  const topRailRate = railPorts * group.spine_port_Bps;
+  const groupUp = rails * groupRailRate, fleetUp = groups * groupUp, fleetTop = rails * topRailRate;
+  const effective = (rate, unit) => number(rate * so.efficiency / unit);
+  const unitsPerRow = Math.max(1, Math.floor(8 / railsPerUnit));
+  const unitWidth = 110 * railsPerUnit;
+  model.width = unitsPerRow * unitWidth;
+  model.height = 182 * Math.ceil(units / unitsPerRow);
+  model.totalNodes = count + groups * units + rails;
+  model.totalLinks = count + groups * rails; // Logical rail bundles as displayed, each carries portsPerRail port equivalents.
+  const edge = {domain: 'SO', efficiency: so.efficiency, latency_s: so.latency_s, bidirectional: true};
+  for (let u = 0; u < units; u++) {
+    const x0 = (u % unitsPerRow) * unitWidth, y0 = Math.floor(u / unitsPerRow) * 182;
+    const leaf = 'so.group' + g + '.unit' + u;
+    model.nodes.push({id: leaf, label: '接入单元 ' + u, kind: 'leaf', width: 98, x: x0 + unitWidth / 2, y: y0 + 91});
+    for (let offset = 0; offset < railsPerUnit; offset++) {
+      const rail = u * railsPerUnit + offset, x = x0 + 110 * (offset + .5);
+      const n = page * pcSize + rail, card = 'npu' + n, top = 'so.rail' + rail + '.fabric';
+      model.nodes.push({id: card, label: 'NPU ' + n, kind: 'endpoint', width: 102, x, y: y0 + 152},
+        {id: top, label: 'L2 · 轨 ' + rail, kind: 'spine', width: 92, x, y: y0 + 28});
+      model.edges.push({...edge, src: card, dst: leaf, bandwidth_Bps: cardRate,
+        portLabel: '接入单元下行口 #' + (pc * railsPerUnit + offset) + ' · 单根 ' +
+          number(group.leaf_down_port_Bps / 1e9) + ' GB/s · 每卡单向有效 ' + effective(cardRate, 1e9) + ' GB/s'},
+        {...edge, src: leaf, dst: top, bandwidth_Bps: groupRailRate,
+          portLabel: '组侧分配 ' + portsPerRail + ' × ' + number(group.leaf_up_port_Bps / 1e9) +
+            ' GB/s，单向有效 ' + effective(groupRailRate, 1e9) + ' GB/s；全网共享轨 ' + rail + ' 的 ' +
+            effective(topRailRate, 1e12) + ' TB/s 单向入口容量'});
+    }
+  }
+  model.note = 'Group ' + g + ' 的 PC' + pcSize + ' #' + pc + '。每个组内接入单元服务 ' + railsPerUnit +
+    ' 个 NPU 位置，即便共享接入单元，各位置也只与全网同号卡通信。上排每个节点表示一整条二级轨。';
+  const upperInventory = physicalPorts
+    ? '每轨 ' + switches + ' 台交换机，每台 ' + rated + ' 个 ' + number(group.spine_port_Bps / 1e9) +
+      ' GB/s 口，启用 ' + active + ' 个。全网 ' + number(rails * switches, 0) + ' 台，共启用 ' +
+      number(rails * railPorts, 0) + ' 个口。'
+    : '每轨交换机上限 ' + switches + ' 台，全网设备上限 ' + number(rails * switches, 0) + ' 台。';
+  model.details = '每个 group 的 ' + number(cardsPerGroup, 0) + ' 根 ' + number(group.leaf_down_port_Bps / 1e9) +
+    ' GB/s 卡线合计单向有效 ' + effective(cardsPerGroup * cardRate, 1e12) + ' TB/s；组侧 ' + group.leaf_up_ports +
+    ' × ' + number(group.leaf_up_port_Bps / 1e9) + ' GB/s 上联合计 ' + effective(groupUp, 1e12) + ' TB/s。\n' +
+    number(groups, 0) + ' 个 group 共 ' + number(groups * units, 0) + ' 个下层接入单元。上层 ' + rails +
+    ' 轨，' + upperInventory + '\n' +
+    '每个二级轨的共享容量为 ' + number(railPorts, 0) + ' × ' + number(group.spine_port_Bps / 1e9) +
+    ' GB/s，每轨单向有效 ' + effective(topRailRate, 1e12) + ' TB/s。全网组侧上联有效合计 ' +
+    effective(fleetUp, 1e12) + ' TB/s，二级轨入口有效合计 ' + effective(fleetTop, 1e12) +
+    ' TB/s，组侧与上层容量比为 ' + (fleetUp <= fleetTop ? '1∶' + number(fleetTop / fleetUp) : number(fleetUp / fleetTop) + '∶1') +
+    '。均衡跨组满载时每卡单向有效 ' + effective(Math.min(cardRate, groupUp / cardsPerGroup, fleetTop / count), 1e9) + ' GB/s。';
+  return model;
+}
+
 function buildScaleOutModel(config, options = {}) {
   const h = config.hardware || {}, explicit = h.topology === 'explicit';
   const model = {kind: explicit ? 'explicit' : 'template', nodes: [], edges: [], page: 0, pageCount: 1, width: 820, height: 310, totalLinks: 0, totalNodes: 0, groupCount: 0, note: ''};
@@ -279,6 +413,96 @@ function buildScaleOutModel(config, options = {}) {
   const count = topologyInteger(h.npu_count), size = topologyInteger(h.su_size), perHost = topologyInteger(h.npus_per_host);
   if (!count || !size || !perHost) { model.note = '填写有效 NPU、SU 与主机卡数后生成 SO 网络。'; return model; }
   const so = {bandwidth_Bps: 5e10, latency_s: 5e-6, efficiency: .8, ...h.scale_out};
+  if (h.topology === 'rail_clos') {
+    model.kind = 'rail_clos';
+    const rails = so.rail_count, isolated = so.rail_connectivity === 'same_number';
+    if (![8, 16].includes(rails) || !['all_cards', 'same_number'].includes(so.rail_connectivity) ||
+        count % size || size % rails || (isolated && rails !== perHost)) {
+      model.note = '多轨 Clos 需要完整的 SU、每个 SU 均分至 8 或 16 轨，并指定轨间互通方式。同号互通时轨数应等于每主机卡数。';
+      return model;
+    }
+    model.groupCount = count / size;
+    if (so.group_clos != null) {
+      const group = {ubls_per_group: 8, leaf_down_ports: 128, leaf_down_port_Bps: 50e9,
+        leaf_up_ports: 64, leaf_up_port_Bps: 100e9, spine_ports_per_side: 100, spine_port_Bps: 50e9,
+        ...so.group_clos};
+      const ubls = group.ubls_per_group, slots = size / perHost, groups = count / (size * ubls);
+      if (group.uplink_fabric != null && isolated) {
+        return buildSharedRailView(model, group, so, count, size, perHost, paginate(count / perHost, 1));
+      }
+      const perCard = group.card_links_per_npu != null;
+      if (!isolated || !Number.isInteger(ubls) || ubls <= 0 || !Number.isInteger(slots) || !Number.isInteger(groups) ||
+          ubls * slots > group.leaf_down_ports || (perCard ? 1 : rails) > group.leaf_up_ports || groups > 2 * group.spine_ports_per_side) {
+        model.note = '分组 Clos 需要完整的 UBL 和 group、同号互通轨，以及足够的两层交换端口。';
+        return model;
+      }
+      model.groupCount = groups;
+      if (perCard) return buildCardRailView(model, group, so, count, size, perHost, paginate(count / perHost, 1));
+      model.totalNodes = count / size + groups + rails;
+      model.totalLinks = count / perHost + groups * rails;
+      const pagesPerGroup = Math.ceil(ubls / 8), page = paginate(groups * pagesPerGroup, 1);
+      const g = Math.floor(page / pagesPerGroup), leaf = 'so.group' + g + '.leaf';
+      const firstUbl = (page % pagesPerGroup) * 8, shown = Math.min(8, ubls - firstUbl);
+      model.width = Math.max(860, 112 * shown);
+      model.height = 286;
+      const link = (src, dst, bandwidth_Bps, count = 1) => model.edges.push({src, dst, domain: 'SO', bandwidth_Bps,
+        latency_s: so.latency_s, efficiency: so.efficiency, bidirectional: true, lineCount: count});
+      model.nodes.push({id: leaf, label: 'L1 · Group ' + g, kind: 'leaf', x: model.width / 2, y: 131});
+      const uplinkBps = Math.min(group.spine_port_Bps, group.leaf_up_port_Bps, so.uplink_Bps ?? Infinity);
+      for (let rail = 0; rail < rails; rail++) {
+        const spine = 'so.rail' + rail + '.spine';
+        model.nodes.push({id: spine, label: '轨 ' + rail, kind: 'spine', width: 45, x: model.width * (rail + .5) / rails, y: 32});
+        link(leaf, spine, uplinkBps);
+      }
+      const slotBps = Math.min(group.leaf_down_port_Bps, so.bandwidth_Bps, so.host_injection_Bps ?? so.injection_Bps ?? so.bandwidth_Bps);
+      for (let i = 0; i < shown; i++) {
+        const domain = g * ubls + firstUbl + i, first = domain * size;
+        model.nodes.push({id: 'su' + domain, label: 'UBL ' + domain, kind: 'su', width: 108, domain, first,
+          last: first + size - 1, hosts: slots, count: size, selected: domain === options.selectedDomain,
+          x: model.width * (i + .5) / shown, y: 242});
+        link('su' + domain, leaf, slotBps, slots);
+      }
+      const downGBs = group.leaf_down_port_Bps / 1e9, upGBs = group.leaf_up_port_Bps / 1e9;
+      const railGBs = group.spine_port_Bps / 1e9, slotGBs = slotBps * so.efficiency / 1e9;
+      const devicePorts = size === 128 && downGBs === 50 ? '设备侧标称 128 × 4 × 2 × 6.25 GB/s = 6.4 TB/s，' : '';
+      model.note = groups + ' 个 group，每组 ' + ubls + ' 个 UBL。图中每条 UBL 接入线代表 ' + slots + ' 根槽级线，每根由 ' +
+        perHost + ' 卡共享，单向有效 ' + number(slotGBs) + ' GB/s。跨组按槽内卡号选择同号轨。';
+      model.details = 'Group ' + g + ' 的一级交换机设有 ' + group.leaf_down_ports + ' × ' + number(downGBs) + ' GB/s 下行，' +
+        group.leaf_up_ports + ' × ' + number(upGBs) + ' GB/s 上行，接入 ' + (ubls * slots) + ' 根槽级线和 ' + rails + ' 条轨。\n' +
+        '每个 UBL ' + devicePorts + slots + ' 根共享 SO 出线单向有效合计 ' + number(slots * slotGBs) + ' GB/s。\n' +
+        '二级每轨两侧各 ' + group.spine_ports_per_side + ' 个全双工 ' + number(railGBs) + ' GB/s 端口。Group ' + g +
+        ' 在每轨占用 ' + (g % 2 ? 'B' : 'A') + ' 侧端口 ' + Math.floor(g / 2) + '，单向有效 ' +
+        number(uplinkBps * so.efficiency / 1e9) + ' GB/s。';
+      return model;
+    }
+    const domainPages = Math.ceil(model.groupCount / 2);
+    paginate(domainPages * rails / 2, 1);
+    const firstRail = 2 * Math.floor(model.page / domainPages), firstDomain = 2 * (model.page % domainPages);
+    const domains = Math.min(2, model.groupCount - firstDomain);
+    const leaves = model.groupCount * rails, spines = isolated ? rails : 1;
+    model.totalNodes = count + leaves + spines;
+    model.totalLinks = count + leaves;
+    model.width = domains * 360;
+    const link = (src, dst, bandwidth_Bps) => model.edges.push({src, dst, domain: 'SO', bandwidth_Bps,
+      latency_s: so.latency_s, efficiency: so.efficiency, bidirectional: true});
+    for (let i = 0; i < 2; i++) {
+      const rail = firstRail + i, spine = isolated ? 'so.rail' + rail + '.spine' : 'so.spine';
+      if (isolated || i === 0) model.nodes.push({id: spine, label: spine, kind: 'spine',
+        x: isolated ? model.width * (i + .5) / 2 : model.width / 2, y: 40});
+      for (let j = 0; j < domains; j++) {
+        const domain = firstDomain + j, card = domain * size + rail, x = (i * domains + j + .5) * 180;
+        const leaf = 'so.rail' + rail + '.leaf' + domain;
+        model.nodes.push({id: leaf, label: leaf, kind: 'leaf', x, y: 144});
+        model.nodes.push({id: 'npu' + card, label: 'NPU ' + card + ' · SU ' + domain, kind: 'endpoint', x, y: 247});
+        link('npu' + card, leaf, so.bandwidth_Bps);
+        link(leaf, spine, so.uplink_Bps ?? (size / rails * so.bandwidth_Bps));
+      }
+    }
+    model.note = rails + ' 轨两层 Clos，' + (isolated ? '各轨使用独立脊交换机，仅同号卡 SO 互通。' : '各轨连接共享脊交换机，所有卡 SO 互通。') +
+      '本页展示轨 ' + firstRail + '、' + (firstRail + 1) + ' 和 SU ' + firstDomain + (domains > 1 ? '、' + (firstDomain + 1) : '') +
+      '。每个叶交换机接入 ' + size / rails + ' 张卡，图中各取一张。';
+    return model;
+  }
   model.groupCount = Math.ceil(count / size); model.totalNodes = 2 * model.groupCount + 1; model.totalLinks = 2 * model.groupCount;
   const start = paginate(model.groupCount, 4), stop = Math.min(model.groupCount, start + 4), shown = stop - start;
   model.width = Math.max(460, shown * 215);
@@ -298,7 +522,7 @@ function renderScaleOutTopology(config, host) {
   const model = buildScaleOutModel(config, {...scaleOutView, selectedDomain: topologyView.domain});
   scaleOutView.page = model.page;
   const section = el('section', 'so-topology-section'); section.setAttribute('aria-label', 'SO 跨 SU 拓扑');
-  const heading = el('div', 'so-topology-heading'); heading.append(el('h3', '', 'SO · 跨 SU 拓扑'), el('span', 'mini-badge', model.kind === 'explicit' ? '显式 SO 链路' : 'Gateway / Spine'));
+  const heading = el('div', 'so-topology-heading'); heading.append(el('h3', '', 'SO · 跨 SU 拓扑'), el('span', 'mini-badge', model.kind === 'explicit' ? '显式 SO 链路' : model.kind === 'rail_clos' ? '多轨 Leaf / Spine' : 'Gateway / Spine'));
   section.append(heading); host.append(section);
   if (!model.nodes.length) { section.append(el('p', 'so-topology-note', model.note)); return; }
   if (model.pageCount > 1) {
@@ -316,12 +540,14 @@ function renderScaleOutTopology(config, host) {
   const defs = svgEl('defs'), marker = svgEl('marker', {id: 'so-arrow', markerWidth: 6, markerHeight: 6, refX: 5, refY: 3, orient: 'auto'});
   marker.append(svgEl('path', {d: 'M0 0 L6 3 L0 6 Z', fill: '#4f77b7'})); defs.append(marker); svg.append(defs);
   const positions = new Map(model.nodes.map(node => [node.id, node]));
-  const linkDescription = link => link.src + (link.bidirectional ? ' ↔ ' : ' → ') + link.dst + ' · ' + number(link.bandwidth_Bps / 1e9) + ' GB/s / 方向' + (link.aggregated ? ' / 卡（' + number(link.device_count, 0) + ' 卡接入聚合显示）' : '') + ' · ' + number(link.latency_s * 1e6) + ' µs / 跳 · 效率 ' + percentage(link.efficiency ?? 1) + (link.shared_group ? ' · 共享组 ' + link.shared_group + ' / ' + number(link.shared_Bps / 1e9) + ' GB/s' : '');
+  const linkDescription = link => link.src + (link.bidirectional ? ' ↔ ' : ' → ') + link.dst + ' · ' +
+    (link.portLabel ?? (link.lineCount ? link.lineCount + ' × ' + number(link.bandwidth_Bps / 1e9) + ' GB/s 全双工 · 每根单向有效 ' + number(link.bandwidth_Bps * link.efficiency / 1e9) + ' GB/s' : number(link.bandwidth_Bps / 1e9) + ' GB/s / 方向')) +
+    (link.aggregated ? ' / 卡（' + number(link.device_count, 0) + ' 卡接入聚合显示）' : '') + ' · ' + number(link.latency_s * 1e6) + ' µs / 跳 · 效率 ' + percentage(link.efficiency ?? 1) + (link.shared_group ? ' · 共享组 ' + link.shared_group + ' / ' + number(link.shared_Bps / 1e9) + ' GB/s' : '');
   const details = el('div', 'so-topology-details'); details.setAttribute('aria-live', 'polite');
   const activate = (node, callback) => { node.setAttribute('tabindex', '0'); node.setAttribute('role', 'button'); node.addEventListener('click', callback); node.addEventListener('keydown', event => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); callback(); } }); };
   model.edges.forEach(link => {
     const a = positions.get(link.src), b = positions.get(link.dst), dx = b.x - a.x, dy = b.y - a.y, distance = Math.hypot(dx, dy) || 1;
-    const pad = Math.min(dx ? 69 * distance / Math.abs(dx) : Infinity, dy ? 22 * distance / Math.abs(dy) : Infinity);
+    const pad = Math.min(dx ? ((b.width ?? 134) / 2 + 2) * distance / Math.abs(dx) : Infinity, dy ? 22 * distance / Math.abs(dy) : Infinity);
     const group = svgEl('g', {class: 'so-topology-link', 'data-domain': 'SO', 'aria-label': linkDescription(link)});
     const attrs = {x1: a.x, y1: a.y, x2: b.x - dx / distance * pad, y2: b.y - dy / distance * pad, stroke: '#7399cb', 'stroke-width': 2, ...(link.aggregated ? {'stroke-dasharray': '5 3'} : {}), ...(!link.bidirectional ? {'marker-end': 'url(#so-arrow)'} : {})};
     group.append(link.src === link.dst ? svgEl('path', {...attrs, d: 'M ' + (a.x + 55) + ' ' + a.y + ' C ' + (a.x + 90) + ' ' + (a.y - 40) + ' ' + (a.x + 90) + ' ' + (a.y + 40) + ' ' + (a.x + 60) + ' ' + (a.y + 7), fill: 'none'}) : svgEl('line', attrs));
@@ -334,7 +560,7 @@ function renderScaleOutTopology(config, host) {
     activate(group, () => { details.textContent = linkDescription(link); }); svg.append(group);
   });
   model.nodes.forEach(node => {
-    const width = node.kind === 'su' ? 174 : 134, height = node.kind === 'su' ? 66 : 34;
+    const width = node.width ?? (node.kind === 'su' ? 174 : 134), height = node.kind === 'su' ? 66 : 34;
     const group = svgEl('g', {class: 'so-topology-node', 'data-node-id': node.id, 'aria-label': node.label + (node.kind === 'su' ? '，查看 SU 域内拓扑' : '，查看 SO 连接')});
     group.append(svgEl('rect', {x: node.x - width / 2, y: node.y - height / 2, width, height, rx: 7, fill: node.kind === 'su' ? '#edf7f3' : '#eaf1fc', stroke: node.selected ? '#168b79' : '#a9bfdf', 'stroke-width': node.selected ? 2 : 1, ...(node.context ? {'stroke-dasharray': '4 2'} : {})}));
     group.append(svgEl('text', {x: node.x, y: node.y + (node.kind === 'su' ? -13 : 4), 'text-anchor': 'middle', 'font-size': 12, fill: '#365779'}, node.label.length > 19 ? node.label.slice(0, 18) + '…' : node.label));
@@ -353,6 +579,6 @@ function renderScaleOutTopology(config, host) {
   if (model.kind === 'template') {
     const so = {bandwidth_Bps: 5e10, latency_s: 5e-6, efficiency: .8, ...config.hardware.scale_out};
     details.textContent = '链路效率 ' + percentage(so.efficiency) + ' · 每跳延迟 ' + number(so.latency_s * 1e6) + ' µs · 每卡注入 ' + number((so.injection_Bps ?? so.bandwidth_Bps) / 1e9) + ' GB/s · 每主机 NIC 注入 ' + number((so.host_injection_Bps ?? so.injection_Bps ?? so.bandwidth_Bps) / 1e9) + ' GB/s（原始容量；各约束另乘效率）\n接入、主机 NIC 与共享上联是独立约束；点击链路或节点查看详情。';
-  } else details.textContent = '点击节点或链路查看 SO 方向、带宽、延迟、效率与共享容量。';
+  } else details.textContent = model.details ?? '点击节点或链路查看 SO 方向、带宽、延迟、效率与共享容量。';
   section.append(details);
 }

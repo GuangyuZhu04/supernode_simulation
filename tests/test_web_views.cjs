@@ -328,6 +328,154 @@ test('Scale-out model exposes configured SU gateways and the shared spine indepe
   assert.equal(model.nodes.some(node => node.kind === 'host'), false);
 });
 
+test('rail Clos pages show physical leaves, spine sharing and the SU attachment width', async () => {
+  for (const [count, rails, policy] of [[8192, 8, 'all_cards'], [196608, 16, 'same_number']]) {
+    const config = topologyFixture('rail_clos'), hardware = config.hardware;
+    Object.assign(hardware, {npu_count: count, su_size: 128, npus_per_host: 16, leaf_size: null});
+    Object.assign(hardware.scale_out, {rail_count: rails, rail_connectivity: policy, bandwidth_Bps: 40e9});
+    const h = harness(config, {views: true});
+    const model = h.call('buildScaleOutModel', config);
+    assert.ok(model.nodes.length <= 10);
+    assert.equal(model.totalLinks, count + count / 128 * rails);
+    assert.equal(model.nodes.filter(n => n.kind === 'spine').length, policy === 'all_cards' ? 1 : 2);
+    for (const rail of [0, 1]) {
+      for (const domain of [0, 1]) {
+        const leaf = 'so.rail' + rail + '.leaf' + domain;
+        const spine = policy === 'all_cards' ? 'so.spine' : 'so.rail' + rail + '.spine';
+        assert.equal(model.edges.find(e => e.src === 'npu' + (128 * domain + rail)).dst, leaf);
+        const uplink = model.edges.find(e => e.src === leaf);
+        assert.equal(uplink.dst, spine);
+        assert.equal(uplink.bandwidth_Bps, 128 / rails * 40e9);
+      }
+    }
+    const last = h.call('buildScaleOutModel', config, {page: model.pageCount - 1});
+    assert.ok(last.nodes.some(n => n.id === 'so.rail' + (rails - 1) + '.leaf' + (count / 128 - 1)));
+    const su = h.call('buildTopologyModel', config, {view: 'domain'});
+    assert.equal(su.edges.find(e => e.src === 'npu15').dst, 'su0.leaf0');
+    assert.equal(su.edges.find(e => e.src === 'npu16').dst, 'su0.leaf1');
+    const overview = h.call('buildTopologyModel', config, {view: 'overview'});
+    assert.equal(overview.nodes.some(n => n.id === 'so.spine'), false);
+    h.call('renderTopology', config);
+    const host = h.node('topology-visual');
+    await host.querySelector('.topology-canvas').querySelectorAll('.topology-node')[1].fire('click');
+    assert.match(host.querySelector('.topology-inspector').textContent, /so\.rail1\.leaf0/);
+    assert.doesNotMatch(host.textContent, /gateway/i);
+  }
+});
+
+test('grouped Clos shows each UBL sharing slots, and connects its group to every rail', async () => {
+  for (const groups of [100, 200]) {
+    const config = topologyFixture('rail_clos'), hw = config.hardware;
+    Object.assign(hw, {npu_count: groups * 1024, su_size: 128, npus_per_host: 16});
+    Object.assign(hw.scale_out, {rail_count: 16, rail_connectivity: 'same_number', efficiency: .8,
+      bandwidth_Bps: 50e9, host_injection_Bps: 50e9, group_clos: {}});
+    const h = harness(config, {views: true}), g = groups - 1;
+    const model = h.call('buildScaleOutModel', config, {page: g});
+    assert.equal(model.pageCount, groups);
+    assert.equal(model.groupCount, groups);
+    assert.equal(model.totalLinks, groups * (64 + 16));
+    const leaf = 'so.group' + g + '.leaf';
+    for (let ubl = 8 * g; ubl < 8 * (g + 1); ubl++) {
+      const access = model.edges.find(edge => edge.src === 'su' + ubl && edge.dst === leaf);
+      assert.equal(access.lineCount, 8);
+      assert.equal(access.bandwidth_Bps * access.efficiency, 40e9);
+    }
+    for (let rail = 0; rail < 16; rail++) {
+      const uplink = model.edges.find(edge => edge.src === leaf && edge.dst === 'so.rail' + rail + '.spine');
+      assert.equal(uplink.lineCount, 1);
+      assert.equal(uplink.bandwidth_Bps * uplink.efficiency, 40e9);
+    }
+    assert.match(model.details, /128 × 4 × 2 × 6\.25 GB\/s = 6\.4 TB\/s/);
+    assert.match(model.details, /320 GB\/s/);
+    assert.match(model.details, new RegExp('B 侧端口 ' + (g >> 1)));
+    h.call('renderTopology', config);
+    const host = h.node('topology-visual');
+    await host.querySelector('.topology-canvas').querySelectorAll('.topology-node')[1].fire('click');
+    assert.match(host.querySelector('.topology-inspector').textContent, /SO 槽 0（16 卡共享）→ Group 0 → 轨 1/);
+    await host.querySelector('.so-topology-canvas').querySelectorAll('.so-topology-link')[16].fire('click');
+    assert.match(host.querySelector('.so-topology-details').textContent, /8 × 50 GB\/s 全双工 · 每根单向有效 40 GB\/s/);
+  }
+});
+
+test('PC16 view shows each NPU aggregated onto its numbered leaf and rail', async () => {
+  for (const groups of [100, 200]) {
+    const config = topologyFixture('rail_clos'), hw = config.hardware;
+    Object.assign(hw, {npu_count: groups * 1024, su_size: 128, npus_per_host: 16});
+    Object.assign(hw.scale_out, {rail_count: 16, rail_connectivity: 'same_number', efficiency: .8,
+      bandwidth_Bps: 100e9, injection_Bps: 100e9, host_injection_Bps: null,
+      group_clos: {card_links_per_npu: 8, card_line_Bps: 50e9, card_so_ports_per_attachment: 4,
+        leaf_down_ports: 64, leaf_down_lanes_per_port: 4, leaf_down_port_Bps: 100e9,
+        leaf_up_ports: 128, leaf_up_port_Bps: 50e9}});
+    const h = harness(config, {views: true}), page = hw.npu_count / 16 - 1;
+    const model = h.call('buildScaleOutModel', config, {page});
+    assert.equal(model.pageCount, groups * 64);
+    assert.equal(model.totalLinks, groups * (1024 + 16));
+    assert.equal(model.nodes.filter(n => n.kind === 'leaf').length, 16);
+    assert.equal(model.edges.length, 32);
+    assert.match(model.note, /组内 PC16 #63/);
+    assert.match(model.details, /每卡 8 根物理线，每根标称 50 GB\/s/);
+    assert.match(model.details, /4 个 SO 口聚合为 1 个接入端口/);
+    assert.match(model.details, /1,024 根物理线、128 个聚合口/);
+    assert.match(model.details, /64 个 x4 下行口，每口 4 × 25 GB\/s/);
+    for (let rail = 0; rail < 16; rail++) {
+      const card = 'npu' + (page * 16 + rail), leaf = 'so.group' + (groups - 1) + '.rail' + rail + '.leaf';
+      const access = model.edges.find(e => e.src === card), uplink = model.edges.find(e => e.src === leaf);
+      assert.equal(access.dst, leaf);
+      assert.match(access.portLabel, /下行口 #63/);
+      assert.equal(access.bandwidth_Bps * access.efficiency, 80e9);
+      assert.equal(uplink.dst, 'so.rail' + rail + '.spine');
+      assert.equal(uplink.bandwidth_Bps * uplink.efficiency, 40e9);
+    }
+    h.call('renderTopology', config);
+    const host = h.node('topology-visual');
+    await host.querySelector('.topology-canvas').querySelectorAll('.topology-node')[1].fire('click');
+    assert.match(host.querySelector('.topology-inspector').textContent, /8 根物理线，4 个 SO 口聚合 → so\.group0\.rail1\.leaf/);
+    await host.querySelector('.so-topology-canvas').querySelectorAll('.so-topology-link')[0].fire('click');
+    assert.match(host.querySelector('.so-topology-details').textContent, /聚合 → 独占 x4 下行口 #0 · 接入单向有效 80 GB\/s/);
+  }
+});
+
+test('shared rail ingress shows paired lower units, sixteen isolated rail budgets and fleet contention', async () => {
+  for (const groups of [100, 200]) {
+    const config = topologyFixture('rail_clos'), hw = config.hardware;
+    Object.assign(hw, {npu_count: groups * 1024, su_size: 128, npus_per_host: 16});
+    Object.assign(hw.scale_out, {rail_count: 16, rail_connectivity: 'same_number', efficiency: .8,
+      bandwidth_Bps: 6.25e9, injection_Bps: 6.25e9, group_clos: {
+        ubls_per_group: 8, leaf_down_ports: 128, leaf_down_port_Bps: 6.25e9,
+        leaf_up_ports: 64, leaf_up_port_Bps: 100e9, spine_port_Bps: 100e9,
+        uplink_fabric: {group_access_units: 8, switches_per_rail: 128, rail_capacity_ports: 128},
+      }});
+    const h = harness(config, {views: true}), g = groups - 1, page = groups * 64 - 1;
+    const model = h.call('buildScaleOutModel', config, {page});
+    assert.equal(model.pageCount, groups * 64);
+    assert.equal(model.groupCount, groups);
+    assert.equal(model.nodes.filter(n => n.kind === 'leaf').length, 8);
+    assert.equal(model.nodes.filter(n => n.kind === 'spine').length, 16);
+    assert.equal(model.nodes.filter(n => n.kind === 'endpoint').length, 16);
+    assert.equal(model.edges.length, 32);
+    for (let rail = 0; rail < 16; rail++) {
+      const card = 'npu' + (page * 16 + rail), leaf = 'so.group' + g + '.unit' + Math.floor(rail / 2);
+      const down = model.edges.find(edge => edge.src === card);
+      const up = model.edges.find(edge => edge.src === leaf && edge.dst === 'so.rail' + rail + '.fabric');
+      assert.equal(down.dst, leaf);
+      assert.equal(down.bandwidth_Bps * down.efficiency, 5e9);
+      assert.equal(up.bandwidth_Bps * up.efficiency, 320e9);
+      assert.match(up.portLabel, /10.24 TB\/s/);
+    }
+    assert.match(model.details, /5.12 TB\/s/);
+    assert.match(model.details, new RegExp(groups === 100 ? '800 个下层' : '1,600 个下层'));
+    assert.match(model.details, /2,048 台/);
+    assert.match(model.details, /163.84 TB\/s/);
+    assert.match(model.details, new RegExp(groups === 100 ? '1.6 GB/s' : '0.8 GB/s'));
+    h.call('renderTopology', config);
+    const host = h.node('topology-visual');
+    await host.querySelector('.topology-canvas').querySelectorAll('.topology-node')[3].fire('click');
+    assert.match(host.querySelector('.topology-inspector').textContent, /3 号卡 → so.group0.unit1 → 同号二级轨 3/);
+    await host.querySelector('.so-topology-canvas').querySelectorAll('.so-topology-link')[1].fire('click');
+    assert.match(host.querySelector('.so-topology-details').textContent, /组侧分配 4 × 100 GB\/s/);
+  }
+});
+
 test('Scale-out uplinks respect partial host reachability and explicit uplink capacity', () => {
   const config = topologyFixture();
   Object.assign(config.hardware, {npu_count: 10, npus_per_host: 3});
@@ -337,6 +485,42 @@ test('Scale-out uplinks respect partial host reachability and explicit uplink ca
   assert.equal(edgeFor(h.call('buildScaleOutModel', config)).bandwidth_Bps, 160e9);
   config.hardware.scale_out.uplink_Bps = 120e9;
   assert.equal(edgeFor(h.call('buildScaleOutModel', config)).bandwidth_Bps, 120e9);
+});
+
+test('shared rails count the active ports on every upper switch independently of the group uplink speed', () => {
+  for (const groups of [100, 200]) {
+    const config = topologyFixture('rail_clos');
+    Object.assign(config.hardware, {npu_count: 1024 * groups, su_size: 128, npus_per_host: 16});
+    const fabric = {group_access_units: 8, switches_per_rail: 128, ports_per_switch: 128, active_ports_per_switch: 100};
+    Object.assign(config.hardware.scale_out, {rail_count: 16, rail_connectivity: 'same_number', efficiency: .8,
+      bandwidth_Bps: 6.25e9, injection_Bps: 6.25e9, group_clos: {ubls_per_group: 8,
+        leaf_down_ports: 128, leaf_down_port_Bps: 6.25e9, leaf_up_ports: 64, leaf_up_port_Bps: 100e9,
+        spine_port_Bps: 6.25e9, uplink_fabric: fabric}});
+    const h = harness(config, {views: true});
+    const model = h.call('buildScaleOutModel', config, {page: groups * 64 - 1});
+    const up = model.edges.find(e => e.src === 'so.group' + (groups - 1) + '.unit7' && e.dst === 'so.rail15.fabric');
+    assert.equal(up.bandwidth_Bps * up.efficiency, 320e9);
+    assert.match(up.portLabel, /64 TB\/s 单向入口/);
+    assert.match(model.details, /每轨 128 台交换机，每台 128 个 6.25 GB\/s 口，启用 100 个/);
+    assert.match(model.details, /204,800 个口/);
+    assert.match(model.details, /二级轨入口有效合计 1,024 TB\/s/);
+    assert.ok(model.details.includes(groups === 100 ? '组侧与上层容量比为 1∶2' : '组侧与上层容量比为 1∶1'));
+    assert.match(model.details, /均衡跨组满载时每卡单向有效 5 GB\/s/);
+    // The current profile supplies the literal byte rates, eight times those of the historical bit-rate profile.
+    Object.assign(config.hardware.scale_out, {bandwidth_Bps: 50e9, injection_Bps: 50e9});
+    Object.assign(config.hardware.scale_out.group_clos, {
+      leaf_down_port_Bps: 50e9, leaf_up_port_Bps: 800e9, spine_port_Bps: 50e9,
+    });
+    const bytes = h.call('buildScaleOutModel', config);
+    assert.match(bytes.edges[0].portLabel, /单根 50 GB\/s · 每卡单向有效 40 GB\/s/);
+    assert.match(bytes.edges[1].portLabel, /4 × 800 GB\/s，单向有效 2,560 GB\/s/);
+    assert.match(bytes.details, /每轨 128 台交换机，每台 128 个 50 GB\/s 口/);
+    assert.match(bytes.details, /40.96 TB\/s/);
+    assert.match(bytes.details, /二级轨入口有效合计 8,192 TB\/s/);
+    assert.match(bytes.details, /均衡跨组满载时每卡单向有效 40 GB\/s/);
+    fabric.active_ports_per_switch = 129;
+    assert.equal(h.call('buildScaleOutModel', config).edges.length, 0);
+  }
 });
 
 test('explicit Scale-out view isolates SO links from large amounts of SU connectivity', () => {

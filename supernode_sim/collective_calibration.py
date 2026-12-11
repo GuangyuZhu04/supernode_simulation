@@ -73,7 +73,8 @@ def _effective_hardware(hardware):
     su = _link_parameters(su_raw, 4e11, 1e-6, .85)
     so = _link_parameters(so_raw, 5e10, 5e-6, .8)
     so["host_injection_Bps"] = so_raw.get("host_injection_Bps") or so["injection_Bps"]
-    domain_members = [list(range(start, min(start + su_size, count))) for start in range(0, count, su_size)]
+    domain_members = ([] if kind == "rail_clos" else
+                      [range(start, min(start + su_size, count)) for start in range(0, count, su_size)])
     uplinks = []
     for members in domain_members:
         hosts = {}
@@ -85,7 +86,26 @@ def _effective_hardware(hardware):
             per_device = min(so["bandwidth_Bps"], so["injection_Bps"])
             default = sum(min(so_raw["host_injection_Bps"], number * per_device) for number in hosts.values())
         uplinks.append(so_raw.get("uplink_Bps") or default)
-    so["uplink_Bps_by_su"] = uplinks
+    if kind == "rail_clos":
+        rails = so_raw["rail_count"]
+        so.update(rail_count=rails, rail_connectivity=so_raw["rail_connectivity"],
+                  leaf_uplink_Bps=so_raw.get("uplink_Bps") or so["bandwidth_Bps"] * (su_size // rails))
+        if so_raw.get("group_clos") is not None:
+            from .config import GroupClosSpec
+            grouped = GroupClosSpec.model_validate(so_raw["group_clos"])
+            so["group_clos"] = grouped.model_dump()
+            so["leaf_uplink_Bps"] = grouped.bundle_Bps(rails, so_raw.get("uplink_Bps"))
+            if grouped.uplink_fabric is not None:
+                so["host_injection_Bps"] = None
+                so["dedicated_attachment_Bps"] = min(so["bandwidth_Bps"], grouped.leaf_down_port_Bps)
+                so["rail_ingress_Bps"] = grouped.rail_capacity_Bps()
+            elif grouped.card_links_per_npu is not None:
+                so["host_injection_Bps"] = None
+                so["dedicated_attachment_Bps"] = min(so["bandwidth_Bps"], grouped.card_attachment_Bps())
+        su["leaf_size"] = hardware.get("leaf_size") or host_size
+        su["leaf_uplink_Bps"] = su_raw.get("uplink_Bps") or su["bandwidth_Bps"] * su["leaf_size"]
+    else:
+        so["uplink_Bps_by_su"] = uplinks
     result = {
         "name": hardware.get("name"), "npu_count": count, "su_size": su_size,
         "npus_per_host": host_size, "topology": kind,
