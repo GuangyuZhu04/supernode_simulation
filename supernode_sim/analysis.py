@@ -412,7 +412,26 @@ def run_compiled(spec, graph, estimate, mode, *, full_detail):
             from .training_reliability import native_reliability
             study = native_reliability(spec, graph, result['metrics'])
             result['training_reliability'] = study
-            result['metrics']['training_task']['budget_projection']['reliability'] = study['cases'][0]['summary']
+            case = study['cases'][0]
+            projection = result['metrics']['training_task']['budget_projection']
+            projection['reliability'] = case['summary']
+            keys = ('at_s', 'fault', 'effect', 'training_runnable_at_s', 'first_commit_at_s',
+                    'control_plane_s', 'data_plane_s', 'recovery_overlap_s', 'recovery_total_s')
+            projection['recovery_incidents'] = [
+                {k: incident[k] for k in keys if k in incident} for incident in case['first_trial_incidents'][:10]]
+            if 'operator_recovery' in case:
+                trace = case['operator_recovery']
+                projection['operator_recovery'] = dict(case['trials'][0]['operator_recovery'],
+                                                       event_count=trace['event_count'], truncated=trace['truncated'])
+                if 'bucket_recovery' in projection['operator_recovery']:
+                    keys = ('effect', 'at_s', 'gradient_bucket', 'bucket_restored_at_s', 'bucket_commit_at_s', 'fallback_reason')
+                    projection['operator_recovery']['bucket_incidents'] = [
+                        {k: incident[k] for k in keys if k in incident} for incident in case['first_trial_incidents'][:10]]
+                if 'replica_recovery' in projection['operator_recovery']:
+                    keys = ('effect', 'at_s', 'target', 'donors', 'state_loaded_at_s', 'expert_done_at_s',
+                            'rejoined_at_s', 'fallback_reason')
+                    projection['operator_recovery']['replica_incidents'] = [
+                        {k: incident[k] for k in keys if k in incident} for incident in case['first_trial_incidents'][:10]]
         result['slo'] = evaluate_targets(spec, result['metrics'], sim['status'] == 'feasible')
         result['status'] = sim['status'] if sim['status'] != 'feasible' or result['slo']['satisfied'] else 'slo_failed'
     if spec.workload.scenario == 'inference' and 'latency_breakdown' not in result['metrics']:

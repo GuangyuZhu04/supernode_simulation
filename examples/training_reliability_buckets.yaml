@@ -1,0 +1,47 @@
+# 四卡合成预训练。两个模型层各有一次 DP 梯度 AllReduce。
+# 时间与带宽仅用于观察局部恢复时序，单位为秒和 byte/s。
+model:
+  name: synthetic-two-layer-gradient-retry
+  layers: 2
+  hidden_dim: 64
+  num_heads: 4
+  kv_heads: 2
+  head_dim: 16
+  architecture:
+    vocab_size: 512
+    attention_by_layer: [GQA, GQA]
+    ffn_by_layer: [Dense, Dense]
+    dense_intermediate_dim: 128
+hardware:
+  name: synthetic-four-card-gradient-retry
+  npu_count: 4
+  su_size: 4
+  npus_per_host: 4
+  scale_up: {bandwidth_Bps: 100000000000, efficiency: 1, latency_s: 0.000001}
+execution:
+  dp: 4
+  overlap_gradient_sync: true
+workload:
+  scenario: training
+  batch_size: 1
+  sequence_length: 4096
+  training_steps: 1
+  training:
+    kind: pretrain
+    pretrain:
+      dataset_tokens: 16384
+      reliability:
+        horizon_s: 0.01
+        operator_recovery: {max_trace_events: 20000}
+        faults:
+          glitch: {scope: card, detect_s: 0.0000005, repair_s: 0.000001}
+        policy:
+          mode: tiered
+          actions:
+            glitch: {kind: gradient_bucket_retry, rebuild_s: 0.0000005}
+        trace:
+          # 32.3 μs 时，第 1 层梯度桶正在 AllGather，第 0 层 GQA 正在执行反向计算。
+          # 物理卡 0 的通信出现瞬态故障。假设参与者和各自的 HBM 快照均存活。
+          - {fault: glitch, target: 0, at_s: 0.0000323}
+sources:
+  '*': {status: assumed, description: '四卡合成拓扑，单步 16384 token，快照与局部恢复均为建模假设。'}

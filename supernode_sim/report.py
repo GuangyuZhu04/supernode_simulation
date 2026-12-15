@@ -9,6 +9,7 @@ import re
 from typing import Iterable
 
 from .operator_costs import COST_LABELS
+from .recovery_report import RECOVERY_EVENTS, recovery_markdown
 
 
 AUTO_DETAIL_THRESHOLD = 50_000
@@ -373,6 +374,7 @@ def training_task_markdown(result: dict) -> list[str]:
                           '', '超过观测窗口的工期分位显示为缺失。首条轨迹的事件时刻、各故障的恢复分位与损失卡时见 [故障仿真结果](training_reliability.json)。']
                 if r.get('unrecoverable'):
                     lines += ['', f"有 {r['unrecoverable']} 次试验在全局停机时丢失了全部 Host 内存检查点，无法恢复。"]
+                lines += recovery_markdown(result)
     else:
         lines += ['', '没有完整可行执行，阶段时间和吞吐不可用；上表仅为计划工作量。']
     lines += ['', '各角色的逻辑状态容量见 model_metadata.training_task.role_logical_memory_bytes；张量 metadata.training_role 区分 actor/reference/reward/critic。']
@@ -864,7 +866,7 @@ def write_report(result: dict, directory: str | Path, *, full_detail: bool = Fal
         from .training_reliability import write_reliability_report
         write_reliability_report(result['training_reliability'], directory)
     else:
-        for filename in ('training_reliability.json', 'training_reliability.csv'):
+        for filename in ('training_reliability.json', 'training_reliability.csv', RECOVERY_EVENTS):
             (directory / filename).unlink(missing_ok=True)
     _write_result_json(directory / 'result.json', exported)
     write_training_summary(result.get('training_summary'), directory)

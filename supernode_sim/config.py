@@ -776,6 +776,13 @@ class TrainingDataSpec(Spec):
         description='Valid tokens per sequence in one microbatch; packed preserves document boundaries.')
 
 
+class LinkReroute(Spec):
+    """Explicit directed backup paths, in the same edge-ID format as hardware.routes."""
+    chunk_bytes: StrictInt = Field(gt=0, description='Bytes per independently confirmed transport chunk.')
+    switch_s: float = Field(default=0, ge=0, description='Time from detection to backup path availability.')
+    routes: dict[str, list[str]] = Field(min_length=1)
+
+
 class TrainingFault(Spec):
     scope: Literal['card', 'host', 'su', 'link', 'compute', 'job']
     behavior: Literal['standard', 'silent_corruption'] = 'standard'
@@ -784,13 +791,21 @@ class TrainingFault(Spec):
     repair_s: float = Field(ge=0, description='Time from detection to physical repair.')
     destroys_host_checkpoint: bool = Field(default=False, description='Job-wide reset also erases the last complete host-memory copy.')
     resources: list[str] = Field(default_factory=list)
-    bandwidth_fraction: float | None = Field(default=None, gt=0, lt=1)
+    bandwidth_fraction: float | None = Field(default=None, ge=0, lt=1)
+    reroute: LinkReroute | None = None
     capacity_fraction: float | None = Field(default=None, gt=0, lt=1,
         description='Remaining FLOP/s on each named compute resource during a fail-slow event.')
 
     @property
     def is_degradation(self):
         return self.scope in ('link', 'compute')
+
+    @model_serializer(mode='wrap')
+    def omit_unused_reroute(self, handler):
+        data = handler(self)
+        if self.reroute is None:
+            data.pop('reroute', None)
+        return data
 
     @model_validator(mode='after')
     def validate_fault_parameters(self):
@@ -808,6 +823,11 @@ class TrainingFault(Spec):
             raise ValueError('Affected resource IDs apply only to link and compute degradation')
         if (self.scope == 'link') != (self.bandwidth_fraction is not None):
             raise ValueError('bandwidth_fraction is required exclusively for link faults')
+        if self.reroute is not None:
+            if self.scope != 'link' or any(not k.startswith('link:') for k in self.resources):
+                raise ValueError('reroute requires physical link: resources on a link fault')
+        elif self.bandwidth_fraction == 0:
+            raise ValueError('Zero bandwidth_fraction requires an explicit reroute')
         if (self.scope == 'compute') != (self.capacity_fraction is not None):
             raise ValueError('capacity_fraction is required exclusively for compute faults')
         return self
@@ -825,6 +845,29 @@ class StepRetry(Spec):
     kind: Literal['step_retry']
     rollback_s: float = Field(default=0, ge=0, description='Quiesce and rewind overhead, excluding useful step execution.')
     state_source: Literal['resident', 'host_memory'] = 'resident'
+
+
+class GradientBucketRetry(Spec):
+    """Transient collective error. Members, HBM snapshots and model state survive."""
+    kind: Literal['gradient_bucket_retry']
+    rebuild_s: float = Field(default=0, ge=0, description='Re-establish the affected DP communicator after repair.')
+
+
+class ReplicaRestart(Spec):
+    """Restore the original physical slot from surviving peers at the same committed version."""
+    kind: Literal['replica_restart']
+    restart_s: float = Field(ge=0, description='Initialize a replacement worker after device repair.')
+    rebuild_s: float = Field(ge=0, description='Rebuild its communication groups before receiving state.')
+    expert_replay: StrictBool = Field(default=False, description='Mirror live forward MoE inputs for peer recomputation.')
+    expert_layers: list[StrictInt] | None = Field(default=None, min_length=1,
+        description='MoE layer indices to protect, starting at zero. Omit to protect every MoE layer.')
+
+    @model_validator(mode='after')
+    def protected_layers(self):
+        if self.expert_layers is not None and (not self.expert_replay or min(self.expert_layers) < 0
+                or len(set(self.expert_layers)) != len(self.expert_layers)):
+            raise ValueError('expert_layers requires expert_replay and distinct nonnegative layer indices')
+        return self
 
 
 class ProcessRestart(Spec):
@@ -854,7 +897,8 @@ class TrustedRollback(Spec):
     rebuild_s: float = Field(default=0, ge=0, description='Exposed communication rebuild after isolating the source.')
 
 
-RecoveryAction = Annotated[StepRetry | ProcessRestart | GlobalMaintenance | TrustedRollback, Field(discriminator='kind')]
+RecoveryAction = Annotated[StepRetry | GradientBucketRetry | ReplicaRestart | ProcessRestart | GlobalMaintenance | TrustedRollback,
+                           Field(discriminator='kind')]
 
 
 class HostCheckpoint(Spec):
@@ -966,6 +1010,10 @@ class FaultCampaign(Spec):
         if hard_faults != policy.actions.keys():
             raise ValueError(f'tiered actions must cover exactly the faults requiring recovery {sorted(hard_faults)}')
         for name, action in policy.actions.items():
+            if isinstance(action, (GradientBucketRetry, ReplicaRestart)):
+                if not getattr(self, 'operator_recovery', None) or self.faults[name].scope != 'card':
+                    raise ValueError(f'{action.kind} requires native operator_recovery and a card target')
+                continue
             if self.faults[name].scope == 'job' and not isinstance(action, (GlobalMaintenance, TrustedRollback)):
                 raise ValueError('A job-wide interruption requires global_maintenance')
             if isinstance(action, StepRetry):
@@ -973,15 +1021,39 @@ class FaultCampaign(Spec):
                     continue
                 if self.checkpoint_interval_steps != 1:
                     raise ValueError('Step retry from host_memory requires checkpoint_interval_steps: 1')
-            if self.host_checkpoint is None:
+            if self.host_checkpoint is None and not getattr(self, 'operator_recovery', None):
                 raise ValueError(f'{name} requires a host_checkpoint for state restoration')
+
+
+class OperatorRecovery(Spec):
+    """Native pretraining only. Execute recovery windows on the training topology."""
+    max_trace_events: StrictInt = Field(default=20000, ge=0,
+        description='First-trial operator rows to retain. Zero keeps only phase accounting.')
 
 
 class PretrainReliability(FaultCampaign):
     policy: TrainingRecovery = Field(default_factory=TrainingRecovery)
+    operator_recovery: OperatorRecovery | None = None
+
+    @model_serializer(mode='wrap')
+    def omit_unused_operator_recovery(self, handler):
+        data = handler(self)
+        if self.operator_recovery is None:
+            data.pop('operator_recovery', None)
+        return data
 
     @model_validator(mode='after')
     def recovery_actions(self):
+        if self.operator_recovery is None and any(f.reroute for f in self.faults.values()):
+            raise ValueError('Link reroute requires native operator_recovery')
+        if self.operator_recovery is not None:
+            if self.policy.mode not in ('tiered', 'global_restart') or self.policy.spares_per_su:
+                raise ValueError('operator_recovery requires global_restart or tiered in-place recovery without spares')
+            if self.checkpoint_write_s or self.policy.restore_s:
+                raise ValueError('operator_recovery models checkpoint transfers on the topology. '
+                                 'Omit checkpoint_write_s and restore_s')
+            if any(f.behavior == 'silent_corruption' or f.destroys_host_checkpoint for f in self.faults.values()):
+                raise ValueError('operator_recovery requires intact Host state and does not support silent corruption')
         self.check_policy(self.policy)
         return self
 
@@ -1557,6 +1629,22 @@ class Config(Spec):
         if self.workload.training is not None:
             from .training_tasks import validate_training_task
             validate_training_task(self)
+            pretrain = self.workload.training.pretrain
+            campaign = pretrain and pretrain.reliability
+            if campaign and campaign.operator_recovery is not None:
+                if any(isinstance(a, ReplicaRestart) for a in campaign.policy.actions.values()):
+                    if e.features.optimizer_offload:
+                        raise ValueError('replica_restart requires optimizer state resident in NPU HBM')
+                    if any(f.reroute for f in campaign.faults.values()):
+                        raise ValueError('replica_restart supports bandwidth caps but not link reroute during peer copies')
+                if h.topology != 'explicit' and any(f.reroute for f in campaign.faults.values()):
+                    raise ValueError('Link reroute requires hardware.topology: explicit')
+                if h.bandwidth_schedules:
+                    raise ValueError('Use link faults for wall-clock capacity changes with operator_recovery '
+                                     'instead of step-local bandwidth_schedules')
+                if e.features.optimizer_offload and campaign.host_checkpoint is None:
+                    raise ValueError('operator_recovery with optimizer_offload needs explicit host_checkpoint '
+                                     'sizes for the state transferred to and from each NPU')
         pd = e.features.prefill_decode_disaggregation
         if pd.enabled:
             if self.workload.scenario != 'inference' or m.architecture is None:

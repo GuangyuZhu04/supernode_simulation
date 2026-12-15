@@ -154,6 +154,26 @@ def _main(argv: list[str] | None = None) -> int:
             return 3 if result['status'] == 'completed_with_failures' or passed is False else 0
         if args.command == 'validate':
             from .rank_layout import configured_groups
+            task = config.workload.training
+            campaign = task and task.pretrain and task.pretrain.reliability
+            buckets = campaign and any(a.kind == 'gradient_bucket_retry' for a in campaign.policy.actions.values())
+            peers = campaign and [a for a in campaign.policy.actions.values() if a.kind == 'replica_restart']
+            if campaign and (buckets or peers or any(f.reroute for f in campaign.faults.values())):
+                # Both protection coverage and backup paths depend on the compiled sends.
+                from .analysis import compile_graph
+                from .gradient_buckets import protect_buckets
+                from .reroute_routes import alternate_transfers
+                workload = config.workload.model_copy(update={'training_steps': 1})
+                graph = compile_graph(config.model_copy(update={'workload': workload}))
+                if buckets:
+                    graph = protect_buckets(graph)
+                if peers:
+                    from .expert_snapshots import protect_experts
+                    from .replica_transfers import ReplicaTransfers
+                    placement = ReplicaTransfers(config, graph)
+                    if any(a.expert_replay for a in peers):
+                        graph = protect_experts(config, graph, placement)
+                alternate_transfers(config, graph)
             print(json.dumps({'status': 'valid', 'schema_version': config.schema_version, 'model': config.model.name,
                               'feature_plan': build_feature_plan(config),
                               **configured_groups(config.execution.model_dump(), config.hardware.npu_count)}, ensure_ascii=False))

@@ -1976,6 +1976,140 @@ function renderTrainingSummary(job) {
   panel.hidden = false;
 }
 
+function renderRecoveryLatency(host, incidents) {
+  if (!incidents?.length) return;
+  const columns = ['control_plane_s', 'data_plane_s', 'recovery_overlap_s', 'recovery_total_s',
+    'training_runnable_at_s', 'first_commit_at_s'];
+  const rows = incidents.slice(0, 10).map((event, index) => {
+    const times = columns.map(key => {
+      if (!Object.hasOwn(event, key) || event.effect === 'standby_only') return '—';
+      if (event[key] == null) return '未观测';
+      return servingTime(key.endsWith('_at_s') ? event[key] - event.at_s : event[key]);
+    });
+    return [index + 1, event.fault, servingTime(event.at_s), ...times];
+  });
+  resultTable(host, ['序号', '故障', '发生时刻', '控制面', '数据面', '两面重叠', '恢复总时延', '可继续训练', '首次提交'],
+    rows, '控制面与数据面恢复时延（首条试验前 10 次故障）');
+  inputNote(host, '恢复总时延 = 控制面 + 数据面 − 两面重叠。控制面含检测、等待设备可用和建链等开销。' +
+    '数据面计入状态加载、续传、重新归约或局部补算，整步重放另计。局部恢复期间其他训练工作仍可推进。');
+  inputNote(host, '可继续训练和首次提交均从该次故障发生时算起。“—”表示不适用或缺少记录，“未观测”表示未观测到该阶段完成。');
+}
+
+function renderNetworkRecovery(host, network) {
+  resultTable(host, ['中断的在途流数', '启用备路的流数', '备路发送 / B', '其中重传 / B'],
+    [[number(network.interrupted_flows, 0), number(network.rerouted_flows, 0),
+      number(network.rerouted_payload_bytes, 3), number(network.retransmitted_bytes, 3)]],
+    '通信分块重传与改道');
+  inputNote(host, '备路发送量已包含重传的重复字节。保留步改道净增量只比较最终保留的成功步与健康步。' +
+    '逐跳字节为负表示新路径节省了传输。已作废或回滚步的工作量归入硬故障额外工作量。');
+  const links = Object.entries(network.link_bytes || {});
+  if (links.length) {
+    const top = links.sort(([a, x], [b, y]) => y - x || a.localeCompare(b)).slice(0, 10);
+    resultTable(host, ['有向链路 ID', '累计传输 / B'], top.map(([id, size]) => [id, number(size, 3)]),
+      '观测期链路流量（前 ' + top.length + ' 条）');
+    inputNote(host, '包含正常训练、原路及备路流量。明细截断不影响累计值。完整链路计数见 training_reliability.json 的 link_bytes。');
+  }
+}
+
+function renderBucketRecovery(host, bucket, incidents) {
+  const us = seconds => number(seconds * 1e6, 6);
+  resultTable(host, ['无保护步时 / μs', '有保护步时 / μs', '每步时差 / μs', '每步快照 / B', '单卡快照峰值 / B'],
+    [[us(bucket.unprotected_step_s), us(bucket.protected_step_s), us(bucket.protected_step_s - bucket.unprotected_step_s),
+      number(bucket.snapshot_bytes_per_step), number(bucket.peak_snapshot_bytes_per_rank)]], '梯度桶快照与局部重试');
+  resultTable(host, ['局部重试次数', '完成重试的桶数', '回退整步次数', '恢复与计算重叠 / μs'],
+    [[number(bucket.retry_count, 0), number(bucket.committed_retries, 0), number(bucket.fallback_count, 0),
+      us(bucket.overlap_compute_s)]]);
+  resultTable(host, ['实际快照 / B', '局部恢复复制 / B', '作废归约发送 / B', '重试归约发送 / B'],
+    [[number(bucket.snapshot_bytes), number(bucket.restore_bytes), number(bucket.aborted_payload_bytes),
+      number(bucket.retry_payload_bytes)]]);
+  inputNote(host, '无故障基准已计入例行快照。每复制 1 B 快照或恢复数据，HBM 读取和写入各 1 B。' +
+    '保留步梯度桶净增量只计保留步中作废的归约和恢复复制，避免与回滚、改道重复计费。');
+  inputNote(host, '重叠时间统计局部恢复期间（含控制等待）至少一张受影响卡仍在计算的墙钟时间，多卡同时计算只计一次。');
+  const rows = [];
+  incidents.slice(0, 10).forEach((event, index) => {
+    if (!event.gradient_bucket && !(event.fallback_reason && (!event.effect || event.effect === 'step_retry'))) return;
+    const elapsed = time => time == null ? '未观测' : us(time - event.at_s);
+    rows.push([index + 1, event.gradient_bucket, elapsed(event.bucket_restored_at_s),
+      elapsed(event.bucket_commit_at_s), event.fallback_reason]);
+  });
+  if (rows.length) resultTable(host, ['故障序号', '梯度桶', '快照恢复 / μs', '桶提交 / μs', '整步回退原因'],
+    rows, '前 10 次故障中的梯度桶恢复（从故障发生时算起）');
+}
+
+function renderReplicaRecovery(host, replica, incidents) {
+  const us = seconds => number(seconds * 1e6, 6);
+  resultTable(host, ['副本重启次数', '回退 Host 次数', '专家补算次数'],
+    [[number(replica.peer_restarts, 0), number(replica.host_fallbacks, 0), number(replica.expert_replays, 0)]],
+    '同代副本迁移与专家补算');
+  resultTable(host, ['迁移的稠密状态 / B', '迁移的专家状态 / B', '其中权重 / B', '其中优化器 / B'],
+    [[number(replica.dense_state_bytes), number(replica.expert_state_bytes),
+      number(replica.weight_bytes), number(replica.optimizer_bytes)]]);
+  inputNote(host, '前两列按分片类型统计，后两列按内容拆分同一批状态。独立副本迁移已计入硬故障额外工作量。');
+  if (replica.mirror_bytes_per_step || replica.expert_replays) {
+    resultTable(host, ['无镜像步时 / μs', '有镜像步时 / μs', '每步时差 / μs', '每步镜像 / B', '单卡镜像峰值 / B'],
+      [[us(replica.unprotected_step_s), us(replica.protected_step_s), us(replica.protected_step_s - replica.unprotected_step_s),
+        number(replica.mirror_bytes_per_step), number(replica.peak_mirror_bytes_per_rank)]]);
+    resultTable(host, ['实际镜像 / B', '上下文回传 / B', '中断的专家计算 / FLOP', '专家补算 / FLOP'],
+      [[number(replica.mirror_bytes), number(replica.context_return_bytes),
+        number(replica.aborted_flops), number(replica.replayed_flops)]]);
+    inputNote(host, '无故障基准包含每步输入和激活镜像。保留步专家恢复净增量扣除了原本需要的专家计算。' +
+      '整步作废或回滚的消耗只计入硬故障额外工作量。');
+  }
+  const methods = {replica_restart:'副本迁移', expert_replay:'专家补算', process_restart:'Host 读回'};
+  const rows = [];
+  incidents.slice(0, 10).forEach((event, index) => {
+    if (!Object.hasOwn(methods, event.effect)) return;
+    const elapsed = key => {
+      if (event[key] != null) return us(event[key] - event.at_s);
+      return key === 'state_loaded_at_s' || event.effect === 'expert_replay' ? '未观测' : '—';
+    };
+    rows.push([index + 1, event.target, methods[event.effect], event.donors?.dense, event.donors?.expert,
+      elapsed('state_loaded_at_s'), elapsed('expert_done_at_s'), elapsed('rejoined_at_s'), event.fallback_reason]);
+  });
+  if (rows.length) resultTable(host, ['故障序号', '目标卡', '恢复方式', '稠密源卡', '专家源卡', '状态就绪 / μs',
+    '补算完成 / μs', '重新入组 / μs', '回退原因'], rows, '前 10 次故障中的副本与专家恢复（物理卡编号，从故障发生时计时）');
+}
+
+function renderOperatorRecovery(host, recovery, incidents = []) {
+  const network = recovery.network_recovery;
+  const bucket = recovery.bucket_recovery;
+  const replica = recovery.replica_recovery;
+  const labels = {
+    discarded: '中断作废', aborted_checkpoint: '中断的检查点保存', rolled_back: '已提交后回滚',
+    restore: '状态读回', replica_restore: '独立副本迁移', replay: '成功重放', checkpoint: '检查点保存',
+    bucket_retry: '完成局部重试的整步', expert_replay: '含专家补算的整步',
+    disrupted: network ? '受降速或改道影响的步' : '受降速影响的步', incomplete: '窗口末尾未完成'
+  };
+  const counters = ['npu_flops', 'hbm_bytes', 'host_dram_bytes', 'network_payload_bytes',
+    'network_physical_bytes', 'h2d_bytes', 'd2h_bytes'];
+  const values = row => counters.map(key => number(row[key], 3));
+  const rows = [];
+  for (const [phase, label] of Object.entries(labels)) {
+    const row = recovery.by_phase?.[phase];
+    if (row) rows.push([label, number(row.duration_s * 1e6, 6), ...values(row)]);
+  }
+  if (recovery.observed_work) rows.push(['观测期总工作量（含正常训练）', '—', ...values(recovery.observed_work)]);
+  if (recovery.extra_work) rows.push(['硬故障额外工作量', '—', ...values(recovery.extra_work)]);
+  if (network) rows.push(['保留步改道净增量', '—', ...values(network.retained_work_delta)]);
+  if (bucket) rows.push(['保留步梯度桶净增量', '—', ...values(bucket.retained_work_delta)]);
+  if (replica && (replica.mirror_bytes_per_step || replica.expert_replays)) {
+    rows.push(['保留步专家恢复净增量', '—', ...values(replica.retained_work_delta)]);
+  }
+  resultTable(host, ['阶段', '耗时 / μs', 'NPU FLOP', 'HBM / B', 'Host DRAM / B', 'SU/SO 发送 / B',
+    'SU/SO 逐跳 / B', 'H2D / B', 'D2H / B'], rows, '算子级故障恢复（首条试验）');
+  const delta = recovery.extra_wall_s == null
+    ? '观测窗口内未完成训练，仅统计已发生的工作量。'
+    : '工期' + (recovery.extra_wall_s < 0 ? '减少 ' : '增加 ') + servingTime(Math.abs(recovery.extra_wall_s)) + '。';
+  inputNote(host, '相同保存周期下，无故障基准工期为 ' + servingTime(recovery.baseline_wall_s) + '。' + delta +
+    '硬故障额外工作量包括中断作废、丢弃的检查点写入、回滚整步和状态读回。重放后再次回滚的整步只计入回滚。');
+  inputNote(host, '共记录 ' + number(recovery.event_count, 0) + ' 个事件。' +
+    (recovery.truncated ? '逐事件明细已截断，阶段统计覆盖整个观测区间。' : '') +
+    '可在“可复现的完整结果”下载 training_recovery_events.csv。');
+  if (bucket) renderBucketRecovery(host, bucket, recovery.bucket_incidents || incidents);
+  if (replica) renderReplicaRecovery(host, replica, recovery.replica_incidents || incidents);
+  if (network) renderNetworkRecovery(host, network);
+}
+
 function renderTrainingAccounting(result) {
   const accounting = result.metrics?.training_accounting, panel = $('#training-accounting-panel');
   panel.hidden = !accounting;
@@ -2002,11 +2136,18 @@ function renderTrainingAccounting(result) {
     kpis.append(metricCard('有效 token 吞吐', number(task.effective_tokens_s, 2), 'tokens/s', '排除 padding，包含重复更新'));
     const reliability = task.budget_projection?.reliability;
     if (reliability) {
-      resultTable(tables, ['完成 / 试验', 'P50 工期 / s', 'P95 工期 / s', 'P50 净有效 tokens/s', 'P50 回滚 token', 'P50 损失卡时'],
+      resultTable(tables, ['完成 / 试验', 'P50 工期', 'P95 工期', 'P50 作业全停', 'P50 净有效 tokens/s', 'P50 回滚 token', 'P50 损失卡时'],
         [[reliability.completed + ' / ' + reliability.trials,
-          ...[reliability.wall_s_p50, reliability.wall_s_p95].map(t => t == null ? '超出观测窗口' : number(t, 2)),
-          number(reliability.net_tokens_s_p50, 2), number(reliability.rollback_tokens_p50, 0), number(reliability.lost_card_hours_p50, 3)]],
+          ...[reliability.wall_s_p50, reliability.wall_s_p95].map(t => t == null ? '超出观测窗口' : servingTime(t)),
+          servingTime(reliability.global_stall_s_p50),
+          number(reliability.net_tokens_s_p50, 2), number(reliability.rollback_tokens_p50, 0), number(reliability.lost_card_hours_p50, 9)]],
         '故障恢复与预训练工期');
+    }
+    renderRecoveryLatency(tables, task.budget_projection?.recovery_incidents ??
+      result.training_reliability?.cases?.[0]?.first_trial_incidents);
+    if (task.budget_projection?.operator_recovery) {
+      renderOperatorRecovery(tables, task.budget_projection.operator_recovery,
+        result.training_reliability?.cases?.[0]?.first_trial_incidents);
     }
     if (task.supervised_tokens_s != null) kpis.append(metricCard('监督 token 吞吐', number(task.supervised_tokens_s, 2), 'tokens/s', 'RL 为参与更新的回复 token'));
     resultTable(tables, ['阶段','累计时间 / s'], Object.entries(task.stage_times_s || {}).map(([key,value]) => [key,number(value,6)]), '训练任务阶段（串行，可相加）');

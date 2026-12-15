@@ -1,0 +1,52 @@
+# 两层四卡合成预训练。DP 副本 0 使用卡 0/1，副本 1 使用卡 2/3。
+# 每个 EP 组内的两个 rank 平分四个专家。卡 0 和卡 2 持有相同的专家分区。
+model:
+  name: synthetic-grouped-moe-replay
+  layers: 2
+  hidden_dim: 64
+  num_heads: 4
+  kv_heads: 2
+  head_dim: 16
+  architecture:
+    vocab_size: 512
+    attention_by_layer: [GQA, GQA]
+    ffn_by_layer: [MoE, MoE]
+    moe: {num_experts: 4, top_k: 2, intermediate_dim: 128}
+hardware:
+  name: synthetic-four-card-moe
+  npu_count: 4
+  su_size: 2
+  npus_per_host: 2
+  scale_up: {bandwidth_Bps: 100000000000, efficiency: 1, latency_s: 0.000001}
+  scale_out: {bandwidth_Bps: 100000000000, efficiency: 1, latency_s: 0.000001}
+execution:
+  dp: 2
+  tp: 1
+  attention_dp: 2
+  ep: 2
+  expert_tp: 1
+  expert_dp: 1
+workload:
+  scenario: training
+  batch_size: 2
+  sequence_length: 1024
+  training_steps: 1
+  training:
+    kind: pretrain
+    pretrain:
+      dataset_tokens: 4096
+      reliability:
+        horizon_s: 0.01
+        operator_recovery: {max_trace_events: 20000}
+        faults:
+          loss: {scope: card, detect_s: 0.0000002, repair_s: 0.000001}
+        policy:
+          mode: tiered
+          actions:
+            loss: {kind: replica_restart, restart_s: 0.0000005, rebuild_s: 0.0000005, expert_replay: true}
+        trace:
+          # 前向第 0 层已完成 dispatch 和临时状态镜像，卡 0 在执行路由专家算子时失效。
+          # 卡 2 上的镜像含卡 0 已保存的激活和本轮专家输入，卡 2 自己的输入不能替代它。
+          - {fault: loss, target: 0, at_s: 0.00002855}
+sources:
+  '*': {status: assumed, description: '均匀专家负载、双超节点拓扑和控制耗时均为演示假设。时间单位为秒，带宽单位为 byte/s。'}

@@ -6,7 +6,17 @@
 
 预训练可在固定有效 token 预算下比较故障恢复策略。普通 `simulate` 支持按物理卡、主机、超节点注入故障，也可以重算受损链路上的代表步。万卡和十万卡的共同轨迹对照用 `python -m supernode_sim training-reliability examples/training_reliability_scaling.yaml -o outputs/reliability/scaling`，生成工期分位、净吞吐、回滚 token 和损失卡时。[配置、示例与实测依据](skills/supernode-modeling/references/training-reliability.md)
 
+**控制面与数据面恢复时延**在按步和算子级仿真中自动拆分。运行 `python -m supernode_sim training-reliability examples/training_reliability_planes.yaml -o outputs/recovery-planes/paired`，在 `training_reliability.csv` 中对比缩短控制流程和加快数据搬运的效果。恢复总时延扣除两面重叠，作业全停和首次提交另计。[指标与论文依据](skills/supernode-modeling/references/recovery-latency.md)
+
 按故障类型比较 Step 重跑、进程热替换或热备重建链、全局检修重启，可运行 `python -m supernode_sim training-reliability examples/training_reliability_tiered.yaml -o outputs/reliability/tiered`。报告分列进程启动、通信建链、Host 内存检查点读写和首次提交时刻。[分级恢复算例](examples/training_reliability_tiered.yaml)
+
+**算子级故障恢复**可运行 `python -m supernode_sim simulate examples/training_reliability_operators.yaml -o outputs/operator-recovery`。在 `report.md` 对比含周期保存的基准工期、首次提交和额外工作量，在 `training_recovery_events.csv` 查看故障时每条在途通信的已传字节、读回分片与重放算子。原生预训练用 `reliability.operator_recovery: {}` 开启，省略该字段沿用按步估时。[配置和计量边界](skills/supernode-modeling/references/training-reliability.md#算子级故障恢复) · [业界工作与原型对照](docs/training-recovery-survey.md)
+
+**集合通信分块重传与改道**可运行 `python -m supernode_sim simulate examples/training_reliability_reroute.yaml -o outputs/reroute`。逐事件记录区分主路中断、备路续传和新流改道。运行 `python -m docs.examples.compare_link_recovery` 生成同一故障轨迹下的[策略对照](skills/supernode-modeling/references/training-reliability.md#集合通信分块重传与改道)，结果在 `outputs/reroute/comparison.csv`。
+
+**DP 梯度桶局部重试**可运行 `python -m supernode_sim simulate examples/training_reliability_buckets.yaml -o outputs/buckets`。当通信发生瞬态故障且成员及 HBM 快照仍存活时，只重新归约受影响的梯度桶。运行 `python -m docs.examples.compare_bucket_recovery` 可生成六组策略对照和时间线，见 `outputs/buckets/comparison.csv` 和 `comparison.svg`。[配置、适用范围与计量](skills/supernode-modeling/references/training-reliability.md#dp-梯度桶局部重试)
+
+**HSDP 副本迁移和 MoE 专家分区补算**用 `replica_restart` 从同一代、同一分片的健康卡读回权重与优化器状态。可选 `expert_replay` 额外保护前向输入和激活。运行 `python -m docs.examples.compare_replica_recovery` 对比九个场景，查看 `outputs/replica-study/comparison.csv` 和 `comparison.svg`。[八卡迁移](examples/training_reliability_hsdp_peer.yaml) · [四卡专家补算](examples/training_reliability_experts.yaml) · [配置与计量](skills/supernode-modeling/references/training-reliability.md#hsdp-副本迁移与-moe-专家分区补算)
 
 仓库原创代码采用 [MIT 许可证](LICENSE)，版权归 Guangyu Zhu 所有。第三方模型资料、论文和源码摘录的许可见[来源说明](docs/sources/README.md)。
 

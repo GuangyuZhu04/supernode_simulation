@@ -13,6 +13,7 @@ from pydantic import Field, StrictInt, model_validator
 
 from .config import FaultCampaign, Source, Spec, TrainingRecovery, read_data
 from .engine import simulate as simulate_graph
+from .recovery_latency import PLANE_DURATIONS
 from .reliability import Placement, fault_trace, simulate_trial, summarize, trace_digest
 
 
@@ -40,6 +41,10 @@ class ClusterProfile(Spec):
 class Sensitivity(Spec):
     card_rate_factor: float = Field(default=1, ge=0)
     recovery_time_factor: float = Field(default=1, ge=0)
+    control_plane_factor: float = Field(default=1, ge=0,
+        description='Additional multiplier for detection and recovery control actions, excluding physical repair.')
+    data_plane_factor: float = Field(default=1, ge=0,
+        description='Additional multiplier for state loading or catch-up, excluding periodic saves and training.')
 
 
 class ReliabilityStudy(FaultCampaign):
@@ -58,37 +63,59 @@ class ReliabilityStudy(FaultCampaign):
         return self
 
 
-def _case(campaign, policy, layout, target, step_time, variant):
+def _observed_quantiles(values):
+    observed = sorted(v for v in values if v is not None)
+    n = len(observed)
+    return {'observed': n, 'pending_at_end': len(values) - n,
+            'observed_p50_s': observed[ceil(0.5 * n) - 1] if n else None,
+            'observed_p95_s': observed[ceil(0.95 * n) - 1] if n else None}
+
+
+def _case(campaign, policy, layout, target, step_time, variant, operator_model=None):
     trials = []
     recovery_times = defaultdict(lambda: defaultdict(list))
+    completed_recoveries = {key: [] for key in PLANE_DURATIONS}
+    pending_recoveries = 0
     for index in range(campaign.trials):
         events = fault_trace(campaign, layout, index, variant.card_rate_factor)
+        operators = None
+        if operator_model is not None:
+            from .operator_recovery import OperatorProgress
+            operators = OperatorProgress(operator_model, target, events, index)
         row, records = simulate_trial(campaign, policy, layout, target, step_time, events,
-                                      recovery_factor=variant.recovery_time_factor)
+                                      recovery_factor=variant.recovery_time_factor, operators=operators,
+                                      control_plane_factor=variant.control_plane_factor,
+                                      data_plane_factor=variant.data_plane_factor)
         trials.append(dict(trial=index, trace_sha256=trace_digest(events), **row))
         if index == 0:
             sample = records
+            if operators is not None:
+                operator_trace = operators.trace()
         for record in records:
+            # Keep the same completed incident sample for all columns in the
+            # comparison CSV. The per-fault results also retain partial observations.
+            if 'recovery_total_s' in record:
+                if record['recovery_total_s'] is None:
+                    pending_recoveries += 1
+                else:
+                    for key in PLANE_DURATIONS:
+                        completed_recoveries[key].append(record[key])
             for key in ('detected_at_s', 'workers_available_at_s', 'process_ready_at_s', 'communication_ready_at_s',
                         'state_loaded_at_s', 'training_runnable_at_s', 'interruption_stall_s', 'first_commit_at_s',
-                        'full_capacity_at_s', 'full_throughput_at_s', 'physical_repaired_at_s'):
+                        'full_capacity_at_s', 'full_throughput_at_s', 'physical_repaired_at_s',
+                        'route_cut_at_s', 'backup_ready_at_s', 'bucket_restored_at_s', 'bucket_commit_at_s',
+                        'route_ready_at_s', 'retry_complete_at_s', 'isolation_ready_at_s',
+                        'expert_started_at_s', 'expert_done_at_s', 'rejoined_at_s', *PLANE_DURATIONS):
                 if key not in record:
                     continue
                 if record['effect'] == 'standby_only' and key not in ('detected_at_s', 'physical_repaired_at_s'):
                     continue
                 duration = record[key]
-                if duration is not None and key != 'interruption_stall_s':
+                if duration is not None and key.endswith('_at_s'):
                     duration -= record['at_s']
                 recovery_times[record['fault']][key].append(duration)
-    by_fault = {}
-    for name, milestones in recovery_times.items():
-        by_fault[name] = {}
-        for key, values in milestones.items():
-            observed = sorted(v for v in values if v is not None)
-            n = len(observed)
-            by_fault[name][key] = {'observed': n, 'pending_at_end': len(values) - n,
-                                   'observed_p50_s': observed[ceil(0.5 * n) - 1] if n else None,
-                                   'observed_p95_s': observed[ceil(0.95 * n) - 1] if n else None}
+    by_fault = {name: {key: _observed_quantiles(values) for key, values in milestones.items()}
+                for name, milestones in recovery_times.items()}
     width = sum(layout.tokens_by_unit)
     rates = {}
     for name, fault in campaign.faults.items():
@@ -101,6 +128,12 @@ def _case(campaign, policy, layout, target, step_time, variant):
             rates[name]['healthy_active_card_events_per_hour'] = active_rate
             rates[name]['healthy_active_card_mean_interval_h'] = 1 / active_rate if active_rate else None
     summary = summarize(trials)
+    summary.update(recovery_observed=len(completed_recoveries['recovery_total_s']),
+                   recovery_pending=pending_recoveries)
+    for key, values in completed_recoveries.items():
+        stats = _observed_quantiles(values)
+        for q in ('p50', 'p95'):
+            summary[f'{key}_{q}'] = stats[f'observed_{q}_s']
     reduced = [p for trial in trials for p in trial.get('replica_step_profiles', ())
                if p['active_replicas'] < len(layout.tokens_by_unit)]
     reduced_execution_s = sum(p['execution_s'] for p in reduced)
@@ -121,13 +154,17 @@ def _case(campaign, policy, layout, target, step_time, variant):
             'policy': policy.model_dump(), 'stochastic_fault_rates': rates, 'summary': summary, 'trials': trials,
             'first_trial_incidents': sample, 'recovery_latency_by_fault': by_fault}
     host = campaign.host_checkpoint
-    if host:
+    if operator_model is not None:
+        case['operator_recovery'] = operator_trace
+        case['checkpoint_profile'] = operator_model.checkpoint_profile()
+    elif host:
+        data_scale = variant.recovery_time_factor * variant.data_plane_factor
         case['checkpoint_profile'] = {
             'storage': 'host_memory', **host.model_dump(exclude_none=True),
             'shards': active, 'snapshot_bytes': active * host.shard_bytes,
             'full_write_s': host.transfer_s(active, write=True),
-            'one_rank_load_s': host.transfer_s(1) * variant.recovery_time_factor,
-            'full_load_s': host.transfer_s(active) * variant.recovery_time_factor,
+            'one_rank_load_s': host.transfer_s(1) * data_scale,
+            'full_load_s': host.transfer_s(active) * data_scale,
         }
     return case
 
@@ -178,24 +215,42 @@ def native_reliability(config, graph, metrics):
     if remainder:
         raise ValueError('A representative pretraining step needs repeatable effective token counts')
     layout = _native_placement(config, graph, campaign.policy, step_tokens)
+    operator_model = None
+    if campaign.operator_recovery is not None:
+        from .operator_recovery import OperatorModel
+        if steps != 1:
+            # A repeated step starts at a committed optimizer boundary. Do not
+            # truncate the full multi-step graph at its average step time.
+            from .analysis import compile_graph
+            workload = config.workload.model_copy(update={'training_steps': 1})
+            graph = compile_graph(config.model_copy(update={'workload': workload}))
+            steps = 1
+        operator_model = OperatorModel(config, graph)
     for fault in campaign.faults.values():
         for name in fault.resources:
             resource = graph.resources.get(name)
+            if resource is None and operator_model:
+                resource = (operator_model.graph.resources.get(name)
+                            or operator_model.write_graph.resources.get(name)
+                            or operator_model.read_graph.resources.get(name))
+                if resource is None and operator_model.peers is not None:
+                    resource = operator_model.peers.topology.resources.get(name)
             unit = 'FLOP/s' if fault.scope == 'compute' else 'byte/s'
             if resource is None or resource.unit != unit:
                 raise ValueError(f'{fault.scope} fault requires a {unit} resource in the training graph: {name}')
     timings = []
 
     @lru_cache(maxsize=None)
-    def step_time(degradations):
+    def step_time(degradations, routes=()):
         if not degradations:
-            return metrics['step_time_s']
-        limits = {}
-        for name in degradations:
-            fault = campaign.faults[name]
-            fraction = fault.capacity_fraction if fault.scope == 'compute' else fault.bandwidth_fraction
-            for key in fault.resources:
-                limits[key] = min(limits.get(key, 1.0), fraction)
+            return operator_model.healthy.duration if operator_model else metrics['step_time_s']
+        from .operator_recovery import resource_limits
+        limits = resource_limits(campaign, degradations)
+        if operator_model:
+            mean_s = operator_model.steady(limits, routes)[0].duration
+            timings.append({'faults': list(degradations), 'resource_capacity_fractions': limits,
+                            'rerouted_faults': list(routes), 'step_time_s': mean_s})
+            return mean_s
         resources = graph.resources.copy()
         for key, fraction in limits.items():
             r = resources[key]
@@ -209,9 +264,10 @@ def native_reliability(config, graph, metrics):
         return mean_s
 
     case = _case(campaign, campaign.policy, layout, pretrain.dataset_tokens * pretrain.epochs,
-                 step_time, Sensitivity())
+                 step_time, Sensitivity(), operator_model)
     case.update(cluster=config.hardware.name, policy_name=campaign.policy.mode, variant='baseline',
-                timing_basis='simulated_mean_optimizer_step', degraded_step_profiles=timings,
+                timing_basis='operator_recovery' if operator_model else 'simulated_mean_optimizer_step',
+                degraded_step_profiles=timings,
                 first_step_s=metrics['first_step_time_s'], steady_step_s=metrics['steady_step_time_s'])
     return {'schema_version': 1, 'campaign': campaign.model_dump(), 'cases': [case],
             'sources': {k: v.model_dump(exclude_none=True) for k, v in config.sources.items()}}
@@ -232,8 +288,10 @@ def run_study(manifest):
 
 
 def write_reliability_report(result, directory):
+    from .recovery_report import write_recovery_events
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=True)
+    write_recovery_events(result, directory)
     path = directory / 'training_reliability.json'
     path.write_text(json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False) + '\n', encoding='utf-8')
     rows = [{**{key: c[key] for key in ('cluster', 'policy_name', 'variant', 'installed_cards',

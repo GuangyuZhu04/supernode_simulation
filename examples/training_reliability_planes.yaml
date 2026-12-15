@@ -1,0 +1,36 @@
+# 合成对照。固定卡位、故障轨迹和写入成本，分别改变控制动作与数据恢复用时。
+target_tokens: 4096
+horizon_s: 180
+clusters:
+  two_domains:
+    installed_cards: 4
+    su_size: 4
+    cards_per_host: 2
+    cards_per_replica: 2
+    tokens_per_replica_step: 256
+    step_time_s: 10
+    source: {status: assumed, description: '两个等大状态域，健康时每 10 秒共同提交 512 token。'}
+checkpoint_interval_steps: 1
+host_checkpoint:
+  weight_shard_bytes: 2000000000
+  other_state_shard_bytes: 4000000000
+  d2h_Bps: 6000000000
+  h2d_Bps: 3000000000
+  aggregate_h2d_Bps: 4000000000
+faults:
+  lost_card: {scope: card, detect_s: 2, repair_s: 2}
+trace: [{at_s: 13, fault: lost_card, target: 0}]
+policies:
+  # 全组建链后，四卡并行读 Host。基线加载 max(6/3, 24/4) = 6 秒。
+  restart: {mode: global_restart, rebuild_s: 4}
+  # 幸存域隔离与故障域恢复可并行。后者从同代副本追赶，固定 6 秒。
+  isolate: {mode: replica_isolation, batch_policy: shrink, isolate_s: 10, rebuild_s: 4, restore_s: 6}
+variants:
+  baseline: {}
+  faster_control: {control_plane_factor: 0.5}
+  faster_data: {data_plane_factor: 0.5}
+  both: {control_plane_factor: 0.5, data_plane_factor: 0.5}
+sources:
+  timing:
+    status: assumed
+    description: '全部时延、分片量和有效带宽均为演示假设。隔离时假设两个分片共 12 GB，以 2 GB/s 追赶，健康域可在隔离完成后继续。'

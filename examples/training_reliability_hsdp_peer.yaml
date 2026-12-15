@@ -1,0 +1,57 @@
+# 八卡 HSDP 合成案例。稠密分片与专家分片的副本放在不同的物理卡。
+model:
+  name: synthetic-hsdp-peer-restoration
+  layers: 2
+  hidden_dim: 16
+  num_heads: 4
+  kv_heads: 2
+  head_dim: 4
+  architecture:
+    vocab_size: 32
+    attention_by_layer: [GQA, GQA]
+    ffn_by_layer: [MoE, MoE]
+    moe: {num_experts: 8, top_k: 2, intermediate_dim: 8}
+hardware:
+  name: synthetic-eight-card-hsdp
+  npu_count: 8
+  su_size: 4
+  npus_per_host: 4
+execution:
+  pp: 1
+  dp: 1
+  tp: 1
+  cp: 2
+  attention_dp: 4
+  ep: 4
+  expert_tp: 1
+  expert_dp: 2
+  fsdp_domain:
+    implementation: fsdp2
+    # 卡 0 与卡 5 同为各自稠密分片组的第 0 个成员。
+    dense_groups: [[0, 1, 2, 3], [5, 4, 7, 6]]
+    # 对应卡 0 所持专家的另一份完整状态在卡 4。
+    expert_degree: 1
+workload:
+  scenario: training
+  batch_size: 4
+  sequence_length: 8
+  gradient_accumulation: 2
+  training_steps: 1
+  training:
+    kind: pretrain
+    pretrain:
+      dataset_tokens: 128
+      reliability:
+        horizon_s: 0.01
+        operator_recovery: {max_trace_events: 20000}
+        faults:
+          loss: {scope: card, detect_s: 0.0000002, repair_s: 0.000001}
+        policy:
+          mode: tiered
+          actions:
+            loss: {kind: replica_restart, restart_s: 0.0000005, rebuild_s: 0.0000005}
+        trace:
+          # 第一步已提交 64 个有效 token。第二步前向期间物理卡 0 掉线。
+          - {at_s: 0.000260, fault: loss, target: 0}
+sources:
+  '*': {status: assumed, description: '每个分片均有同代健康副本。故障时刻、带宽和恢复时间仅用于观察并发搬运与进度保留。'}

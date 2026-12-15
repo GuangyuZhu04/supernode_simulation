@@ -1,0 +1,60 @@
+# 四卡算子级故障恢复演示。所有时间字段均以秒计，控制阶段压缩到微秒量级，便于对照算子轨迹。
+# 每步处理 128 个有效 token，训练目标 512 个 token，需要成功提交四步。
+model:
+  name: synthetic-dense-pretraining
+  layers: 1
+  hidden_dim: 64
+  num_heads: 4
+  kv_heads: 2
+  head_dim: 16
+  architecture:
+    vocab_size: 512
+    attention_by_layer: [GQA]
+    ffn_by_layer: [Dense]
+    dense_intermediate_dim: 128
+hardware:
+  name: synthetic-four-card-recovery
+  npu_count: 4
+  su_size: 2
+  npus_per_host: 2
+  scale_out: {bandwidth_Bps: 200000000, host_injection_Bps: 100000000, efficiency: 1}
+execution:
+  dp: 2
+  tp: 2
+  rank_order: [0, 2, 1, 3]
+workload:
+  scenario: training
+  batch_size: 1
+  sequence_length: 64
+  training_steps: 1
+  training:
+    kind: pretrain
+    pretrain:
+      dataset_tokens: 512
+      reliability:
+        horizon_s: 0.01
+        operator_recovery: {max_trace_events: 20000}
+        # 假定初始快照已就绪。引擎从各卡常驻训练状态推导分片大小，按本机拓扑计算保存和读回时延。
+        checkpoint_interval_steps: 2
+        policy:
+          mode: tiered
+          actions:
+            card_loss:
+              kind: process_restart
+              replacement: in_place
+              restart_s: 0.000030
+              rebuild_s: 0.000040
+        faults:
+          card_loss: {scope: card, detect_s: 0.000010, repair_s: 0.000020}
+          slow_port:
+            scope: link
+            resources: [cpu0.nic.tx, cpu0.nic.rx]
+            bandwidth_fraction: 0.5
+            repair_s: 0.000020
+        trace:
+          # 第一轮 GQA ReduceScatter 正在传输。物理卡 2 掉线，由 cpu1 读回状态，全组重放第一步。
+          - {at_s: 0.000030, fault: card_loss, target: 2}
+          # 第二步保存完成后，在第三步的传输期间将主机 0 的网卡收发带宽减半 20 μs。
+          - {at_s: 0.001640, fault: slow_port}
+sources:
+  '*': {status: assumed, description: '四卡合成示例，观察通信中断、单卡状态读回、整步重放和短时链路降速。控制阶段时长仅供演示。'}
