@@ -1,0 +1,64 @@
+# Synthetic control timings in seconds. One worker exits at 12.25 s in every run.
+target_tokens: 786432
+horizon_s: 2000
+clusters:
+  ranks_16k: &cluster
+    installed_cards: 16384
+    su_size: 1024
+    cards_per_host: 8
+    cards_per_replica: 8192
+    communication_group_sizes: [8, 1024, 8192]
+    tokens_per_replica_step: 8192
+    step_time_s: 20
+    source: {status: assumed, description: 'Three independent families of contiguous communication groups.'}
+  ranks_98k: {<<: *cluster, installed_cards: 98304}
+  ranks_196k: {<<: *cluster, installed_cards: 196608}
+host_checkpoint:
+  weight_shard_bytes: 2000000000
+  other_state_shard_bytes: 6000000000
+  d2h_Bps: 20000000000
+  h2d_Bps: 20000000000
+faults:
+  worker_exit:
+    scope: card
+    heartbeat: {interval_s: 2, missed: 3, timeout_s: 0.5}
+    repair_s: 0
+trace: [{at_s: 12.25, fault: worker_exit, target: 3}]
+policies:
+  restart_all: &all
+    mode: tiered
+    actions:
+      worker_exit: {kind: global_maintenance, maintenance_s: 0, restart_s: 1.5, rebuild_s: 0}
+    control_plane: &control
+      scheduler: {workers: 2, base_s: 0.2}
+      membership:
+        fanout: 16
+        rounds: 2
+        latency_s: 0.0005
+        message_bytes: 256
+        bandwidth_Bps: 10000000
+        aggregate_Bps: 125000000
+      launch_parallelism: 8192
+      communicator: &setup
+        parallel_groups: 128
+        setup_s: 0.02
+        round_trip_s: 0.0005
+        metadata_bytes_per_rank: 1024
+        bandwidth_Bps: 80000000
+  more_launch_slots:
+    <<: *all
+    control_plane: {<<: *control, launch_parallelism: 32768}
+  more_setup_slots:
+    <<: *all
+    control_plane: {<<: *control, communicator: {<<: *setup, parallel_groups: 512}}
+  restart_one:
+    <<: *all
+    actions:
+      worker_exit: {kind: process_restart, restart_s: 1.5, rebuild_s: 0}
+sources:
+  control:
+    status: assumed
+    description: 'Synthetic timings, concurrency and rates. One rank per card. A control tree and batched group initialization approximate service, without simulating a particular vendor library.'
+  restore:
+    status: assumed
+    description: 'Each rank has an independent local copy and 20 GB/s H2D. This deliberately holds the data-plane duration at 0.4 s.'

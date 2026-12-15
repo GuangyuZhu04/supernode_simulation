@@ -46,6 +46,23 @@ test('recovery latency distinguishes elapsed durations, observed zero, incomplet
   assert.doesNotMatch(host.textContent, /恢复总时延/);
 });
 
+test('planned control details preserve fault numbers, missing phases, zeroes and the ten-incident cap', () => {
+  const h = harness(fixture()), host = h.node('training-accounting-tables');
+  const incidents = Array.from({length:11}, (_, i) => ({at_s:i, fault:'loss'}));
+  incidents[1].control_detail = {detection_s:1, queue_s:0, dispatch_s:0.001, membership_s:2e-6,
+    rebuild_s:0.000003, participants:2048, launch_waves:0, group_count:3};
+  incidents[10].control_detail = {participants:4096};
+  h.call('renderRecoveryLatency', host, incidents);
+  const [, details] = host.querySelectorAll('table');
+  assert.match(host.textContent, /控制面阶段明细（计划耗时）/);
+  assert.deepEqual(details.querySelector('tbody').children.map(tr => tr.children.map(td => td.textContent)),
+    [['2','1 s','0 s','1 ms','—','2 μs','—','3 μs','2,048','0','3']]);
+  host.replaceChildren();
+  delete incidents[1].control_detail;
+  h.call('renderRecoveryLatency', host, incidents);
+  assert.doesNotMatch(host.textContent, /控制面阶段明细/);
+});
+
 test('operator recovery uses first-trial counters and sub-second times, then clears them for a legacy run', () => {
   const h = harness(fixture());
   const work = {npu_flops:4300800, hbm_bytes:1028374.0501, host_dram_bytes:719488,

@@ -783,11 +783,27 @@ class LinkReroute(Spec):
     routes: dict[str, list[str]] = Field(min_length=1)
 
 
+class Heartbeat(Spec):
+    """Periodic liveness checks on the simulation's wall clock."""
+    interval_s: float = Field(gt=0)
+    missed: StrictInt = Field(ge=1, description='Consecutive missed probes required to declare a failure.')
+    phase_s: float = Field(default=0, ge=0, description='First probe offset within the period.')
+    timeout_s: float = Field(default=0, ge=0, description='Response deadline after the last required probe.')
+    stagger: StrictBool = Field(default=False, description='Spread targets evenly over the probe period.')
+
+    @model_validator(mode='after')
+    def validate_phase(self):
+        if self.phase_s >= self.interval_s:
+            raise ValueError('Heartbeat phase_s must be less than interval_s')
+        return self
+
+
 class TrainingFault(Spec):
     scope: Literal['card', 'host', 'su', 'link', 'compute', 'job']
     behavior: Literal['standard', 'silent_corruption'] = 'standard'
     rate_per_unit_hour: float = Field(default=0, ge=0)
     detect_s: float = Field(default=0, ge=0)
+    heartbeat: Heartbeat | None = None
     repair_s: float = Field(ge=0, description='Time from detection to physical repair.')
     destroys_host_checkpoint: bool = Field(default=False, description='Job-wide reset also erases the last complete host-memory copy.')
     resources: list[str] = Field(default_factory=list)
@@ -801,14 +817,18 @@ class TrainingFault(Spec):
         return self.scope in ('link', 'compute')
 
     @model_serializer(mode='wrap')
-    def omit_unused_reroute(self, handler):
+    def omit_unused_options(self, handler):
         data = handler(self)
         if self.reroute is None:
             data.pop('reroute', None)
+        if self.heartbeat is None:
+            data.pop('heartbeat', None)
         return data
 
     @model_validator(mode='after')
     def validate_fault_parameters(self):
+        if self.heartbeat is not None and (self.detect_s or self.behavior == 'silent_corruption'):
+            raise ValueError('heartbeat cannot be combined with nonzero detect_s or silent_corruption')
         if self.behavior == 'silent_corruption' and (
                 self.is_degradation or self.destroys_host_checkpoint or self.rate_per_unit_hour):
             raise ValueError('Silent corruption uses an explicit onset trace and a retained trusted checkpoint')
@@ -923,6 +943,40 @@ class HostCheckpoint(Spec):
         return max(single_s, ranks * self.shard_bytes / shared) if shared is not None else single_s
 
 
+class AlarmScheduler(Spec):
+    """FCFS alarm processing. One worker handles an alarm through dispatch."""
+    workers: StrictInt = Field(gt=0)
+    base_s: float = Field(ge=0)
+    per_target_s: float = Field(default=0, ge=0, description='Additional service per physical target in the alarm.')
+
+
+class MembershipProtocol(Spec):
+    """Hierarchical proposal and acknowledgement over the management network."""
+    fanout: StrictInt = Field(ge=2)
+    rounds: StrictInt = Field(default=1, gt=0)
+    latency_s: float = Field(ge=0, description='One-way latency per level.')
+    message_bytes: StrictInt = Field(gt=0)
+    bandwidth_Bps: float = Field(gt=0, description='Per-leader control bandwidth.')
+    aggregate_Bps: float | None = Field(default=None, gt=0)
+
+
+class CommunicatorSetup(Spec):
+    """Per-group setup and recursive doubling exchange of rank metadata."""
+    parallel_groups: StrictInt = Field(gt=0)
+    setup_s: float = Field(default=0, ge=0)
+    round_trip_s: float = Field(ge=0)
+    metadata_bytes_per_rank: StrictInt = Field(gt=0)
+    bandwidth_Bps: float = Field(gt=0, description='Effective exchange bandwidth per rank per concurrent group.')
+
+
+class ControlPlane(Spec):
+    scheduler: AlarmScheduler | None = None
+    membership: MembershipProtocol | None = None
+    launch_parallelism: StrictInt | None = Field(default=None, gt=0,
+        description='Ranks launched concurrently. restart_s is the duration of one wave.')
+    communicator: CommunicatorSetup | None = None
+
+
 class TrainingRecovery(Spec):
     mode: Literal['global_restart', 'local_spare', 'replica_isolation', 'tiered'] = 'global_restart'
     actions: dict[str, RecoveryAction] = Field(default_factory=dict, description='Tiered recovery action by fault name.')
@@ -938,6 +992,14 @@ class TrainingRecovery(Spec):
     isolate_s: float = Field(default=0, ge=0)
     rebuild_s: float = Field(default=0, ge=0)
     restore_s: float = Field(default=0, ge=0)
+    control_plane: ControlPlane | None = None
+
+    @model_serializer(mode='wrap')
+    def omit_unused_control_plane(self, handler):
+        data = handler(self)
+        if self.control_plane is None:
+            data.pop('control_plane', None)
+        return data
 
     @property
     def isolation_batch_policy(self):
@@ -945,6 +1007,9 @@ class TrainingRecovery(Spec):
 
     @model_validator(mode='after')
     def applicable(self):
+        if self.control_plane and self.control_plane.communicator and (
+                self.rebuild_s or any(getattr(a, 'rebuild_s', 0) for a in self.actions.values())):
+            raise ValueError('Use control_plane.communicator or nonzero rebuild_s, not both')
         if self.mode != 'replica_isolation' and (self.batch_policy is not None or self.microbatches_per_replica_step is not None):
             raise ValueError('Batch policy and microbatch counts apply only to replica_isolation')
         if self.wait_for_full_batch and self.isolation_batch_policy != 'wait_for_all':

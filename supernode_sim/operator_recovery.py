@@ -264,7 +264,7 @@ class OperatorProgress(Progress):
         self.model = model
         self.horizon = model.campaign.horizon_s
         self.changes = _capacity_changes(model.campaign, events)
-        self.calendar = RouteCalendar(model, events)
+        self.calendar = None
         self.retries = {}
         self.active_routes = ()
         self.switching = False
@@ -292,6 +292,10 @@ class OperatorProgress(Progress):
         self.rows = []
         self.event_count = 0
         self.degradations = ()
+
+    def bind_routes(self, events):
+        # Route switching must use the same queued dispatch time as the fault calendar.
+        self.calendar = RouteCalendar(self.model, events)
 
     def _record(self, phase, execution, start, step, attempt, count=1, *, incident=None,
                 stride=1, period=None, gap_s=0.):
@@ -401,7 +405,7 @@ class OperatorProgress(Progress):
                 if action.expert_layers is not None and kernel.metadata['layer'] not in action.expert_layers:
                     break
                 revised = replay_graph(timed, eid, plan, self.model.peers, cut,
-                                       detected - start, linked - start, self.incident)
+                                       control - start, linked - start, self.incident)
                 # The pending graph already has wall-clock resource caps. Rebuild
                 # from nominal capacities before scheduling new recovery links.
                 nominal = self.model.graph.resources
@@ -453,8 +457,15 @@ class OperatorProgress(Progress):
             self._record('replica_restore', migration, linked, self.steps, self.attempt + 1, incident=cause)
         self.pending_copy = None
 
-    def retry_bucket(self, record, action):
+    def retry_bucket(self, record, action, timing):
         """Modify the current attempt. Its data cursor and unaffected DPs stay live."""
+        def delay(group_size):
+            decision, rebuild = timing.plan(record, record.get('dispatch_due_s', record['detection_due_s']),
+                                            None, action.rebuild_s, bucket_size=group_size)
+            ready = max(decision, record['physical_repair_due_s']) + rebuild
+            record['communication_ready_due_s'] = ready
+            return ready - record['at_s']
+
         reason = 'no_active_step'
         retry = None
         if self.pending is not None:
@@ -463,8 +474,7 @@ class OperatorProgress(Progress):
                 reason = 'checkpoint_in_progress'
             else:
                 cut = record['at_s'] - start
-                ready = record['physical_repair_due_s'] + action.rebuild_s
-                retry, reason = retry_graph(graph, windows, cut, record['target'], ready - record['at_s'],
+                retry, reason = retry_graph(graph, windows, cut, record['target'], delay,
                                             incident=self.incident, tolerance=ulp(start) + ulp(record['at_s']))
         if retry is None:
             self.fallback_count += 1
@@ -475,9 +485,9 @@ class OperatorProgress(Progress):
         self.pending = (start, graph, result, False, windows)
         self.partial = cut / result.duration
         self.retry_count += 1
-        self.bucket_control_until = max(self.bucket_control_until, ready)
+        self.bucket_control_until = max(self.bucket_control_until, record['communication_ready_due_s'])
         record.update(**meta, effect='gradient_bucket_retry', interrupted_step=self.steps + 1,
-                      communication_ready_due_s=ready, bucket_restored_at_s=None, bucket_commit_at_s=None)
+                      bucket_restored_at_s=None, bucket_commit_at_s=None)
         self.bucket_records[meta['gradient_bucket'], meta['bucket_generation']] = record
         # A concurrent recovery may change contention for an earlier bucket.
         self.bucket_until = start + max(result.buckets.committed.values())

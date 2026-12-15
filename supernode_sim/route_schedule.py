@@ -70,7 +70,7 @@ class RouteCalendar:
                 continue
             # An already diverted message waits for the actual backup, even
             # when the primary recovers first and accepts new messages.
-            ready = detected + fault.reroute.switch_s
+            ready = detected + event.queue_s + event.dispatch_s + fault.reroute.switch_s
             windows.setdefault(event.name, []).append(RouteWindow(
                 event.name, start, ready, end, fault.reroute.chunk_bytes, model.alternates[event.name]))
         self.windows = {}

@@ -2,6 +2,8 @@
 
 调研截止 2026-12-14 · 对照仓库版本 `97a47fb` · 以分布式预训练为主，另列推理侧对照
 
+当前版本支持的故障、恢复条件和命令见[预训练故障与故障恢复使用指南](training-fault-recovery.md)。本文保留调研时的版本及原型实验，便于追溯设计依据。
+
 > **实现更新**　现已提供原生预训练 `operator_recovery` 模式。它按事件计算硬故障作废量、Host 保存和加载、整步重放及短时降速，并可[按已确认分块在备路续传](../skills/supernode-modeling/references/training-reliability.md#集合通信分块重传与改道)，保留原有按步模式。下文的代码调研和独立原型用于解释演进依据。正式用法见[算子级故障恢复](../skills/supernode-modeling/references/training-reliability.md#算子级故障恢复)与[四卡配置](../examples/training_reliability_operators.yaml)。
 
 **可以分段做到。** 对慢链路和集合通信改道，已有工具能输出算子依赖、逐流字节和时延。对掉卡后的状态恢复和重算，已有工作能推演分片迁移、微批调度或梯度桶回退。此次核查未找到一个可直接运行的通用开源实现，能在同一条训练故障轨迹上同时给出在途工作损失、状态恢复路径、重算 FLOP 与 HBM 字节，以及下一次有效更新的提交时刻。

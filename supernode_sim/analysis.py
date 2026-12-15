@@ -416,7 +416,7 @@ def run_compiled(spec, graph, estimate, mode, *, full_detail):
             projection = result['metrics']['training_task']['budget_projection']
             projection['reliability'] = case['summary']
             keys = ('at_s', 'fault', 'effect', 'training_runnable_at_s', 'first_commit_at_s',
-                    'control_plane_s', 'data_plane_s', 'recovery_overlap_s', 'recovery_total_s')
+                    'control_plane_s', 'data_plane_s', 'recovery_overlap_s', 'recovery_total_s', 'control_detail')
             projection['recovery_incidents'] = [
                 {k: incident[k] for k in keys if k in incident} for incident in case['first_trial_incidents'][:10]]
             if 'operator_recovery' in case:

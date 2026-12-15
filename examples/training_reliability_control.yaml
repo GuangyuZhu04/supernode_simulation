@@ -1,0 +1,54 @@
+# 四卡控制面合成场景。两个告警同在 40 μs 触发，调度器一次只处理一个。
+model:
+  name: synthetic-control-queue
+  layers: 1
+  hidden_dim: 64
+  num_heads: 4
+  kv_heads: 2
+  head_dim: 16
+  architecture:
+    vocab_size: 512
+    attention_by_layer: [GQA]
+    ffn_by_layer: [Dense]
+    dense_intermediate_dim: 128
+hardware:
+  name: synthetic-four-card-control
+  npu_count: 4
+  su_size: 2
+  npus_per_host: 2
+  scale_out: {bandwidth_Bps: 200000000, host_injection_Bps: 100000000, efficiency: 1}
+execution:
+  dp: 2
+  tp: 2
+  rank_order: [0, 2, 1, 3]
+workload:
+  scenario: training
+  batch_size: 1
+  sequence_length: 64
+  training_steps: 1
+  training:
+    kind: pretrain
+    pretrain:
+      dataset_tokens: 256
+      reliability:
+        horizon_s: 0.01
+        operator_recovery: {}
+        policy:
+          mode: tiered
+          actions:
+            loss: {kind: process_restart, restart_s: 0.000020, rebuild_s: 0}
+          control_plane:
+            scheduler: {workers: 1, base_s: 0.000004}
+            membership: {fanout: 2, rounds: 1, latency_s: 0.000001, message_bytes: 100, bandwidth_Bps: 100000000}
+            launch_parallelism: 1
+            communicator: {parallel_groups: 1, setup_s: 0.000002, round_trip_s: 0.000001, metadata_bytes_per_rank: 200, bandwidth_Bps: 100000000}
+        faults:
+          loss:
+            scope: card
+            heartbeat: {interval_s: 0.000010, missed: 2}
+            repair_s: 0.000005
+        trace:
+          - {at_s: 0.000025, fault: loss, target: 2}
+          - {at_s: 0.000028, fault: loss, target: 1}
+sources:
+  '*': {status: assumed, description: '四卡演示心跳检测、调度排队、通信组重建与按序加载。时延缩短到微秒级，仅供检查事件依赖。'}

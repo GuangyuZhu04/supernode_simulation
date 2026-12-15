@@ -12,6 +12,7 @@ from pathlib import Path
 from pydantic import Field, StrictInt, model_validator
 
 from .config import FaultCampaign, Source, Spec, TrainingRecovery, read_data
+from .control_groups import CommunicationGroups
 from .engine import simulate as simulate_graph
 from .recovery_latency import PLANE_DURATIONS
 from .reliability import Placement, fault_trace, simulate_trial, summarize, trace_digest
@@ -24,6 +25,8 @@ class ClusterProfile(Spec):
     cards_per_replica: StrictInt = Field(gt=0, description='Size of a complete, independently recoverable replica.')
     tokens_per_replica_step: StrictInt = Field(gt=0)
     step_time_s: float = Field(gt=0)
+    communication_group_sizes: list[StrictInt] = Field(default_factory=list,
+        description='One contiguous partition of active ranks per size. Defaults to one world communicator.')
     source: Source
 
     def placement(self, policy):
@@ -32,6 +35,8 @@ class ClusterProfile(Spec):
         active = self.installed_cards - self.installed_cards // self.su_size * policy.spares_per_su
         if active % self.cards_per_replica:
             raise ValueError('Active cards after sparing must fit whole recovery replicas')
+        if any(size < 1 or active % size for size in self.communication_group_sizes):
+            raise ValueError('communication_group_sizes must be positive divisors of the active card count')
         replicas = active // self.cards_per_replica
         return Placement(self.installed_cards, self.su_size, self.cards_per_host, policy.spares_per_su,
                          tuple(slot // self.cards_per_replica for slot in range(active)),
@@ -71,10 +76,17 @@ def _observed_quantiles(values):
             'observed_p95_s': observed[ceil(0.95 * n) - 1] if n else None}
 
 
-def _case(campaign, policy, layout, target, step_time, variant, operator_model=None):
+_STAGE_END = {'detection_s': 'detected_at_s', 'queue_s': 'dispatch_started_at_s',
+              'dispatch_s': 'dispatched_at_s', 'barrier_wait_s': 'decision_started_at_s',
+              'membership_s': 'membership_ready_at_s', 'launch_s': 'process_ready_at_s',
+              'rebuild_s': 'communication_ready_at_s'}
+
+
+def _case(campaign, policy, layout, target, step_time, variant, operator_model=None, groups=None):
     trials = []
     recovery_times = defaultdict(lambda: defaultdict(list))
     completed_recoveries = {key: [] for key in PLANE_DURATIONS}
+    control_stages = {key: [] for key in _STAGE_END}
     pending_recoveries = 0
     for index in range(campaign.trials):
         events = fault_trace(campaign, layout, index, variant.card_rate_factor)
@@ -85,7 +97,7 @@ def _case(campaign, policy, layout, target, step_time, variant, operator_model=N
         row, records = simulate_trial(campaign, policy, layout, target, step_time, events,
                                       recovery_factor=variant.recovery_time_factor, operators=operators,
                                       control_plane_factor=variant.control_plane_factor,
-                                      data_plane_factor=variant.data_plane_factor)
+                                      data_plane_factor=variant.data_plane_factor, groups=groups)
         trials.append(dict(trial=index, trace_sha256=trace_digest(events), **row))
         if index == 0:
             sample = records
@@ -100,7 +112,16 @@ def _case(campaign, policy, layout, target, step_time, variant, operator_model=N
                 else:
                     for key in PLANE_DURATIONS:
                         completed_recoveries[key].append(record[key])
+                # A merged failover can finish before a duplicate alarm is even detected.
+                # Include a planned stage only once its own completion was observed.
+                detail = record.get('control_detail', {})
+                for key, end in _STAGE_END.items():
+                    if key in detail:
+                        value = detail[key] if record.get(end) is not None else None
+                        control_stages[key].append(value)
+                        recovery_times[record['fault']]['control_' + key].append(value)
             for key in ('detected_at_s', 'workers_available_at_s', 'process_ready_at_s', 'communication_ready_at_s',
+                        'dispatched_at_s', 'membership_ready_at_s',
                         'state_loaded_at_s', 'training_runnable_at_s', 'interruption_stall_s', 'first_commit_at_s',
                         'full_capacity_at_s', 'full_throughput_at_s', 'physical_repaired_at_s',
                         'route_cut_at_s', 'backup_ready_at_s', 'bucket_restored_at_s', 'bucket_commit_at_s',
@@ -134,6 +155,11 @@ def _case(campaign, policy, layout, target, step_time, variant, operator_model=N
         stats = _observed_quantiles(values)
         for q in ('p50', 'p95'):
             summary[f'{key}_{q}'] = stats[f'observed_{q}_s']
+    if policy.control_plane or any(f.heartbeat for f in campaign.faults.values()):
+        for key, values in control_stages.items():
+            stats = _observed_quantiles(values)
+            for q in ('p50', 'p95'):
+                summary[f'control_{key}_{q}'] = stats[f'observed_{q}_s']
     reduced = [p for trial in trials for p in trial.get('replica_step_profiles', ())
                if p['active_replicas'] < len(layout.tokens_by_unit)]
     reduced_execution_s = sum(p['execution_s'] for p in reduced)
@@ -263,8 +289,9 @@ def native_reliability(config, graph, metrics):
         timings.append({'faults': list(degradations), 'resource_capacity_fractions': limits, 'step_time_s': mean_s})
         return mean_s
 
+    groups = CommunicationGroups.from_graph(graph, len(layout.unit_of_slot)) if campaign.policy.control_plane else None
     case = _case(campaign, campaign.policy, layout, pretrain.dataset_tokens * pretrain.epochs,
-                 step_time, Sensitivity(), operator_model)
+                 step_time, Sensitivity(), operator_model, groups)
     case.update(cluster=config.hardware.name, policy_name=campaign.policy.mode, variant='baseline',
                 timing_basis='operator_recovery' if operator_model else 'simulated_mean_optimizer_step',
                 degraded_step_profiles=timings,
@@ -279,8 +306,10 @@ def run_study(manifest):
     for name, cluster in spec.clusters.items():
         for policy_name, policy in spec.policies.items():
             layout = cluster.placement(policy)
+            groups = (CommunicationGroups.from_sizes(cluster.communication_group_sizes, len(layout.unit_of_slot))
+                      if policy.control_plane else None)
             for variant_name, variant in spec.variants.items():
-                case = _case(spec, policy, layout, spec.target_tokens, lambda _: cluster.step_time_s, variant)
+                case = _case(spec, policy, layout, spec.target_tokens, lambda _: cluster.step_time_s, variant, groups=groups)
                 case.update(cluster=name, policy_name=policy_name, variant=variant_name,
                             timing_basis='supplied_replica_step', step_source=cluster.source.model_dump(exclude_none=True))
                 cases.append(case)
@@ -298,7 +327,7 @@ def write_reliability_report(result, directory):
                                          'active_cards', 'installed_su_size', 'target_tokens', 'healthy_duration_s')},
              **c['summary']} for c in result['cases']]
     with (directory / 'training_reliability.csv').open('w', encoding='utf-8', newline='') as stream:
-        writer = csv.DictWriter(stream, fieldnames=list(rows[0]))
+        writer = csv.DictWriter(stream, fieldnames=list(dict.fromkeys(key for row in rows for key in row)))
         writer.writeheader()
         writer.writerows(rows)
     return path

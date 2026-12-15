@@ -78,7 +78,7 @@ def retry_graph(graph, windows, cut, target, delay, *, incident, tolerance):
     last = max(row['end_s'] for row in issued.values())
     base = f'{name}.retry{generation}'
     trigger = Event(base + '.fault', tuple(issued), startup_s=cut - last) if last < cut else None
-    wait = Event(base + '.wait', (trigger.id,) if trigger else tuple(issued), startup_s=delay,
+    wait = Event(base + '.wait', (trigger.id,) if trigger else tuple(issued), startup_s=delay(len(group)),
                  metadata=dict(common, bucket_stage='wait', bucket_fault_s=cut))
     restores = [Event(f'{base}.restore.{rank}', (wait.id,), {rank + '.hbm': 2 * size},
                       metadata=dict(common, bucket_stage='restore', rank=rank)) for rank in group]

@@ -1,5 +1,7 @@
 # 预训练故障、恢复与工期
 
+先查[故障类型、模式支持范围和恢复动作速查表](../../../docs/training-fault-recovery.md)。已有完整模型和拓扑时用原生仿真，需要逐流、逐桶或同代副本明细时开启算子级恢复。已有集群步时、需要多策略对照时用独立研究。
+
 以完成 `dataset_tokens × epochs` 个有效 token 的墙钟时间比较方案。每个优化步结束后进度才可提交，最后一步向上取整，净吞吐的分子只计目标预算内的 token。两次外部事件之间可批量推进优化步和完整检查点周期。
 
 **故障恢复时延**在按步和算子级仿真中自动拆分。逐事件核对 `recovery_total_s = control_plane_s + data_plane_s − recovery_overlap_s`，另报全停、首次提交与满吞吐。控制面计到必要的控制动作就绪，数据面计状态加载、在途续传、梯度桶重试或局部补算。整步重放单列。[各动作的终点、六篇论文的适用边界与独立调参](recovery-latency.md)
@@ -10,6 +12,9 @@
 python -m supernode_sim validate examples/training_reliability_atlas950.yaml
 python -m supernode_sim simulate examples/training_reliability_atlas950.yaml -o outputs/reliability/atlas950
 python -m supernode_sim simulate examples/training_reliability_operators.yaml -o outputs/operator-recovery
+python -m supernode_sim simulate examples/training_reliability_control.yaml -o outputs/control-plane/native
+python -m supernode_sim simulate examples/training_reliability_reroute.yaml -o outputs/reroute
+python -m supernode_sim training-reliability examples/training_reliability_control_scaling.yaml -o outputs/control-plane/scaling
 python -m supernode_sim simulate examples/training_reliability_buckets.yaml -o outputs/buckets
 python -m supernode_sim simulate examples/training_reliability_hsdp_peer.yaml -o outputs/replica-study/hsdp_peer
 python -m supernode_sim simulate examples/training_reliability_experts.yaml -o outputs/replica-study/experts
@@ -51,7 +56,7 @@ trace:
 - **未改变的区间**按可重复的单个优化步推进，连续的完整检查点周期批量计算。若 `training_steps` 大于 1，健康基准导出仍保留原图，故障日历单独编译一个优化步并重复使用。每步的路由、样本形状和并行布局假定相同。
 - **步内降速**按绝对时间把 `compute` 和 `link` 注入计算、训练通信或快照搬运事件。多个事件同时限制同一资源时取最低容量比例。每次带宽或争用变化都重新分配服务率。两次同样长的限速可能分别落在启动阶段和传输阶段，产生不同的额外时延。使用 `faults` 和 `trace` 表达时间变化，勿与 `hardware.bandwidth_schedules` 混用。
 - **硬故障**按注入时刻停止未提交步。已完成事件全计，尚在启动的传输只计时间，已开始服务的算子与通信按实际进度累计 FLOP 和字节。采用连续服务模型，输出可含小数字节。前后同时发生的操作按依赖、计算槽和共享资源调度，事件时长不能直接相加。公开 API `supernode_sim.engine.simulate(graph, stop_at_s=t)` 可单独复核截点，未完工返回 `interrupted`。被截断事件的 `work` 已乘进度，`metadata` 保留原计划量。
-- **状态准备**支持 `global_restart` 和不使用备卡的 `tiered`。后者可用 `step_retry`、原地 `process_restart`、`global_maintenance`。驻留重试直接回到步起点。读 Host 时，若幸存者与最新完整快照同代，可仅加载受损卡。若已越过检查点、正在写下一代或进行全局恢复，按策略回退并加载全组。恢复动作沿用日历的串行控制时序，检测、物理维修、进程启动和通信建链仍取配置时间。再次中断重跑时按新截点重新核算。
+- **状态准备**支持 `global_restart` 和不使用备卡的 `tiered`。后者可用 `step_retry`、原地 `process_restart`、`global_maintenance`。驻留重试直接回到步起点。读 Host 时，若幸存者与最新完整快照同代，可仅加载受损卡。若已越过检查点、正在写下一代或进行全局恢复，按策略回退并加载全组。检测、启动和建链可用固定时长或[控制面模型](control-plane.md)。设备维修按日历独立推进。再次中断重跑时按新截点重新核算。
 - **状态大小与带宽**默认由每卡 HBM 初始分配中的权重、量化元数据、主权重、优化器状态和相应分片对齐量推导，不含梯度、工作区和数据游标。可用 `host_checkpoint` 手工指定等长分片与带宽上限，优化器卸载时必须手工指定需要跨 Host 链路的状态。读写逐卡经过本机 H2D/D2H 路径，竞争共享端口、Host DRAM 和 HBM，手工带宽与物理路径同时限速。不要再填非零 `checkpoint_write_s` 或 `restore_s`。默认起始代已就绪，假设 Host 状态存活、容量足够，数据与随机数游标能恢复。
 
 训练状态仍以完整优化步作为一致性边界。算子精度取决于训练图，可用 [kernel_traces](operator-traces.md) 进一步细分。该模式支持下文的传输级恢复、DP 梯度桶局部重试、同代副本迁移与指定 MoE 前向分区补算。暂不支持任意计算子图重算、跨机读取 Host 快照、永久换备或弹性副本隔离、静默损坏和 Host 快照丢失。后三类策略可沿用下文按步估时配置。
@@ -93,7 +98,7 @@ trace:
 ```
 
 1. **选择受损路径。** 使用 `hardware.topology: explicit`，在 `explicit_links` 中声明主备有向边。`resources` 填物理带宽资源名，`routes` 按物理源宿映射到连续的边 ID。例中 `p02` 从卡 0 直达卡 2，`r0`、`r2` 经中继绕行。备路须覆盖受影响的所有端点对，保持原 SU 或 SO 域，不能形成环路或再次经过配置改道的故障资源。同一传输只能匹配一个改道策略。可用 CLI `validate` 检查路径与实际训练图。
-2. **定位切换点。** 剩余带宽比例大于零时，告警前原路继续按受限带宽传输，检出时切换。比例为零表示完全断链，只允许同时提供备路。断链时立即停止主路服务。两种情形均在检测完成后再等 `switch_s` 才能使用备路，随后支付备路启动时延。无关流与计算继续推进，切换等待不一定全部暴露在步时上。
+2. **定位切换点。** 剩余带宽比例大于零时，告警前原路继续按受限带宽传输，检出时切换。比例为零表示完全断链，只允许同时提供备路。断链时立即停止主路服务。两种情形均需等待检测及告警派发，之后再等 `switch_s` 才能使用备路，随后支付备路启动时延。无关流与计算继续推进，切换等待不一定全部暴露在步时上。
 3. **只补未确认部分。** 设消息为 S 字节，中断时已发 P 字节，每 C 字节确认一次。已完成消息直接提交。对在途消息，确认前缀 `A = floor(P/C) × C`，备路从 A 发到 S，完整续传重复 `P − A` 字节。若再次中断或观测窗口先结束，只计实际传出的重复部分。原发送的通信槽、缓冲和依赖保留至续传完成，后继只触发一次。修复后新流回主路，已选择备路的消息在备路上完成。
 4. **明确模型假设。** 确认粒度是传输进度的抽象。假定接收端可识别已确认前缀，重复数据不会二次累加。未模拟逐包 ACK、超时抖动、分块元数据或数值正确性。备路按输入指定，集合通信算法、成员和轮次不变。控制参数需用目标设备实测校准。
 
@@ -187,7 +192,7 @@ trace:
 
 ### 从同代副本恢复物理卡
 
-假设故障卡丢失 HBM 状态，经过检测、修复、重启和建链后，原物理位置可重新工作。训练成员数与批量保持不变。优化器状态须驻留 NPU。支持用 `link`、`compute` 注入阶段性降速，当前不能与 `reroute` 组合。检测、维修、重启和通信组重建取输入时间，迁移和补算用训练拓扑、共享端口、HBM 与计算流调度。
+假设故障卡丢失 HBM 状态，经过检测、修复、重启和建链后，原物理位置可重新工作。训练成员数与批量保持不变。优化器状态须驻留 NPU。支持用 `link`、`compute` 注入阶段性降速，当前不能与 `reroute` 组合。可用心跳、调度并发和实际通信组推导控制时序，物理维修取输入时间。迁移和补算用训练拓扑、共享端口、HBM 与计算流调度。
 
 1. **分别确定稠密状态和专家状态的来源。** 显式 HSDP 以各自的 `replica_groups` 找同一分片位置的副本。分片组 `shard_groups` 内的成员通常保存互补分片。检查物理放置、张量成员、精度、分片位置和字节数，排除本次失效的卡。优先同机、同 SU，再按物理编号选可达来源。迁移包含权重、量化附加量、主权重及优化器状态，排除梯度和临时工作区。
 2. **迁移后重跑未提交步。** 默认 `expert_replay: false`。两类分片从各自的源卡同时迁移，按每条真实路径消耗带宽。已成功提交的步无需回到旧检查点。保存中断后重写快照，观察窗口结束时只计已经执行的服务。若同刻多张卡都请求副本重启，先排除全部目标卡，统一等待维修和建链，再并发迁移。一次共同恢复只记一次工作量，其他根因通过 `shared_recovery_with` 引用首条记录。
@@ -228,7 +233,8 @@ trace:
 | `faults.<名称>.scope` | `card`、`host`、`su` 按其物理成员影响副本。命名的网络或计算资源组用 `link`、`compute`，整作业用 `job`，这三者的目标编号为 0 |
 | `rate_per_unit_hour` | 每个物理单元每小时的独立泊松根因事件率。分母含装机备卡。每个命名计算或链路资源组算一个单元。默认仅执行显式注入 |
 | `trace` | 每行含 `at_s`、`fault` 和从零起的物理 `target`。可填该条日志对应的 `detect_s`、`repair_s` 覆盖类别默认值。显式事件与随机事件叠加；静默污染只用显式注入的首次错误时刻 |
-| `detect_s`、`repair_s` | 从故障到检测、从检测到该根因物理维修完成的时间，均为秒 |
+| `detect_s`、`repair_s` | 从故障到检测、从检测到该根因物理维修完成的时间，均为秒。也可按故障类型填 `heartbeat` 计算检测延迟。单条日志的 `detect_s` 优先，包括 0 |
+| `policy.control_plane` | 可选的告警队列、分层成员确认、进程分批启动与通信组重建。规模研究填 `policies.<名称>.control_plane`。详见[参数、算例和校准](control-plane.md) |
 | `resources`、`bandwidth_fraction`、`capacity_fraction` | 原生 `link` 事件填带宽资源及剩余带宽比例；`compute` 事件填 FLOP/s 资源及剩余算力比例，如 `{scope: compute, resources: [npu0.compute], capacity_fraction: 0.5, repair_s: 60}`。故障期间继续推进，用同一张训练图计算各降速组合的步时。多个故障命中同一资源时取最低容量上限 |
 | `checkpoint_interval_steps`、`checkpoint_write_s` | 按已提交优化步周期同步保存，写完才更新可用于恢复的 token 游标。省略间隔时仅有初始恢复点。与激活重计算各自配置 |
 | `host_checkpoint` | 按每 rank 的权重分片、附加训练状态和两个方向的有效带宽计算同步保存与恢复时延。配置后省略固定的 `checkpoint_write_s` 和检查点加载 `restore_s` |

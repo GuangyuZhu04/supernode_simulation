@@ -1993,6 +1993,19 @@ function renderRecoveryLatency(host, incidents) {
   inputNote(host, '恢复总时延 = 控制面 + 数据面 − 两面重叠。控制面含检测、等待设备可用和建链等开销。' +
     '数据面计入状态加载、续传、重新归约或局部补算，整步重放另计。局部恢复期间其他训练工作仍可推进。');
   inputNote(host, '可继续训练和首次提交均从该次故障发生时算起。“—”表示不适用或缺少记录，“未观测”表示未观测到该阶段完成。');
+  const details = [];
+  incidents.slice(0, 10).forEach(({control_detail: detail}, index) => {
+    if (!detail || !Object.keys(detail).length) return;
+    details.push([index + 1,
+      ...['detection_s', 'queue_s', 'dispatch_s', 'barrier_wait_s', 'membership_s', 'launch_s', 'rebuild_s'].map(key => servingTime(detail[key])),
+      ...['participants', 'launch_waves', 'group_count'].map(key => number(detail[key], 0))]);
+  });
+  if (details.length) {
+    resultTable(host, ['故障序号', '检测', '排队', '调度', '屏障等待', '成员确认', '启动', '建链', '成员数', '启动批数', '通信组数'],
+      details, '控制面阶段明细（计划耗时）');
+    inputNote(host, '部分控制阶段可与设备维修重叠，不能直接累加估算停顿。' +
+      '请查看上方恢复时延表的“恢复总时延”列，确认是否在观测窗口内完成恢复。');
+  }
 }
 
 function renderNetworkRecovery(host, network) {

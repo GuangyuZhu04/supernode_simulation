@@ -4,19 +4,7 @@
 
 训练扩卡可运行 `python -m supernode_sim training-scaling examples/training_scaling.yaml -o outputs/training-scaling`。同一份校准配置生成基线和各留出点的预测、独立实测误差及分段图。随仓示例在 64、128、256 卡上保持每步 1,024 个 token，硬件与负载为合成配置。[跨规模训练验证与指标定义](skills/supernode-modeling/references/training.md#跨规模训练验证) · [64/128/256 卡结果](docs/examples/training-scaling/training_scaling.json)
 
-预训练可在固定有效 token 预算下比较故障恢复策略。普通 `simulate` 支持按物理卡、主机、超节点注入故障，也可以重算受损链路上的代表步。万卡和十万卡的共同轨迹对照用 `python -m supernode_sim training-reliability examples/training_reliability_scaling.yaml -o outputs/reliability/scaling`，生成工期分位、净吞吐、回滚 token 和损失卡时。[配置、示例与实测依据](skills/supernode-modeling/references/training-reliability.md)
-
-**控制面与数据面恢复时延**在按步和算子级仿真中自动拆分。运行 `python -m supernode_sim training-reliability examples/training_reliability_planes.yaml -o outputs/recovery-planes/paired`，在 `training_reliability.csv` 中对比缩短控制流程和加快数据搬运的效果。恢复总时延扣除两面重叠，作业全停和首次提交另计。[指标与论文依据](skills/supernode-modeling/references/recovery-latency.md)
-
-按故障类型比较 Step 重跑、进程热替换或热备重建链、全局检修重启，可运行 `python -m supernode_sim training-reliability examples/training_reliability_tiered.yaml -o outputs/reliability/tiered`。报告分列进程启动、通信建链、Host 内存检查点读写和首次提交时刻。[分级恢复算例](examples/training_reliability_tiered.yaml)
-
-**算子级故障恢复**可运行 `python -m supernode_sim simulate examples/training_reliability_operators.yaml -o outputs/operator-recovery`。在 `report.md` 对比含周期保存的基准工期、首次提交和额外工作量，在 `training_recovery_events.csv` 查看故障时每条在途通信的已传字节、读回分片与重放算子。原生预训练用 `reliability.operator_recovery: {}` 开启，省略该字段沿用按步估时。[配置和计量边界](skills/supernode-modeling/references/training-reliability.md#算子级故障恢复) · [业界工作与原型对照](docs/training-recovery-survey.md)
-
-**集合通信分块重传与改道**可运行 `python -m supernode_sim simulate examples/training_reliability_reroute.yaml -o outputs/reroute`。逐事件记录区分主路中断、备路续传和新流改道。运行 `python -m docs.examples.compare_link_recovery` 生成同一故障轨迹下的[策略对照](skills/supernode-modeling/references/training-reliability.md#集合通信分块重传与改道)，结果在 `outputs/reroute/comparison.csv`。
-
-**DP 梯度桶局部重试**可运行 `python -m supernode_sim simulate examples/training_reliability_buckets.yaml -o outputs/buckets`。当通信发生瞬态故障且成员及 HBM 快照仍存活时，只重新归约受影响的梯度桶。运行 `python -m docs.examples.compare_bucket_recovery` 可生成六组策略对照和时间线，见 `outputs/buckets/comparison.csv` 和 `comparison.svg`。[配置、适用范围与计量](skills/supernode-modeling/references/training-reliability.md#dp-梯度桶局部重试)
-
-**HSDP 副本迁移和 MoE 专家分区补算**用 `replica_restart` 从同一代、同一分片的健康卡读回权重与优化器状态。可选 `expert_replay` 额外保护前向输入和激活。运行 `python -m docs.examples.compare_replica_recovery` 对比九个场景，查看 `outputs/replica-study/comparison.csv` 和 `comparison.svg`。[八卡迁移](examples/training_reliability_hsdp_peer.yaml) · [四卡专家补算](examples/training_reliability_experts.yaml) · [配置与计量](skills/supernode-modeling/references/training-reliability.md#hsdp-副本迁移与-moe-专家分区补算)
+**[预训练故障与故障恢复使用指南](docs/training-fault-recovery.md)** 汇总故障注入、恢复策略、适用条件和时延指标。可先查[按场景选模式](#预训练故障与故障恢复)，再用四卡示例定位一次中断，或用同一条故障轨迹比较万卡到十万卡的训练工期。
 
 仓库原创代码采用 [MIT 许可证](LICENSE)，版权归 Guangyu Zhu 所有。第三方模型资料、论文和源码摘录的许可见[来源说明](docs/sources/README.md)。
 
@@ -107,6 +95,38 @@ python -m pytest -q
 
 10T 示例采用假设的巨容量设备，以较小 rank 数验证全局容量与流量。示例中的 2/4 TB HBM 和 64 TB 主机 DRAM **不是产品规格**；用于真实选型前应替换硬件和负载配置。大 FSDP communicator 的 ring 展开事件数随 rank 数平方增长，先用小规模案例验证配置，再逐步扩大事件仿真。
 
+## 预训练故障与故障恢复
+
+| 想回答的问题 | 建议入口 | 主要能力 |
+|---|---|---|
+| 掉卡、慢卡、主机复位、整 SU 失联或链路降速，训练损失多大？ | [原生按步](examples/training_reliability_atlas950.yaml) | 注入指定事件或采样随机故障，重算降级步时，比较全局回滚、同 SU 换备、HSDP 副本隔离与分级恢复 |
+| 具体中断了哪个算子，迁移、重传、重算多少？ | [原生算子级](examples/training_reliability_operators.yaml) | 统计在途作废量、Host 读回、备路续传、梯度桶重归约、同代分片迁移及 MoE 专家前向补算 |
+| 已有步时，如何选择检查点周期、备卡数量和恢复策略？ | [独立规模研究](examples/training_reliability_scaling.yaml) | 在相同有效 token 预算下比较工期、净吞吐、回滚和损失卡时。也可模拟[静默损坏后的可信回滚](examples/training_reliability_sdc.yaml)及最后一份 Host 快照丢失 |
+| 是检测、建组还是数据搬运拖慢恢复？ | [控制面与数据面对照](examples/training_reliability_planes.yaml) | 分列控制面、数据面和重叠时间，单独核对作业全停、首次有效提交与满吞吐恢复 |
+
+原生模式可在[网页工作台](docs/web-interface.md#预训练故障与故障恢复)选择“预训练故障”预设。独立研究用 `training-reliability` 命令。选择策略前先查[支持范围、配置方法和回退条件](docs/training-fault-recovery.md)。
+
+<details>
+<summary>展开复跑命令、策略对照脚本和输出位置</summary>
+
+预训练可在固定有效 token 预算下比较故障恢复策略。普通 `simulate` 支持按物理卡、主机、超节点注入故障，也可以重算受损链路上的代表步。万卡和十万卡的共同轨迹对照用 `python -m supernode_sim training-reliability examples/training_reliability_scaling.yaml -o outputs/reliability/scaling`，生成工期分位、净吞吐、回滚 token 和损失卡时。[配置、示例与实测依据](skills/supernode-modeling/references/training-reliability.md)
+
+**控制面与数据面恢复时延**在按步和算子级仿真中自动拆分。运行 `python -m supernode_sim training-reliability examples/training_reliability_planes.yaml -o outputs/recovery-planes/paired`，在 `training_reliability.csv` 中对比缩短控制流程和加快数据搬运的效果。恢复总时延扣除两面重叠，作业全停和首次提交另计。[指标与论文依据](skills/supernode-modeling/references/recovery-latency.md)
+
+**控制面分阶段仿真**可用[四卡告警排队](examples/training_reliability_control.yaml)在 Web 或原生 `simulate` 查看检测、调度、屏障等待、成员确认与建链。运行 `python -m supernode_sim training-reliability examples/training_reliability_control_scaling.yaml -o outputs/control-plane/scaling`，在同一条掉卡轨迹上比较 16,384、98,304 和 196,608 卡的启动并发、建组并发和局部重启。[模型公式与校准方法](skills/supernode-modeling/references/control-plane.md)
+
+按故障类型比较 Step 重跑、进程热替换或热备重建链、全局检修重启，可运行 `python -m supernode_sim training-reliability examples/training_reliability_tiered.yaml -o outputs/reliability/tiered`。报告分列进程启动、通信建链、Host 内存检查点读写和首次提交时刻。[分级恢复算例](examples/training_reliability_tiered.yaml)
+
+**算子级故障恢复**可运行 `python -m supernode_sim simulate examples/training_reliability_operators.yaml -o outputs/operator-recovery`。在 `report.md` 对比含周期保存的基准工期、首次提交和额外工作量，在 `training_recovery_events.csv` 查看故障时每条在途通信的已传字节、读回分片与重放算子。原生预训练用 `reliability.operator_recovery: {}` 开启，省略该字段沿用按步估时。[配置和计量边界](skills/supernode-modeling/references/training-reliability.md#算子级故障恢复) · [业界工作与原型对照](docs/training-recovery-survey.md)
+
+**集合通信分块重传与改道**可运行 `python -m supernode_sim simulate examples/training_reliability_reroute.yaml -o outputs/reroute`。逐事件记录区分主路中断、备路续传和新流改道。运行 `python -m docs.examples.compare_link_recovery` 生成同一故障轨迹下的[策略对照](skills/supernode-modeling/references/training-reliability.md#集合通信分块重传与改道)，结果在 `outputs/reroute/comparison.csv`。
+
+**DP 梯度桶局部重试**可运行 `python -m supernode_sim simulate examples/training_reliability_buckets.yaml -o outputs/buckets`。当通信发生瞬态故障且成员及 HBM 快照仍存活时，只重新归约受影响的梯度桶。运行 `python -m docs.examples.compare_bucket_recovery` 可生成六组策略对照和时间线，见 `outputs/buckets/comparison.csv` 和 `comparison.svg`。[配置、适用范围与计量](skills/supernode-modeling/references/training-reliability.md#dp-梯度桶局部重试)
+
+**HSDP 副本迁移和 MoE 专家分区补算**用 `replica_restart` 从同一代、同一分片的健康卡读回权重与优化器状态。可选 `expert_replay` 额外保护前向输入和激活。运行 `python -m docs.examples.compare_replica_recovery` 对比九个场景，查看 `outputs/replica-study/comparison.csv` 和 `comparison.svg`。[八卡迁移](examples/training_reliability_hsdp_peer.yaml) · [四卡专家补算](examples/training_reliability_experts.yaml) · [配置与计量](skills/supernode-modeling/references/training-reliability.md#hsdp-副本迁移与-moe-专家分区补算)
+
+</details>
+
 ## 输出和指标
 
 大型参考实验需要支持中断恢复时，可使用下面的运行器。它输出阶段进度，并在数值仿真结束后提交压缩 JSONL 检查点：
@@ -128,6 +148,7 @@ python -u scripts/run_reference_experiment.py examples/kimi_k3_ascend950_trainin
 - `latency_breakdown.csv`：TTFT / TPOT（TPOP）的计算、node 内 / scale-up / scale-out / 其他通信、显式同步、调度槽位、内存准入等待和资源争用，单位秒；搜索输出包含逐候选标识。中文报告和网页使用毫秒展示相同拆解。
 - `operator_breakdown.csv`：推理 TTFT / TPOT 和训练步的逐算子耗时、占窗口比例，以及算子内计算、通信、访存、启动、等待、争用和未细分服务的秒值与比例。报告与网页同步展示完整排行；按关键路径和限制资源归因，重叠的计算/访存不重复相加。训练使用平均步、首步与稳态步；[详细口径](skills/supernode-modeling/references/latency-breakdown.md)。
 - 仿真另有 `events.csv` 和可在 Perfetto/Chrome Trace 中导入的 `timeline.json`。
+- 预训练故障试验另有 `training_reliability.csv` 和 `training_reliability.json`。启用算子级恢复时，首条试验的恢复相关算子在 `training_recovery_events.csv`，基准训练图仍见 `events.csv`。[各项读数与统计范围](docs/training-fault-recovery.md#核对恢复时延与训练损失)
 
 单位是 byte、second、FLOP；报告容量 TB 使用十进制。`unit` 是资源速率单位，`work_unit` 是累计工作量单位。
 

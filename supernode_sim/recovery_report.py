@@ -192,6 +192,20 @@ def _latency_markdown(incidents: list[dict], trial: dict, *, operators: bool) ->
               '“—”表示不适用或缺少记录，“未观测”表示未观测到该阶段完成。']
     if trial.get('global_stall_s') is not None:
         lines.append(f"本次试验的作业全停时间按停顿区间并集统计，共 {trial['global_stall_s'] * scale:,.9g} {unit}。")
+    details = [(i, event['control_detail']) for i, event in enumerate(incidents[:10], 1) if event.get('control_detail')]
+    if details:
+        lines += ['', f'#### 控制面阶段明细（计划耗时 / {unit}）', '',
+                  '| 故障序号 | 检测 | 排队 | 调度 | 屏障等待 | 成员确认 | 启动 | 建链 | 成员数 | 启动批数 | 通信组数 |',
+                  '|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|']
+        for index, detail in details:
+            times = ['—' if detail.get(key) is None else f'{detail[key] * scale:,.9g}'
+                     for key in ('detection_s', 'queue_s', 'dispatch_s', 'barrier_wait_s',
+                                 'membership_s', 'launch_s', 'rebuild_s')]
+            counts = ['—' if detail.get(key) is None else f'{detail[key]:,}'
+                      for key in ('participants', 'launch_waves', 'group_count')]
+            lines.append(f"| {index} | {' | '.join(times + counts)} |")
+        lines += ['', '部分控制阶段可与设备维修重叠，不能直接累加估算停顿。'
+                  '请查看上方恢复时延表的“恢复总时延”列，确认是否在观测窗口内完成恢复。']
     return lines
 
 

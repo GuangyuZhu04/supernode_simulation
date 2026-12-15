@@ -48,6 +48,26 @@ def test_recovery_latency_uses_elapsed_times_and_separates_partial_missing_and_z
     assert '控制面与数据面恢复时延' in step and '算子级故障恢复' not in step
 
 
+def test_control_detail_uses_original_indices_and_planned_durations_even_when_recovery_is_censored():
+    result = recovery_result()
+    case, = result['training_reliability']['cases']
+    events = case['first_trial_incidents'] = [dict(at_s=i, fault='fault') for i in range(11)]
+    events[10]['control_detail'] = dict(participants=4096)
+    assert '控制面阶段明细' not in markdown_report(result)
+    events[1].update(control_plane_s=None, recovery_total_s=None, control_detail=dict(
+        detection_s=0.001, queue_s=0, dispatch_s=2e-6, membership_s=1.25e-6, launch_s=None,
+        rebuild_s=5e-6, participants=2048, launch_waves=0, group_count=3))
+    md = markdown_report(result)
+    assert '控制面阶段明细（计划耗时 / μs）' in md
+    assert '| 2 | 1,000 | 0 | 2 | — | 1.25 | — | 5 | 2,048 | 0 | 3 |' in md
+    assert '| 2 | fault | 1 | 未观测 | — | — | 未观测 |' in md
+    assert '| 11 |' not in md
+    del case['operator_recovery']
+    md = markdown_report(result)
+    assert '控制面阶段明细（计划耗时 / s）' in md
+    assert '| 2 | 0.001 | 0 | 2e-06 | — | 1.25e-06 | — | 5e-06 | 2,048 | 0 | 3 |' in md
+
+
 def test_first_trial_phase_counts_survive_event_limit_and_end_of_window():
     result = recovery_result()
     md = markdown_report(result)

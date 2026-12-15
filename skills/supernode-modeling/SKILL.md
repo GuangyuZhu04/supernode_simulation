@@ -64,6 +64,7 @@ python -m supernode_sim simulate examples/demo_inference.yaml -o outputs/demo-in
 | 10T MoE 扩到十万至二十万卡，每卡 2K/4K 如何选 CP 和 HSDP？ | `training-weak-study` 用数据集完整序列长度和每卡本地长度推导 CP、全局 batch 和每步 token。按实际参训卡数算线性度，以 Effective MFU（健康 MFU × TTR）选布局。未绑定数据集时先生成计划，已绑定时交付 `report.html`、候选数据和 `reproduce.py`。[昇腾弱扩展研究](references/training-weak-study.md) |
 | 故障会影响哪些 rank、哪些更新，如何恢复？ | 从物理故障、通信与状态传播、可信进度三个范围选路。原生 `simulate` 可对慢卡和受损链路重算步时；已有步时用 `training-reliability` 重放。按根因选 Step 重试、进程换备、全组恢复或静默损坏后的可信回滚。[故障分类与恢复条件](references/training-faults.md) · [配置和计时](references/training-reliability.md) |
 | 恢复慢在控制面还是数据面，优化哪一项更有效？ | 逐次列出控制面、数据面、重叠和恢复总时延，另报作业全停与首次提交。按步研究用 `training_reliability_planes.yaml` 固定轨迹分别缩短两面耗时。算子级用实际续传、重归约、加载或补算的完成时刻核对。[计时边界、论文依据与对照实验](references/recovery-latency.md) |
+| 卡数增长、批量掉卡或建组并发会让控制面多等多久？ | 用 `faults.<名称>.heartbeat` 和 `policy.control_plane` 建模。核对告警排队、屏障等待、成员确认、启动批数与受影响的通信组。原生训练按实际组成员，独立规模研究按指定组族。[四卡及十万卡控制面算例与校准](references/control-plane.md) |
 | 链路故障时重传多少，改道能否缩短步时？ | 在原生预训练启用 `operator_recovery`，对指定物理边配置 `reroute`，查看主路中断、备路续传、重复发送和逐跳流量。[配置与对照](references/training-reliability.md#集合通信分块重传与改道) |
 | 梯度归约失败时能否只重试一个桶？ | 原生预训练的 `tiered` 策略用 `gradient_bucket_retry` 模拟成员和快照都存活的瞬态故障。对比健康步的快照成本、局部重试的净增量与整步回退。[双层四卡示例与计量](references/training-reliability.md#dp-梯度桶局部重试) |
 | HSDP 掉卡后谁有相同分片，能否让同一专家的副本接手？ | `replica_restart` 按稠密、专家两类状态选同代来源。独立 MoE 网格可加 `expert_replay` 和 `expert_layers`，比较镜像后局部补算与无镜像整步重跑的工期。[副本迁移和专家补算](references/training-reliability.md#hsdp-副本迁移与-moe-专家分区补算) |
