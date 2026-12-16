@@ -73,7 +73,7 @@ def local_peer_fraction(size, stride, su, cards):
 
 
 def healthy(model, inv, hw, assumptions, schedule, work, *, cards, su, rtt_us, ep, fsdp,
-            mapping, ddr=False, hbm_limit=None, aggregate_only=False):
+            mapping, ddr=False, hbm_limit=None, aggregate_only=False, describe_templates=False):
     """Useful model FLOPs, roofline operators, collective service and simultaneous reserved buffers."""
     layers, h = model.layers, model.hidden
     cp = work['cp']
@@ -131,6 +131,9 @@ def healthy(model, inv, hw, assumptions, schedule, work, *, cards, su, rtt_us, e
         latency = (rtt_us if inside == 1 else max(rtt_us, assumptions.so_rtt_us))*0.5e-6
         traffic[name] = dict(su_bytes=amount*inside, so_bytes=amount*(1-inside),
                              startup_s=calls*phases*rounds*latency)
+        if describe_templates:
+            traffic[name].update(group=group, stride=stride, local_peer_fraction=inside,
+                                 calls=calls, phases=phases, rounds=rounds)
 
     # Forward + forward replay + backward need KV. Backward also returns dKV.
     collective('cp_kv_and_dkv', cp, 1, kv/tile, 4*layers*tile)
@@ -155,6 +158,9 @@ def healthy(model, inv, hw, assumptions, schedule, work, *, cards, su, rtt_us, e
                     mfu=useful_flops/(hw.fp8_flops*step), training_flops_per_step=useful_flops*cards,
                     executed_model_flops_per_step=(8*act*work['processed_tokens']+
                                                    16*h*layers*work['processed_pairs'])), None
+    if describe_templates:
+        result['operator_work_per_rank'] = {
+            key: dict(flops=f, hbm_bytes=size) for key, (f, size) in demands.items()}
     result.update(status='feasible', useful_flops_per_rank=useful_flops,
                   training_flops_per_step=useful_flops*cards, operator_service_s=operator,
                   executed_model_flops_per_step=(8*act*work['processed_tokens']+

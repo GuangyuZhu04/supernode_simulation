@@ -15,6 +15,7 @@ from .config import Source, Spec, read_data
 
 LEVELS = {
     'L0': '整步计算、HBM、SU、SO 独占服务下界，忽略启动并允许完全重叠',
+    'L1': '代表卡算子与集合通信依赖图，计入启动、分块重叠和预取',
 }
 
 
@@ -47,6 +48,44 @@ class FidelityStudy(Spec):
         return self
 
 
+def phase_graph(perf):
+    """A fixed-size equivalent DAG of the balanced, repeated layer schedule.
+
+    Aggregate the serial heads and parallel tails of each chunk pipeline.
+    Place prefetched gathers only in compute windows still free of CP/EP.
+    Times represent phase totals, not the temporal order of individual layers.
+    """
+    graph = {}
+
+    def stage(key, duration, *deps):
+        start = max((graph[d]['end_s'] for d in deps), default=0.)
+        graph[key] = dict(deps=list(deps), start_s=start, end_s=start+duration, duration_s=duration)
+        return key
+
+    op, comm = perf['operator_service_s'], perf['comm_service_by_collective_s']
+    overlap = perf['overlap_s']
+    gather = comm['fsdp_ag_dense'] + comm['fsdp_ag_expert']
+    remaining = overlap['fsdp']
+    tail = stage('gather_exposed', gather-remaining)
+    for key, axis, transfer in [('dense_and_shared', None, None),
+                                ('causal_attention', 'cp', 'cp_kv_and_dkv'),
+                                ('routed_experts', 'ep', 'ep_dispatch_combine')]:
+        hidden = overlap.get(axis, 0.)
+        if transfer:
+            tail = stage(transfer + '_exposed', comm[transfer]-hidden, tail)
+        parallel = stage(key, op[key], tail)
+        if transfer:
+            tail = stage(transfer + '_overlap', hidden, tail)
+        prefetch = min(remaining, op[key]-hidden)
+        remaining -= prefetch
+        load = stage('prefetch_' + key, prefetch, tail)
+        tail = stage('join_' + key, 0., parallel, load)
+    tail = stage('reduce_scatter', comm['fsdp_rs_dense']+comm['fsdp_rs_expert'], tail)
+    tail = stage('dp_gradient_ar', comm['dp_gradient_ar'], tail)
+    stage('adam', op['adam'], tail)
+    return graph
+
+
 def run_case(study: FidelityStudy, name: str, cards: int, level: str) -> dict:
     if level not in LEVELS or cards not in study.cards or name not in study.models:
         raise ValueError('Choose a supported level and a model/card count in the manifest')
@@ -57,12 +96,16 @@ def run_case(study: FidelityStudy, name: str, cards: int, level: str) -> dict:
     rates = study.assumptions.model_copy(update=hw.calibrated_efficiencies)
     perf, _ = healthy(model, inv, hw, rates, study.schedule, work, cards=cards, su=study.su_size,
                       rtt_us=hw.su_rtt_us[study.su_size], ep=study.ep, fsdp=study.fsdp,
-                      mapping=study.mapping, aggregate_only=level == 'L0')
+                      mapping=study.mapping, aggregate_only=level == 'L0', describe_templates=level != 'L0')
     if perf['status'] == 'feasible':
+        if level != 'L0':
+            perf['phase_graph'] = phase_graph(perf)
+            perf['hbm_access_bytes'] = sum(d['hbm_bytes'] for d in perf['operator_work_per_rank'].values())
         perf['tokens_per_s'] = work['effective_tokens']/perf['step_time_s']
     return dict(model=name, cards=cards, level=level, inventory=inv, workload=work,
                 outer_dp=cards//study.fsdp, su_count=cards//study.su_size,
                 expansion=dict(rank_templates=1, layer_templates=min(model.layers, 3),
+                               phase_nodes=len(perf.get('phase_graph', {})),
                                sampled_tiles=0, sampled_packets=0, sampled_events=0,
                                sampled_accesses=0, sampled_instructions=0),
                 **perf)
@@ -97,7 +140,8 @@ def write_fidelity_report(result, output):
     lines += ['', '| 模型 | 参数 T | 卡数 | 级别 | 步时 ms | token/s | MFU | HBM GB/卡 | 状态 |',
               '|---|---:|---:|---|---:|---:|---:|---:|---|']
     fields = ['model', 'cards', 'level', 'status', 'reason', 'total_params', 'active_params', 'global_batch_size',
-              'step_time_s', 'tokens_per_s', 'mfu', 'hbm_peak_bytes', 'su_sent_bytes', 'so_sent_bytes',
+              'step_time_s', 'tokens_per_s', 'mfu', 'hbm_peak_bytes', 'hbm_access_bytes',
+              'compute_service_s', 'comm_service_s', 'comm_exposed_s', 'su_sent_bytes', 'so_sent_bytes',
               *result['cases'][0]['expansion']]
     with (directory / 'cases.csv').open('w', encoding='utf-8-sig', newline='') as file:
         writer = csv.DictWriter(file, fieldnames=fields, extrasaction='ignore')
@@ -108,6 +152,16 @@ def write_fidelity_report(result, output):
                       if c['status'] == 'feasible' else '— | — | —')
             lines.append(f"| {c['model']} | {c['inventory']['total_params']/1e12:.3f} | {c['cards']:,} | "
                          f"{c['level']} | {scores} | {c['hbm_peak_bytes']/1e9:.2f} | {c.get('reason',c['status'])} |")
+    scheduled = [c for c in result['cases'] if 'phase_graph' in c]
+    if scheduled:
+        lines += ['', '## 代表卡的整步时间', '',
+                  '计算与暴露通信相加得到步时。总通信包含与计算重叠的部分。每卡发送量按有效载荷计。',
+                  '', '| 模型 | 卡数 | 级别 | 计算 ms | 总通信 ms | 暴露通信 ms | SU GB | SO GB |',
+                  '|---|---:|---|---:|---:|---:|---:|---:|']
+        for c in scheduled:
+            lines.append(f"| {c['model']} | {c['cards']:,} | {c['level']} | {1e3*c['compute_service_s']:.3f} | "
+                         f"{1e3*c['comm_service_s']:.3f} | {1e3*c['comm_exposed_s']:.3f} | "
+                         f"{c['su_sent_bytes']/1e9:.2f} | {c['so_sent_bytes']/1e9:.2f} |")
     path = directory / 'report.md'
     path.write_text('\n'.join(lines)+'\n', encoding='utf-8')
     return path
