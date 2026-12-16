@@ -6,6 +6,9 @@ ep: 32
 mapping: contiguous_ep
 sequence_length: 8192
 local_sequence_length: 2048
+# Keep the same bounded window across sizes. A short burst can finish
+# before a delayed congestion notification reaches the sending port.
+network: {sample_packets: 128}
 models:
   10T:
     layers: 61

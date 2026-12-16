@@ -22,12 +22,20 @@ python -m supernode_sim training-fidelity examples/training_fidelity.yaml --leve
 
 ```yaml
 compute: {tile_m: 128, tile_n: 128, tile_k: 64, input_buffers: 2, active_cores: 32}
-network: {payload_bytes: 4096, header_bytes: 64, su_hops: 2, so_hops: 4, sample_packets: 32}
+network: {payload_bytes: 4096, header_bytes: 64, su_hops: 2, so_hops: 4, sample_packets: 128}
 ```
 
 - 稠密/共享、因果注意力、路由专家分别取本地投影、QK 面板、平均分派向上取整的专家 GEMM 作为速率样本。FP8 分块、FP32 累加。每个形状只回放一个忙核和至多两个 K 片，用稳态间隔、输出波数和补齐量推算整矩阵。按算子族 FLOPs 换算等效调用数，保留原有 HBM 流量下界。Adam 保留独立 FP32 模型。检查 `compute_probes`，不要把等效调用数解释为实际 kernel 数。
 - 将每类集合通信按逻辑轮次分摊为 SU、SO 两种平均消息，逐跳存储转发。每条路径最多采样 `sample_packets` 包（含真实尾包）。首包填充和整步重复轮次通过算术计算，路径启动只计一次。各域按有效带宽串行计费，使用已扣除协议损耗的带宽时避免重复计头。检查 `network_probes` 及每卡 `projected_packets` 和 `projected_wire_bytes`。不存在跨消息逐包时间线或全网队列重放。
 - 用 [完整 GEMM 小图](tile-pipeline.md) 和 [逐包小图](packet-simulation.md) 核对局部机制。多形状与长尾、异构节点、跨算子缓存状态和通信抢占 HBM 的精度需要实测验证。机时与逐包数据量分开报告。
+
+专家样本 M 取整组分派到单个本地专家的每块平均行数向上取整。分母为本卡专家数乘实际块数，分子为每卡 token 乘 top-k。EP 和分块会改变填充开销，但不改变有效 FLOPs。
+
+## L3 局部访存和拥塞反馈
+
+- 计算端对 FP8 输入面板按缓存行生成地址。用 `l2_sets`、`l2_ways` 和 `line_bytes` 设置冷启动组相联 LRU，按 A/B 各自的未命中率推算读流量，并保留首次读取下界。C 写穿。每种形状最多回放 `sample_tiles × sample_k_slices` 个输出与 K 片组合，单个计算样本检查 65536 行访问上限。向量尾处理采用加载、重定标和写回的寄存器依赖模型。对照 `ub_stride_bytes` 为 32 和 512，检查 `sample_metrics.bank_conflict_cycles`、算子服务与步时变化。参数描述假想实现，不代表真实芯片地址映射。
+- 网络端将同一份消息分配给至多 `max_incast` 个同时发送的入口，代表一个共享优先级和一个有限 FIFO。占用达到 `xoff_bytes` 后触发延迟暂停，降到 `xon_bytes` 后恢复。达到 `ecn_bytes` 时打标，发送方按 `feedback_s` 后的通知乘性降速，未标记反馈时加性恢复。可以独立关闭 `pfc_enabled`、`ecn_enabled`。超出 `buffer_bytes` 的在途包采用理想上游暂存，记录 `upstream_holds`。队列等待含暂存时间，交换机峰值不含暂存字节。未模拟丢包重传、多优先级或完整 DCQCN。
+- 仅将超出理想发送与流水填充的样本时间按字节外推。报告中 `sample_metrics` 是实际窗口的合并观测，不能将暂停次数当作全网统计。默认每路径 32 包，示例选 128 包。对结果敏感的场景比较 128、256、512 包，检查反馈是否来得及改变后续发送、局部速率是否收敛。每路径独立检查 `max_sample_events`，超限明确报错。
 
 ## 检查主机开销
 

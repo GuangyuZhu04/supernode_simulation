@@ -44,7 +44,7 @@ def test_l2_preserves_padding_and_capacity_guard():
         compute_probe(ComputeSpec(), level=2, m=1, n=1, k=1, peak_flops=float('nan'), hbm_Bps=10)
 
 
-@pytest.mark.parametrize('level', [2])
+@pytest.mark.parametrize('level', [2, 3])
 def test_work_bounds_do_not_grow_with_any_shape_axis(level):
     base = probe(level, 4096, 2048, 2048)
     large = probe(level, 2 ** 28, 2 ** 27, 2 ** 26)
@@ -53,3 +53,31 @@ def test_work_bounds_do_not_grow_with_any_shape_axis(level):
     assert large['service_s'] >= large['executed_flops'] / 6.5e14
     assert large['service_s'] >= large['hbm_bytes'] / 3.2e12
     assert json.loads(json.dumps(large, allow_nan=False)) == large
+
+
+def test_cache_reuses_adjacent_panels_and_evicts_under_set_pressure():
+    # The whole 2x4 block and all 4 K slices fit in the sample.
+    warm = probe(3)
+    thrash = probe(3, l2_sets=1, l2_ways=1)
+    assert warm['cache']['hit_fraction'] == 1 - (2 + 4) / (2 * 4 * 2)
+    assert warm['hbm_bytes'] == (256 + 512) * 256 + 256 * 512
+    assert thrash['cache']['hit_fraction'] == 0
+    assert thrash['hbm_bytes'] == warm['l2_bytes'] == thrash['l2_bytes']
+    tail = probe(3, 1, 1, 1)
+    assert tail['hbm_bytes'] == 2 * 128 + 1
+    assert tail['l2_bytes'] == 3
+
+
+def test_same_work_different_ub_strides_and_port_counts():
+    aligned = probe(3)
+    conflict = probe(3, ub_stride_bytes=512)
+    ports = probe(3, ub_stride_bytes=512, ub_read_ports=2)
+    assert conflict['vector']['bank_conflict_cycles'] == 128 * 15
+    assert ports['vector']['bank_conflict_cycles'] == 128 * 7
+    assert aligned['vector']['bank_conflict_cycles'] == 0
+    assert aligned['hbm_bytes'] == conflict['hbm_bytes']
+    assert aligned['service_s'] < ports['service_s'] < conflict['service_s']
+    with pytest.raises(ValueError, match='cache accesses'):
+        ComputeSpec(sample_tiles=64, sample_k_slices=32)
+    with pytest.raises(ValueError, match='ub_stride_bytes'):
+        ComputeSpec(ub_stride_bytes=3)

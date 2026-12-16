@@ -7,6 +7,8 @@ outside this representative window.
 """
 from __future__ import annotations
 
+from collections import deque
+import heapq
 import math
 
 from pydantic import Field, StrictBool, StrictInt, model_validator
@@ -70,14 +72,115 @@ def _pipeline(hops, packets, rate, latency):
     return (latency + free[-1]/rate if packets else 0.), stats
 
 
+def _finite_switch(spec, hops, packets, sources, rate, latency):
+    """One finite FIFO with delayed pause and AIMD source pacing."""
+    stats = _counters()
+    stats['sampled_events'] = len(packets)*hops
+    units = [deque(packets[i::sources]) for i in range(sources)]
+    capacity = spec.buffer_bytes
+    # Use integer ticks so a line-rate train and its service completions
+    # remain simultaneous. One ULP of drift can otherwise trigger XOFF.
+    tick = math.ulp(min(packets)/rate)
+    hop_latency = round((latency/hops)/tick)
+    feedback = round(spec.feedback_s/tick)
+    free = [0] * (hops-1)
+    next_send = [0] * sources
+    pacing = [1.] * sources
+    held = deque()
+    blocked = [0] * sources
+    occupancy = queued = 0
+    high = paused = False
+    now = 0
+    pending = []
+    # At equal times drain a serviced unit before allocating its successor.
+    RELEASE, PAUSE, FEEDBACK, ARRIVAL = range(4)
+    sequence = 0
+
+    def schedule(at, action, port, value):
+        nonlocal sequence
+        sequence += 1
+        heapq.heappush(pending, (at, action, sequence, port, value))
+        # ARRIVAL/RELEASE already count as the first and second hop services.
+        if action in (PAUSE, FEEDBACK):
+            stats['sampled_events'] += 1
+
+    def admit_waiters():
+        nonlocal occupancy, queued, high
+        while held and occupancy + held[0][1] <= capacity:
+            port, size, arrival = held.popleft()
+            blocked[port] -= 1
+            occupancy += size
+            queued += 1
+            stats['peak_buffer_bytes'] = max(stats['peak_buffer_bytes'], occupancy)
+            if spec.pfc_enabled and not high and occupancy >= spec.xoff_bytes:
+                high = True
+                stats['pfc_pauses'] += 1
+                schedule(now + feedback, PAUSE, 0, True)
+            if spec.ecn_enabled:
+                marked = occupancy >= spec.ecn_bytes
+                stats['ecn_marks'] += int(marked)
+                schedule(now + feedback, FEEDBACK, port, marked)
+            start = max(now, free[0])
+            stats['queue_wait_s'] += (start - arrival)*tick
+            tx = round((size/rate)/tick)
+            free[0] = start + tx
+            schedule(free[0], RELEASE, port, size)
+            for i in range(1, len(free)):
+                free[i] = max(free[i], free[i-1] + hop_latency) + tx
+
+    while True:
+        # A paused port cannot inject, but its in-flight packets still arrive.
+        sender = None
+        if not paused:
+            sender = min(((max(now, next_send[i]), i) for i, q in enumerate(units)
+                          if q and not blocked[i]), default=None)
+        if sender and (not pending or sender[0] < pending[0][0]):
+            now, port = sender
+            size = units[port].popleft()
+            # ECN changes the spacing of future injections, not the line rate.
+            tx = round((size/rate)/tick)
+            next_send[port] = now + round(tx/pacing[port])
+            schedule(now + tx + hop_latency, ARRIVAL, port, size)
+        elif pending:
+            now, action, _, port, value = heapq.heappop(pending)
+            if action == ARRIVAL:
+                # Finite FIFO plus lossless upstream hold on headroom shortfall.
+                # Held bytes are not part of switch occupancy or successful service.
+                held.append((port, value, now))
+                blocked[port] += 1
+                admit_waiters()
+                if held:
+                    stats['upstream_holds'] += 1
+            elif action == RELEASE:
+                queued -= 1
+                occupancy = occupancy - value if queued else 0
+                if high and occupancy <= spec.xon_bytes:
+                    high = False
+                    schedule(now + feedback, PAUSE, 0, False)
+                admit_waiters()
+            elif action == PAUSE:
+                paused = value
+            elif action == FEEDBACK:
+                new = (max(spec.ecn_rate_floor, pacing[port]*spec.ecn_decrease_factor)
+                       if value else min(1., pacing[port]+spec.ecn_recovery_step))
+                pacing[port] = new
+                stats['min_rate_fraction'] = min(stats['min_rate_fraction'], new)
+        else:
+            if any(units) or held or occupancy:
+                raise ValueError('Network sample could not drain the finite FIFO')
+            return (free[-1] + hop_latency)*tick, stats
+
+
 def network_probe(spec: NetworkSpec, *, level: int, domain: str, payload_bytes: float,
                   bandwidth_Bps: float, latency_s: float, peers: int) -> dict:
     """Project one representative message; queue/control metrics are sample-only.
 
-    L2 is an equal-rate store-and-forward pipeline.
+    L2 is an equal-rate store-and-forward pipeline. L3 adds a finite switch
+    FIFO, one priority class and delayed PFC/ECN with simplified AIMD pacing.
+    Other traffic is not replicated by peer count.
     """
-    if type(level) is not int or level != 2 or domain not in ('SU', 'SO'):
-        raise ValueError('Expected network level 2 and domain SU or SO')
+    if type(level) is not int or level not in (2, 3) or domain not in ('SU', 'SO'):
+        raise ValueError('Expected network level 2 or 3 and domain SU or SO')
     if type(peers) is not int or peers < 0:
         raise ValueError('peers must be a nonnegative integer')
     if (any(type(x) not in (int, float) or not math.isfinite(x) or x < 0
@@ -89,19 +192,35 @@ def network_probe(spec: NetworkSpec, *, level: int, domain: str, payload_bytes: 
     sample = min(count, spec.sample_packets)
     size = spec.payload_bytes + spec.header_bytes
     tail = (remainder or spec.payload_bytes) + spec.header_bytes if count else 0
-    if sample*hops > spec.max_sample_events:
+    sampled_units = sample
+    controls = 0
+    if hops > 1 and level == 3:
+        controls = int(spec.ecn_enabled) + 2*int(spec.pfc_enabled)
+    if sampled_units*(hops + controls) > spec.max_sample_events:
         raise ValueError('Network window exceeds max_sample_events; reduce sample_packets or increase the budget')
     max_size = size if count > 1 else tail
+    if count and hops > 1 and level >= 3 and max_size > spec.buffer_bytes:
+        raise ValueError('buffer_bytes must hold one complete packet')
+    sources = min(max(1, peers), spec.max_incast, max(1, sample)) if level > 2 and hops > 1 else 1
     packets = [size] * max(0, sample-1) + ([tail] if sample else [])
     wire = payload_bytes + count*spec.header_bytes
     sampled_wire = sum(packets)
-    duration, stats = _pipeline(hops, packets, bandwidth_Bps, latency_s)
-    service = latency_s + ((hops-1)*max_size + wire)/bandwidth_Bps if count else 0.
+    if not count or hops == 1 or level == 2:
+        duration, stats = _pipeline(hops, packets, bandwidth_Bps, latency_s)
+    else:
+        duration, stats = _finite_switch(spec, hops, packets, sources, bandwidth_Bps, latency_s)
+    largest = max_size
+    fill = latency_s + (hops-1)*largest/bandwidth_Bps if count else 0.
+    # Charge latency and pipeline fill exactly once. Only the sampled excess
+    # over ideal serialization is projected at a constant rate per wire byte.
+    excess = max(0., duration - fill - sampled_wire/bandwidth_Bps) if level > 2 and hops > 1 else 0.
+    service = fill + wire/bandwidth_Bps + (excess*wire/sampled_wire if count else 0.)
     if not math.isfinite(service) or not math.isfinite(wire*hops):
         raise ValueError('Projected network service or traffic is not finite')
-    return dict(domain=domain, level=level, hops=hops, ingress_sources=1,
+    return dict(domain=domain, level=level, hops=hops, ingress_sources=sources,
                 service_s=service, wire_bytes=wire*hops, packet_count=count,
                 sampled_packets=sample, sample_service_s=duration if count else 0.,
                 projected=count > sample, sample_wire_bytes=sampled_wire*hops,
-                control='direct' if hops == 1 else 'fifo',
+                control=('direct' if hops == 1 else
+                         {2: 'fifo', 3: 'finite_fifo_delayed_feedback'}[level]),
                 **stats)

@@ -19,6 +19,7 @@ LEVELS = {
     'L0': '整步计算、HBM、SU、SO 独占服务下界，忽略启动并允许完全重叠',
     'L1': '代表卡算子与集合通信依赖图，计入启动、分块重叠和预取',
     'L2': '代表 GEMM 分块流水与逐包多跳传输，按算子工作量和轮次数量推算',
+    'L3': '组相联 L2、UB Bank 和向量依赖，有限交换缓存、PFC 暂停及 ECN 调速',
 }
 
 
@@ -65,7 +66,10 @@ class _Probes:
         # number of identical launches is implicit in each family's FLOPs.
         model, local = self.model, self.study.local_sequence_length
         panels = min(local, self.study.schedule.attention_tiles)
-        tokens_per_expert = (local*model.top_k + model.experts-1)//model.experts
+        # One local expert sees routed tokens from every EP sender. Each
+        # dispatch chunk launches its own GEMM, including its own tail.
+        expert_batches = (model.experts//self.study.ep)*min(local, self.study.schedule.moe_chunks)
+        tokens_per_expert = (local*model.top_k + expert_batches-1)//expert_batches
         shapes = {
             'dense_and_shared': (local, model.hidden, model.hidden),
             'causal_attention': ((local+panels-1)//panels, self.study.sequence_length, model.head_dim),
@@ -107,9 +111,21 @@ class _Probes:
         return services
 
     def diagnostics(self):
-        return dict(compute_probes=self.kernels, network_probes=self.paths,
+        report = dict(compute_probes=self.kernels, network_probes=self.paths,
                     projected_packets=sum(t['packet_count']*t['rounds'] for t in self.paths.values()),
                     projected_wire_bytes=sum(t['wire_bytes']*t['rounds'] for t in self.paths.values()))
+        if self.level >= 3:
+            cache = [p['cache'] for p in self.kernels.values()]
+            paths = self.paths.values()
+            report['sample_metrics'] = dict(
+                l2_hit_fraction=1 - sum(c['sampled_misses'] for c in cache)/sum(c['sampled_accesses'] for c in cache),
+                bank_conflict_cycles=sum(p['vector']['bank_conflict_cycles'] for p in self.kernels.values()),
+                peak_buffer_bytes=max((p['peak_buffer_bytes'] for p in paths), default=0),
+                pfc_pauses=sum(p['pfc_pauses'] for p in paths),
+                ecn_marks=sum(p['ecn_marks'] for p in paths),
+                upstream_holds=sum(p['upstream_holds'] for p in paths),
+                min_rate_fraction=min((p['min_rate_fraction'] for p in paths), default=1.))
+        return report
 
 
 def phase_graph(perf):
@@ -246,6 +262,18 @@ def write_fidelity_report(result, output):
             lines.append(f"| {c['model']} | {c['cards']:,} | {c['level']} | {e['sampled_tiles']} | "
                          f"{e['sampled_packets']} | {e['sampled_events']} | {c['projected_packets']:,} | "
                          f"{c['projected_wire_bytes']/1e9:.2f} |")
+    detailed = [c for c in sampled if 'sample_metrics' in c]
+    if detailed:
+        lines += ['', '## 代表窗口观测', '',
+                  'L2 命中率按样本行访问次数加权。Bank 冲突为向量加载的额外端口服务周期，'
+                  '多个窗口计数相加，只用于诊断。上游暂存表示有限队列无法直接接纳到达包。',
+                  '', '| 模型 | 卡数 | 级别 | L2 命中率 | Bank 冲突周期 | 缓存峰值 B | PFC 暂停 | ECN 标记 | 上游暂存 |',
+                  '|---|---:|---|---:|---:|---:|---:|---:|---:|']
+        for c in detailed:
+            s = c['sample_metrics']
+            lines.append(f"| {c['model']} | {c['cards']:,} | {c['level']} | {s['l2_hit_fraction']:.2%} | "
+                         f"{s['bank_conflict_cycles']:,} | {s['peak_buffer_bytes']:,.0f} | "
+                         f"{s['pfc_pauses']} | {s['ecn_marks']} | {s['upstream_holds']} |")
     path = directory / 'report.md'
     path.write_text('\n'.join(lines)+'\n', encoding='utf-8')
     return path

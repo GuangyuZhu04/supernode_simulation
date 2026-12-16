@@ -121,3 +121,38 @@ def test_projection_changes_timing_without_repricing_startup_or_payload():
     assert slower['compute_service_s'] > direct['compute_service_s']
     assert slower['comm_by_collective'] == direct['comm_by_collective']
     assert slower['step_time_s'] > direct['step_time_s']
+
+
+def test_routed_expert_gemm_receives_a_chunk_from_the_entire_ep_group():
+    data = read_data(EXAMPLE)
+    for ep in (8, 32):
+        data['ep'] = ep
+        for c in run_training_fidelity(data, ['L2', 'L3'])['cases']:
+            model = data['models'][c['model']]
+            m = c['compute_probes']['routed_experts']['shape']['m']
+            partitions = (model['experts']//ep)*data['schedule']['moe_chunks']
+            tokens = data['local_sequence_length']*model['top_k']
+            assert (m-1)*partitions < tokens <= m*partitions
+
+
+def test_l3_local_mechanisms_feed_the_step_and_retain_logical_flops():
+    data = read_data(EXAMPLE)
+    data['cards'] = [100000]
+    data['models'].pop('20T')
+
+    def case(**changes):
+        return run_training_fidelity({**data, **changes}, ['L3'])['cases'][0]
+
+    base = case()
+    stats = base['sample_metrics']
+    assert 0 < stats['l2_hit_fraction'] < 1
+    assert stats['pfc_pauses'] and stats['ecn_marks']
+    single_set = case(compute=dict(l2_sets=1, l2_ways=1))
+    conflict = case(compute=dict(ub_stride_bytes=512))
+    assert single_set['hbm_access_bytes'] > base['hbm_access_bytes']
+    assert conflict['sample_metrics']['bank_conflict_cycles'] > stats['bank_conflict_cycles']
+    assert conflict['step_time_s'] > base['step_time_s']
+    assert base['training_flops_per_step'] == conflict['training_flops_per_step']
+    no_feedback = case(network=dict(sample_packets=128, ecn_enabled=False, pfc_enabled=False))
+    assert no_feedback['comm_service_s'] < base['comm_service_s']
+    assert no_feedback['projected_wire_bytes'] == base['projected_wire_bytes']

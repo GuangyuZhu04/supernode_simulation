@@ -12,7 +12,7 @@ def probe(level, payload=3200, *, peers=4, latency=0, domain='SU', **options):
                          payload_bytes=payload, bandwidth_Bps=100, latency_s=latency, peers=peers)
 
 
-@pytest.mark.parametrize('level', [2])
+@pytest.mark.parametrize('level', [2, 3])
 def test_bounded_window_and_conservation(level):
     empty = probe(level, 0, latency=5, peers=0)
     assert empty['service_s'] == empty['wire_bytes'] == empty['sampled_events'] == 0
@@ -45,3 +45,36 @@ def test_l2_four_hops_charge_header_tail_fill_and_latency_once():
 def test_invalid_inputs(bad):
     with pytest.raises(ValueError):
         probe(2, **bad)
+
+
+def test_l3_finite_fifo_defers_without_losing_payload():
+    r = probe(3, pfc_enabled=False, ecn_enabled=False)
+    assert r['peak_buffer_bytes'] == 300 and r['upstream_holds'] > 0
+    assert r['queue_wait_s'] > 0
+    assert r['wire_bytes'] == 6400
+    assert r['service_s'] == pytest.approx(33)
+    with pytest.raises(ValueError, match='buffer_bytes'):
+        probe(3, buffer_bytes=99, pfc_enabled=False, ecn_enabled=False)
+
+
+def test_l3_delayed_pause_and_rate_feedback_affect_injection():
+    baseline = probe(3, pfc_enabled=False, ecn_enabled=False)
+    pfc = probe(3, ecn_enabled=False)
+    ecn = probe(3, pfc_enabled=False)
+    assert pfc['pfc_pauses'] > 0 and not pfc['ecn_marks']
+    assert ecn['ecn_marks'] > 0 and not ecn['pfc_pauses']
+    assert ecn['min_rate_fraction'] < 1
+    assert min(pfc['service_s'], ecn['service_s']) > baseline['service_s']
+    # A late notification cannot change packets that have already departed.
+    late = probe(3, feedback_s=100)
+    assert late['service_s'] == pytest.approx(baseline['service_s'])
+    with pytest.raises(ValueError, match='xon_bytes'):
+        probe(3, xon_bytes=200)
+
+
+def test_l3_line_rate_drain_precedes_simultaneous_arrival():
+    spec = NetworkSpec(xon_bytes=4096, xoff_bytes=8320, ecn_bytes=8320, max_incast=1)
+    r = network_probe(spec, level=3, domain='SO', payload_bytes=32*4096,
+                      bandwidth_Bps=70e9, latency_s=2.5e-6, peers=100_000)
+    assert r['pfc_pauses'] == r['ecn_marks'] == r['queue_wait_s'] == 0
+    assert r['peak_buffer_bytes'] == 4160
