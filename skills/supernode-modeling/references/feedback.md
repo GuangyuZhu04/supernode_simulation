@@ -44,7 +44,7 @@ python -m supernode_sim feedback examples/demo_inference.yaml --ttft-s 1 --tpop-
 
 每个候选均执行完整 Prefill 和 Decode，再判断 TTFT、TPOT、完整执行吞吐目标与内存可行性。这里的 Prefill 长度是每条请求的输入长度；Decode batch 同时也是该候选的 Prefill batch。PD 仍使用相同布局与固定 batch，吞吐窗口包含两池交接；没有 chunked prefill 或 continuous batching，不能把两个独立阶段的最优长度、batch 拼成一个通过联合 SLO 的推荐。
 
-`auto` 在结构化模型且 DP=PP=1、未启用投机解码、Megakernel 或 PD 分离时使用有界内存的流式完整运行，其他场景使用普通仿真。上述 feature 保持原输入并在每个候选中执行；接受数、profile 和物理映射不会自动重新校准。`streaming` 显式模式不支持这些 feature 时直接报错；它的完整运行保留 Prefill、Decode 的依赖与内存准入。独立 `phase='decode'` 会跳过 Prefill 和其临时内存，TTFT 为 null，不能用于本搜索的联合可行性判断。
+`auto` 在结构化模型且 DP=PP=1、未启用包级通信、投机解码、Megakernel 或 PD 分离时使用有界内存的流式完整运行，其他场景使用普通仿真。上述设置保持原输入并在每个候选中执行。接受数、profile 和物理映射不会自动重新校准。`streaming` 显式模式不支持这些设置时直接报错。独立 `phase='decode'` 会跳过 Prefill 和其临时内存，TTFT 为 null，不能用于本搜索的联合可行性判断。
 
 ## 吞吐、延迟与排序口径
 

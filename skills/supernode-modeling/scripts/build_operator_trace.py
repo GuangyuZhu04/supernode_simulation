@@ -3,7 +3,7 @@
 
 --list inspects aggregate, unprofiled kernels without executing the simulation.
 Build input is JSON {id, source: Source, operations: [KernelTraceOperation]}.
-The output is a calibration overlay, not measured evidence or a serving trace.
+The default output is a calibration overlay. --resolved emits a runnable scenario.
 """
 from __future__ import annotations
 
@@ -87,11 +87,14 @@ def main(argv=None):
     parser.add_argument('--limit', type=int, default=20)
     parser.add_argument('--event-id')
     parser.add_argument('--operators', type=Path)
+    parser.add_argument('--resolved', action='store_true', help='Return a complete scenario with the trace applied')
     parser.add_argument('-o', '--output', type=Path)
     args = parser.parse_args(argv)
     try:
         config = load_config(args.config)
         if args.list:
+            if args.resolved:
+                raise ValueError('--resolved requires a binding, not --list')
             if args.limit < 1 or args.event_id or args.operators:
                 raise ValueError('--list requires a positive limit and no --event-id/--operators')
             rows = [row for event in aggregate_graph(config).events
@@ -105,8 +108,16 @@ def main(argv=None):
                 raise ValueError('Build requires --event-id and --operators; --kernel/--phase filter only --list')
             result = build_calibration(config, args.event_id,
                 json.loads(args.operators.read_text(encoding='utf-8-sig')))
+            if args.resolved:
+                data = config.model_dump()
+                data['calibration'] = None
+                data['hardware'].update(result['hardware'])
+                data['sources']['hardware.kernel_traces'] = result['source']
+                result = Config.model_validate(data).model_dump()
         content = json.dumps(result, indent=2, ensure_ascii=False, allow_nan=False) + '\n'
         if args.output:
+            if args.output.resolve() in {p.resolve() for p in (args.config, args.operators) if p}:
+                raise ValueError('Output must be different from the input files')
             args.output.parent.mkdir(parents=True, exist_ok=True)
             args.output.write_text(content, encoding='utf-8')
         else:

@@ -1,5 +1,9 @@
 # 超节点通信与资源需求建模
 
+[分级训练仿真](skills/supernode-modeling/references/training-fidelity.md) 可用 `python -m supernode_sim training-fidelity examples/training_fidelity.yaml -o outputs/levels` 比较 10T/20T MoE 在 10 万、20 万卡上的步时、MFU 和 HBM。该入口使用均衡代表卡与重复层数量，避免按全机器和全部参数展开执行图。
+
+通过 `--levels L0 L1 L2 L3 L4` 选择整步下界、算子与集合通信、分块与分包、缓存与拥塞控制、微操作与信用流控。高精度级别在固定窗口内模拟局部机制，按工作量推算全步。对照[五级训练结果](docs/examples/training-fidelity/report.md)和[仿真主机开销](docs/examples/training-fidelity/benchmark.md)。后者可用 `python scripts/benchmark_training_fidelity.py --repeats 11` 重跑。规模上限针对规则布局的 `training-fidelity`，原生 `simulate` 仍用于小规模完整事件追踪。
+
 训练仿真的 `report.md` 和 Web 结果页均展示百分比堆叠图。完整数值记录在 `training_summary.json`，包含峰值卡 HBM 构成、平均步关键路径、各卡空泡、计算算子及暴露通信算子占比。可在仓库根目录运行 `python -m supernode_sim simulate examples/training_overlap_qos.yaml -o outputs/training-overlap` 复现这组 8 卡合成示例。[示例图表](docs/examples/training-overlap-qos/training_breakdown.svg) · [结果记录](docs/examples/training-overlap-qos/training_summary.json)
 
 训练扩卡可运行 `python -m supernode_sim training-scaling examples/training_scaling.yaml -o outputs/training-scaling`。同一份校准配置生成基线和各留出点的预测、独立实测误差及分段图。随仓示例在 64、128、256 卡上保持每步 1,024 个 token，硬件与负载为合成配置。[跨规模训练验证与指标定义](skills/supernode-modeling/references/training.md#跨规模训练验证) · [64/128/256 卡结果](docs/examples/training-scaling/training_scaling.json)
@@ -9,6 +13,8 @@
 仓库原创代码采用 [MIT 许可证](LICENSE)，版权归 Guangyu Zhu 所有。第三方模型资料、论文和源码摘录的许可见[来源说明](docs/sources/README.md)。
 
 `supernode_sim` 是面向架构分析的 Python 数值引擎。`supernode-modeling` skill 负责收集配置与解释结果；公式、通信映射和时序由可重跑代码执行。
+
+需要解释链路排队或算子流水时，可独立启用[包级通信](skills/supernode-modeling/references/packet-simulation.md)和 [GEMM 微架构仿真](skills/supernode-modeling/references/tile-pipeline.md)。运行 `python -m supernode_sim simulate skills/supernode-modeling/assets/packet-training.synthetic.yaml -o outputs/packet-run` 查看四跳链路的 `packet_hops.csv`。[双卡联合对照](skills/supernode-modeling/references/tile-pipeline.md#双卡联合对照)演示如何把 MTE2、MTE1、Cube 和 FixPipe 分块流水绑定到训练图，比较单双缓冲与分包对步时的影响。
 
 项目设计与实现：[整体架构设计文档](docs/simulation-architecture.md) · [函数级仿真流程图](docs/simulation-function-flows.md)。
 
@@ -241,15 +247,15 @@ python -m supernode_sim feedback examples/demo_inference.yaml --ttft-s 1 --tpop-
 
 Decode 吞吐为所有请求首 token 后的输出 token 数，除以最早首 token 到最晚末 token 的时间窗；DP=PP=1 时为 Decode 阶段时间，其他并行布局可能包含与未完成 Prefill 的重叠。吞吐最优候选的输入长度和 batch 不一定是各自最大值。未显式给出长度/batch 时，取 1、2、4 等至原输入长度最大值/原 batch 并包含端点；原配置输出长度不一致时，必须显式给出至少为 2 的 `--output-length`。最优只在声明的有限候选集内成立，超过 `max_candidates` 会在仿真前拒绝，不截断或假定单调。
 
-Feedback 输出候选 CSV、失败诊断、Pareto 与布局可行边界，并在有解时生成可复跑的 `best.config.json`；`--engine auto` 为结构化 DP=PP=1 场景选择流式完整运行，启用投机解码、Megakernel 或 PD 分离时使用普通仿真。PD 布局按双池总卡数校验并保留物理映射。字段、Python API 与报告口径见 [Feedback 使用说明](skills/supernode-modeling/references/feedback.md)。
+Feedback 输出候选 CSV、失败诊断、Pareto 与布局可行边界，并在有解时生成可复跑的 `best.config.json`。`--engine auto` 为结构化 DP=PP=1 场景选择流式完整运行，启用包级通信、投机解码、Megakernel 或 PD 分离时使用普通仿真。PD 布局按双池总卡数校验并保留物理映射。字段、Python API 与报告口径见 [Feedback 使用说明](skills/supernode-modeling/references/feedback.md)。
 
 - 参数总量/活跃量是声明的预算；层级算子是架构近似，并非某个框架的精确执行 trace。
 - Dense 参数在 EP 间复制，expert 参数按 EP 划分；专家默认均匀路由。稀疏 decode 的权重读取按预期触达专家量估算。
 - 训练采用非交错 1F1B；checkpoint、reshard、同步与预取策略影响实际事件图。
 - 推理为固定变长 batch，完成的序列不再 decode；latent KV 按明确配置的 latent/RoPE 张量计算，TP 复制假设记录在报告。
-- Clos/Fat-tree 模板是单 spine 抽象；支持显式有向链路、共享容量与路由覆盖，无报文拥塞控制或 ECMP 包级仿真。
+- Clos/Fat-tree 模板使用单 spine，支持显式有向链路、共享容量和路由覆盖。可选包级仿真沿固定路径逐跳排队，未模拟拥塞控制或逐包 ECMP 喷洒。
 - 事件采用 roofline 和归一化 max-min 资源共享。缓存报告是算子工作集及访问量；不据此声称 L1/L2/L3 最优容量或精确 MTE 通道数。
-- 投机推理支持显式 draft/profile 与接受数驱动的同步 batch 轮次模型，不模拟接受率算法或具体 DSpark 内核。PD 支持两个独立池、同布局状态交接；当前没有异构池重分片、expert offload、生产排队尾延迟和周期级仿真。
+- 投机推理支持显式 draft/profile 与接受数驱动的同步 batch 轮次模型，不模拟接受率算法或具体 DSpark 内核。PD 支持两个独立池、同布局状态交接。当前没有异构池重分片、expert offload、生产排队尾延迟和整芯片指令级仿真。
 
 ## UBL 集群的多轨 SO 拓扑
 

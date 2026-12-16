@@ -591,6 +591,15 @@ class KernelTrace(Spec):
         if self.calibration_context:
             validate_calibration_context(self.calibration_context, require_complete=True)
         for operation in self.operations:
+            if 'tile_pipeline' in operation.implementation:
+                tile = operation.implementation['tile_pipeline']
+                if (not isinstance(tile, dict) or tile.get('hardware_name') != self.hardware_name
+                        or tile.get('dtype') != self.dtype):
+                    raise ValueError('tile_pipeline hardware_name and dtype must match the kernel trace')
+                shape = operation.matmul
+                if (shape is None or shape.batch != 1
+                        or tile.get('matmul') != shape.model_dump(exclude={'batch'})):
+                    raise ValueError('tile_pipeline matmul must match the single GEMM operation')
             if 'david_v100_service_model' not in operation.implementation:
                 continue
             reference = operation.implementation['david_v100_service_model']
@@ -701,7 +710,16 @@ class CollectiveModel(Spec):
         return self
 
 
+class PacketSimulationSpec(Spec):
+    """Store-and-forward on routed transfers. Omit this object for fluid service."""
+    payload_bytes: StrictInt = Field(gt=0, description='Maximum application bytes in one packet, excluding headers.')
+    header_bytes: StrictInt = Field(default=0, ge=0, description='Additional bytes serialized on every hop per packet.')
+    max_packet_hops: StrictInt = Field(default=200_000, gt=0, description='Whole-graph simulation budget, checked before scheduling.')
+    trace_limit: StrictInt = Field(default=1000, ge=0, description='Maximum retained hop rows. Zero keeps only counters.')
+
+
 class HardwareSpec(Spec):
+    packet_simulation: PacketSimulationSpec | None = None
     bandwidth_schedules: dict[str, list[tuple[Annotated[float, Field(ge=0)], Annotated[float, Field(gt=0)]]]] = Field(
         default_factory=dict, description='Resource ID to ordered (simulation seconds, effective byte/s) changes.')
     name: str = 'unspecified hardware profile'
@@ -733,6 +751,8 @@ class HardwareSpec(Spec):
     @model_serializer(mode='wrap')
     def omit_empty_bandwidth_schedules(self, handler):
         data = handler(self)
+        if self.packet_simulation is None:
+            data.pop('packet_simulation', None)
         if not self.bandwidth_schedules:
             data.pop('bandwidth_schedules', None)
         if self.scale_out.rail_count is None:
@@ -744,6 +764,8 @@ class HardwareSpec(Spec):
 
     @model_validator(mode='after')
     def topology_valid(self):
+        if self.packet_simulation is not None and self.bandwidth_schedules:
+            raise ValueError('packet_simulation requires fixed resource capacities without bandwidth_schedules')
         for key, points in self.bandwidth_schedules.items():
             if any(b[0] <= a[0] for a, b in zip(points, points[1:])):
                 raise ValueError(f'{key}: bandwidth schedule times must be strictly increasing')
@@ -1684,6 +1706,8 @@ class Config(Spec):
     @model_validator(mode='after')
     def consistency(self):
         e, h, m = self.execution, self.hardware, self.model
+        if h.packet_simulation is not None and e.features.training_qos.enabled:
+            raise ValueError('packet_simulation uses FIFO link queues and cannot apply fluid training_qos')
         from .rank_layout import RankLayout, independent_groups
         axes = {k: getattr(e, k) for k in ('tp', 'cp', 'pp', 'ep', 'dp', 'expert_tp', 'attention_dp', 'expert_dp', 'expert_rank_order')}
         if e.fsdp_domain is not None:
@@ -1697,6 +1721,8 @@ class Config(Spec):
             pretrain = self.workload.training.pretrain
             campaign = pretrain and pretrain.reliability
             if campaign and campaign.operator_recovery is not None:
+                if h.packet_simulation is not None:
+                    raise ValueError('operator_recovery requires fluid progress and cannot use packet_simulation')
                 if any(isinstance(a, ReplicaRestart) for a in campaign.policy.actions.values()):
                     if e.features.optimizer_offload:
                         raise ValueError('replica_restart requires optimizer state resident in NPU HBM')

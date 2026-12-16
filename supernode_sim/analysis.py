@@ -114,6 +114,10 @@ def compile_graph(config: Config | dict) -> Graph:
     assumptions = graph.metadata.setdefault('assumptions', [])
     assumptions.extend(graph.metadata.get('approximations', []))
     assumptions.extend(spec.assumptions)
+    if spec.hardware.packet_simulation is not None:
+        assumptions.append('Packet simulation uses fixed routes, store-and-forward and unbounded FIFO link queues. '
+                           'Wire bytes include headers. Critical-path transfer time includes queueing and is '
+                           'assigned to the traversed domain (other for mixed paths). No packet loss or congestion control.')
     if spec.execution.precision.communication in ('fp8', 'int8'):
         assumptions.append('FP8/INT8 activation communication assumes shared static quantization scales; dynamic per-message scale exchange is not modeled. Weight/KV scale storage and offload metadata are counted separately.')
     graph.metadata['parameterization'] = ('Shape-derived component tensors with analytical execution kernels and optional kernel profiles; no measured allocator trace.'
@@ -226,7 +230,12 @@ def graph_estimate(graph: Graph) -> dict:
             collective[str(metadata.get('collective', 'point_to_point'))] += payload
         for domain, value in metadata.get('physical_bytes_by_domain', {}).items():
             physical[domain] += value
+    plan = {}
+    if 'packet_simulation' in graph.metadata:
+        from .packet import packet_plan
+        plan['packet_plan'] = packet_plan(graph.events)
     return {
+        **plan,
         'duration_lower_bound_s': max(critical, max(resource_bounds.values(), default=0.0)),
         'dependency_path_lower_bound_s': critical,
         'resource_time_lower_bounds_s': dict(resource_bounds),

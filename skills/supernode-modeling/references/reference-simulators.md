@@ -15,7 +15,7 @@
 
 | 参考 | 已核验方法 | 当前落点 | 边界 |
 |---|---|---|---|
-| ASTRA-sim | 执行 DAG、依赖与资源准入；计算和网络后端分层 | 现有事件图、拓扑、roofline 与 kernel profile；新增 serial operator trace | 不提供 Chakra 导入或周期/报文级复现 |
+| ASTRA-sim | 执行 DAG、依赖与资源准入，计算和网络后端分层 | 事件图、拓扑、[包级通信](packet-simulation.md)、[GEMM 分块流水](tile-pipeline.md)与 kernel profile | 不提供 Chakra 导入或外部后端的逐事件复现 |
 | SimAI / AICB | 框架负载生成，按训练步骤记录计算与通信；可使用 AIOB 测时 | `model.architecture`、训练执行策略、collective 校准、阶段限定 trace | 不直接读取 AICB workload，不自动复现 Megatron/DeepSpeed 调度 |
 | Vidur | token、sequence、communication 分类 profiling；请求调度与执行预测分层 | `workload_shape`、分阶段 kernel profile、固定变长 batch | 新增 `serve` 仅独立实例的 FCFS 固定成批；没有 Vidur 式连续 batching |
 

@@ -2,7 +2,37 @@
 from __future__ import annotations
 
 from functools import lru_cache
-from math import ceil, lcm, log2
+from math import ceil, gcd, log2
+
+
+def _floor_moments(n, a, m, b=0):
+    """Return sums of q, i*q and q² for q=floor((a*i+b)/m), 0 <= i < n.
+
+    Strip the integral linear part, then transpose the remaining lattice
+    under the line. Each recursive call is one Euclidean algorithm step.
+    """
+    slope, a = divmod(a, m)
+    offset, b = divmod(b, m)
+    first = n * (n - 1) // 2
+    second = first * (2 * n - 1) // 3
+    height = (a * (n - 1) + b) // m
+    total = weighted = squares = 0
+    if height:
+        # For level j+1, the first contributing i is ceil(((j+1)*m-b)/a).
+        cuts, indexed, squared = _floor_moments(height, m, a, m - b + a - 1)
+        total = n * height - cuts
+        weighted = first * height - (squared - cuts) // 2
+        squares = n * height**2 - 2 * indexed - cuts
+    return (total + slope * first + offset * n,
+            weighted + slope * second + offset * first,
+            squares + 2 * slope * weighted + 2 * offset * total
+            + slope**2 * second + 2 * slope * offset * first + offset**2 * n)
+
+
+def _pairs(length, stride):
+    """Ordered pairs in equal-stride lanes of a contiguous interval."""
+    whole, extra = divmod(length, stride)
+    return whole * (stride * (whole - 1) + 2 * extra)
 
 
 @lru_cache(maxsize=4096)
@@ -13,24 +43,37 @@ def local_peer_fraction(size, stride, su, cards):
     span = size * stride
     if su % span == 0:
         return 1.
-    period = lcm(su, span)
-    def same_pairs(length):
-        same = 0
-        for start in range(0, length, span):
-            pos = start
-            while pos < start + span:
-                end = min(start+span, (pos//su+1)*su)
-                whole, extra = divmod(end-pos, stride)
-                same += stride*whole*(whole-1) + 2*extra*whole
-                pos = end
-        return same
-    cycles, tail = divmod(cards, period)
-    same = cycles*same_pairs(period) if cycles else 0
-    return (same+same_pairs(tail)) / (cards*(size-1))
+    # Each interval between SU/group boundaries contains exactly the local
+    # peer pairs that share a lane modulo stride. Within one LCM period,
+    # each large-block boundary splits at most one small block. The offsets
+    # are a permutation of g, 2g, ..., small-g. Sum their pair counts
+    # algebraically rather than enumerating ranks, spans or the LCM period.
+    small, large = sorted((su, span))
+    g = gcd(small, large)
+    cycles, tail = divmod(cards, (small // g) * large)
+    same = 0
+    if cycles:
+        count = small // g
+        total, weighted, squares = _floor_moments(count, g, stride)
+        # pairs(i*g) = 2*i*g*q - stride*(q²+q), q=floor(i*g/stride).
+        halves = 2 * g * weighted - stride * (squares + total)
+        unsplit = large // g - (count - 1)
+        same = cycles * (unsplit * _pairs(small, stride) + 2 * halves)
+    if tail:
+        # Legacy reserve-card studies can end inside an SU. Only inspect
+        # large-block cuts in the remainder, fewer than min(small/g, cards/large)
+        # up to rounding, hence at most sqrt(cards). Complete layouts skip it.
+        whole, last = divmod(tail, small)
+        same += whole * _pairs(small, stride) + _pairs(last, stride)
+        for cut in range(large, tail, large):
+            left = cut % small
+            right = min(tail - cut, small - left)
+            same += _pairs(left, stride) + _pairs(right, stride) - _pairs(left + right, stride)
+    return same / (cards * (size - 1))
 
 
 def healthy(model, inv, hw, assumptions, schedule, work, *, cards, su, rtt_us, ep, fsdp,
-            mapping, ddr=False, hbm_limit=None):
+            mapping, ddr=False, hbm_limit=None, aggregate_only=False, describe_templates=False, probes=None):
     """Useful model FLOPs, roofline operators, collective service and simultaneous reserved buffers."""
     layers, h = model.layers, model.hidden
     cp = work['cp']
@@ -66,13 +109,14 @@ def healthy(model, inv, hw, assumptions, schedule, work, *, cards, su, rtt_us, e
     flops_rate = hw.fp8_flops*assumptions.compute_efficiency
     hbm_rate = hw.hbm_Bps*assumptions.hbm_efficiency
     # Full layer activation checkpointing adds one forward replay. Only useful F+B enters MFU.
-    operator = {
-        'dense_and_shared': max(8*(act-active_expert)*local/flops_rate,
-                                (4*dense + 8*layers*local*h)/hbm_rate),
-        'causal_attention': max(16*h*layers*pairs/flops_rate, 4*layers*(kv+local*h*4)/hbm_rate),
-        'routed_experts': max(8*active_expert*local/flops_rate,
-                              (4*routed/ep + 16*layers*local*model.top_k*(h+model.intermediate))/hbm_rate),
-        'adam': max(15*owned/(flops_rate*assumptions.fp32_to_fp8_peak), 28*owned/hbm_rate)}
+    demands = {
+        'dense_and_shared': (8*(act-active_expert)*local, 4*dense + 8*layers*local*h),
+        'causal_attention': (16*h*layers*pairs, 4*layers*(kv+local*h*4)),
+        'routed_experts': (8*active_expert*local, 4*routed/ep + 16*layers*local*model.top_k*(h+model.intermediate)),
+        'adam': (15*owned, 28*owned)}
+    compute_s = {name: flops/(flops_rate*(assumptions.fp32_to_fp8_peak if name == 'adam' else 1))
+                 for name, (flops, _) in demands.items()}
+    operator = {name: max(compute_s[name], size/hbm_rate) for name, (_, size) in demands.items()}
     useful_flops = 6*act*valid + 12*h*layers*work['useful_pairs']/cards
     gradient_bytes = 2*owned
     ep_stride = 1 if mapping == 'contiguous_ep' else expert_degree
@@ -87,6 +131,9 @@ def healthy(model, inv, hw, assumptions, schedule, work, *, cards, su, rtt_us, e
         latency = (rtt_us if inside == 1 else max(rtt_us, assumptions.so_rtt_us))*0.5e-6
         traffic[name] = dict(su_bytes=amount*inside, so_bytes=amount*(1-inside),
                              startup_s=calls*phases*rounds*latency)
+        if describe_templates or probes is not None:
+            traffic[name].update(group=group, stride=stride, local_peer_fraction=inside,
+                                 calls=calls, phases=phases, rounds=rounds)
 
     # Forward + forward replay + backward need KV. Backward also returns dKV.
     collective('cp_kv_and_dkv', cp, 1, kv/tile, 4*layers*tile)
@@ -98,6 +145,24 @@ def healthy(model, inv, hw, assumptions, schedule, work, *, cards, su, rtt_us, e
         collective('fsdp_rs_'+family, group, stride, 2*params/layers, layers)
     collective('dp_gradient_ar', cards//fsdp, fsdp, gradient_bytes, 1, phases=2)
     host_time = 24*owned/assumptions.ddr_Bps_per_card if ddr else 0.
+    su_total = sum(t['su_bytes'] for t in traffic.values())
+    so_total = sum(t['so_bytes'] for t in traffic.values())
+    if aggregate_only:
+        hbm_bytes = sum(size for _, size in demands.values())
+        bounds = dict(compute=sum(compute_s.values()), hbm=hbm_bytes/hbm_rate,
+                      su=su_total/(hw.su_Bps*assumptions.su_efficiency),
+                      so=so_total/(hw.so_Bps*assumptions.so_efficiency), ddr=host_time)
+        step = max(bounds.values())
+        return dict(result, status='feasible', resource_bounds_s=bounds, step_time_s=step,
+                    hbm_access_bytes=hbm_bytes, su_sent_bytes=su_total, so_sent_bytes=so_total,
+                    mfu=useful_flops/(hw.fp8_flops*step), training_flops_per_step=useful_flops*cards,
+                    executed_model_flops_per_step=(8*act*work['processed_tokens']+
+                                                   16*h*layers*work['processed_pairs'])), None
+    if describe_templates or probes is not None:
+        result['operator_work_per_rank'] = {
+            key: dict(flops=f, hbm_bytes=size) for key, (f, size) in demands.items()}
+    if probes is not None:
+        operator = probes.operators(result['operator_work_per_rank'], operator, flops_rate, hbm_rate)
     result.update(status='feasible', useful_flops_per_rank=useful_flops,
                   training_flops_per_step=useful_flops*cards, operator_service_s=operator,
                   executed_model_flops_per_step=(8*act*work['processed_tokens']+
@@ -107,8 +172,11 @@ def healthy(model, inv, hw, assumptions, schedule, work, *, cards, su, rtt_us, e
     def timing(so_fraction=1.):
         su_rate = hw.su_Bps * assumptions.su_efficiency
         so_rate = hw.so_Bps * assumptions.so_efficiency * so_fraction
-        services = {key: t['startup_s'] + t['su_bytes']/su_rate + t['so_bytes']/so_rate
-                    for key, t in traffic.items()}
+        if probes is not None:
+            services = probes.transfers(traffic, su_rate, so_rate, rtt_us, assumptions.so_rtt_us)
+        else:
+            services = {key: t['startup_s'] + t['su_bytes']/su_rate + t['so_bytes']/so_rate
+                        for key, t in traffic.items()}
         # For n equal chunks the two-stage pipeline hides (n-1)/n of the shorter service.
         qos = schedule.overlap_efficiency
         cp_hidden = qos*(1-1/tile)*min(services['cp_kv_and_dkv'], operator['causal_attention'])
@@ -135,8 +203,6 @@ def healthy(model, inv, hw, assumptions, schedule, work, *, cards, su, rtt_us, e
         traffic_by_axis[axis] = dict(su_bytes=sum(t['su_bytes'] for t in entries),
                                      so_bytes=sum(t['so_bytes'] for t in entries), service_s=service,
                                      exposed_s=service-result['overlap_s'].get(axis, 0.))
-    su_total = sum(t['su_bytes'] for t in traffic.values())
-    so_total = sum(t['so_bytes'] for t in traffic.values())
     result.update(traffic_by_axis=traffic_by_axis, su_sent_bytes=su_total, so_sent_bytes=so_total,
                   so_payload_fraction=so_total/(su_total+so_total) if su_total+so_total else None,
                   su_transfer_s=su_total/(hw.su_Bps*assumptions.su_efficiency),

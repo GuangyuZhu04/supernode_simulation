@@ -1,0 +1,23 @@
+{
+  "hardware_name": "synthetic-small-device-not-a-product",
+  "source": "Synthetic forward Output GEMM in skills/supernode-modeling/assets/packet-training.synthetic.yaml. All pipeline parameters are assumptions for arithmetic checks.",
+  "dtype": "bf16",
+  "matmul": {"m": 8, "n": 32, "k": 16},
+  "tile": {"m": 8, "n": 8, "k": 4},
+  "input_buffers": 2,
+  "epilogue_cycles_per_tile": 0,
+  "hardware": {
+    "clock_hz": 125000000,
+    "active_cores": 2,
+    "cube_ops_per_cycle": 4,
+    "mte2_bytes_per_cycle": 4,
+    "mte1_bytes_per_cycle": 8,
+    "fixpipe_bytes_per_cycle": 4,
+    "hbm_Bps": 1000000000,
+    "l2_Bps": 2000000000,
+    "l1_bytes": 1024,
+    "l0a_bytes": 256,
+    "l0b_bytes": 256,
+    "l0c_bytes": 256
+  }
+}

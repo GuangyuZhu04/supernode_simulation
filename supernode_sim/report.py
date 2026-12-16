@@ -381,6 +381,29 @@ def training_task_markdown(result: dict) -> list[str]:
     return lines
 
 
+def _tile_pipeline_markdown(config: dict, summary: dict) -> list[str]:
+    rows = []
+    matched = set(summary.get('matched_trace_ids', ()))
+    for traces in config.get('hardware', {}).get('kernel_traces', {}).values():
+        for trace in traces:
+            for op in trace['operations']:
+                if 'tile_pipeline' not in op.get('implementation', {}):
+                    continue
+                shape = '×'.join(str(op['matmul'][key]) for key in ('m', 'n', 'k'))
+                services = '、'.join(f"{d['resource']} {_number(d['service_s'] * 1e6)}"
+                                    for d in op.get('resource_demands', ()))
+                rows.append(f"| {_safe_cell(trace['id'])} | {_safe_cell(op['kernel'])} | "
+                            f"{'命中' if trace['id'] in matched else '未命中'} | {shape} | "
+                            f"{_number(op['memory_bytes'])} | {_number(op['dependency_floor_s'] * 1e6)} | {services} |")
+    if not rows:
+        return []
+    return ['', '## GEMM 分块流水', '',
+            '每行描述一次算子调用。命中表示编译时匹配了父事件。流水下界包含段间依赖和缓冲等待，'
+            '不含外层启动。各项资源需求可以重叠，不能相加。依赖下界主导时，算子耗时表将其保留在未细分服务中。', '',
+            '| Trace | 子算子 | 绑定 | M×N×K | HBM 读写 / B | 流水下界 / μs | 各资源需求 / μs |',
+            '|---|---|---|---|---:|---:|---|', *rows]
+
+
 def markdown_report(result: dict) -> str:
     if result.get('mode') == 'feedback':
         from .feedback_report import feedback_markdown
@@ -462,6 +485,7 @@ def markdown_report(result: dict) -> str:
                 '此处按事件计数；证据类型来自输入声明，不表示独立验证。仿真器预测与合成数据不计入硬件实测覆盖。']
         if config['workload']['scenario'] == 'training' and fidelity.get('distributed_muon') == 'not_implemented':
             lines += ['', '**Muon 训练限制：尚未实现分布式 Muon 正交化。当前训练步时间是本地更新与通信的代理模型，不能作为已验证的生产训练性能。**']
+        lines += _tile_pipeline_markdown(config, result.get('model_metadata', {}).get('operator_trace', {}))
         budget = result.get('model_metadata', {}).get('training_hbm')
         if budget:
             lines += ['', f"训练每卡 HBM 准入上限为 {_number(budget['usable_bytes_per_npu'] / 1e9)} GB"
@@ -584,6 +608,30 @@ def markdown_report(result: dict) -> str:
         for category, amount in result['estimate']['communication']['payload_by_semantic_bytes'].items():
             lines.append(f'| {category} | {_number(amount / 1e9)} |')
         lines += ['', '应用语义与 collective 分类是同一批 payload 的不同视图，不能相加。']
+        if config.get('hardware', {}).get('packet_simulation') is not None:
+            plan = result['estimate']['packet_plan']
+            budget = config['hardware']['packet_simulation']['max_packet_hops']
+            lines += ['', '### 包级通信', '', '`estimate` 给出的时长下界不含逐包排队时间。',
+                      f"计划发送 {plan['packet_count']:,} 个包，共 {plan['packet_hops']:,} 次逐跳传输，"
+                      f"本次上限为 {budget:,} 次。"]
+            packets = result.get('simulation', {}).get('packet_simulation')
+            if packets is not None:
+                lines += ['', f"共 {packets['packet_count']:,} 个包，累计经过 {packets['packet_hops']:,} 跳。"
+                          f"含包头的逐跳传输量为 {_number(packets['wire_bytes'])} byte。",
+                          f"各包逐跳排队时间合计 {_number(packets['queue_wait_s'])} s。"
+                          '多个包可同时等待，不能将该合计值加到端到端时延上。', '',
+                          f"`packet_hops.csv` 保留 {len(packets['hops']):,} 条逐跳记录，包序号和跳序号均从 0 开始。"]
+                if packets['trace_truncated']:
+                    lines.append('明细已按 `trace_limit` 截断，汇总值不受影响。')
+                links = packets.get('links', {})
+                if links:
+                    lines += ['', '以下按累计排队时间列出前五条有向链路。峰值包数包含正在发送的包。', '',
+                              '| 链路资源 | 包数 | 含包头字节 | 峰值包数 | 累计排队 / μs | 最长单包排队 / μs |',
+                              '|---|---:|---:|---:|---:|---:|']
+                    for key, link in sorted(links.items(), key=lambda x: (-x[1]['queue_wait_s'], x[0]))[:5]:
+                        lines.append(f"| {_safe_cell(key)} | {link['packet_hops']:,} | {_number(link['wire_bytes'])} | "
+                                     f"{link['peak_backlog_packets']:,} | {_number(link['queue_wait_s'] * 1e6)} | "
+                                     f"{_number(link['max_queue_wait_s'] * 1e6)} |")
         if result['requirements']['target_window_s'] is not None:
             lines += ['', f"按吞吐或训练步 SLO 得到的整任务时间窗口：{_number(result['requirements']['target_window_s'])} s。各资源平均速率必要下界见 resources.csv；还需满足局部依赖与争用约束。"]
         resource_times = result['estimate']['resource_time_lower_bounds_s']
@@ -817,6 +865,13 @@ def write_report(result: dict, directory: str | Path, *, full_detail: bool = Fal
              'optimistic_peak_bytes': result['estimate']['optimistic_schedule_memory_peak_bytes'].get(pool, 0),
              'simulated_peak_bytes': peaks.get(pool)}
             for pool in sorted(set(result['estimate']['resident_memory_bytes']) | set(result['estimate']['optimistic_schedule_memory_peak_bytes']) | set(peaks))))
+    packets = result.get('simulation', {}).get('packet_simulation')
+    if packets is not None:
+        _csv(directory / 'packet_hops.csv', [
+            'event_id', 'packet_index', 'hop_index', 'link', 'payload_bytes', 'wire_bytes',
+            'arrival_s', 'start_s', 'end_s', 'delivery_s', 'queue_wait_s'], packets['hops'])
+    else:
+        (directory / 'packet_hops.csv').unlink(missing_ok=True)
     if 'simulation' in result:
         event_count = _write_event_artifacts(directory, (row for row in trace if keep_event(row)))
         manifest = exported.get('artifact_export')

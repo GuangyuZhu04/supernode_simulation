@@ -12,7 +12,7 @@ from copy import deepcopy
 from typing import Any
 
 from .cache import BoundedCache
-from .config import GroupClosSpec, IOGroupSpec, validate_io_groups, validate_rail_topology
+from .config import GroupClosSpec, IOGroupSpec, PacketSimulationSpec, validate_io_groups, validate_rail_topology
 from .core import Allocation, Event, Graph, Resource
 from .routing import destination_hops, ecmp_path
 
@@ -30,6 +30,8 @@ class Topology:
         if models:
             self.hardware['collective_models'] = models
         hardware = self.hardware
+        packet = hardware.get('packet_simulation')
+        self.packet = PacketSimulationSpec.model_validate(packet) if packet is not None else None
         self.precision = dict(precision)
         self._collective_models = models
         self._guarded_collective_profiles = guarded_profiles
@@ -253,6 +255,8 @@ class Topology:
             self._build_all_endpoint_resources()
         graph.resources.update(self.resources)
         graph.memory_caps.update(self.memory_caps)
+        if self.packet is not None:
+            graph.metadata['packet_simulation'] = self.packet.model_dump()
         if training_hbm_fraction is not None:
             physical = self.memory_caps['npu0.hbm']
             usable = physical * training_hbm_fraction
@@ -554,6 +558,10 @@ class Topology:
             self._rail_endpoint(src)
             self._rail_endpoint(dst)
         route = self.path(src, dst, domain=domain) if size_bytes else ()
+        wire_bytes = size_bytes
+        if self.packet is not None and route:
+            packet_count = math.ceil(size_bytes / self.packet.payload_bytes)
+            wire_bytes += self.packet.header_bytes * packet_count
         work: dict[str, float] = defaultdict(float)
         for endpoint in dict.fromkeys((src, dst)):
             resource = self.memory_for(endpoint)
@@ -589,11 +597,11 @@ class Topology:
                            else domain if domain in ('SU', 'SO') else 'other')
             if domain == 'SU':
                 su_scopes.add(attribution)
-            work[edge["resource"]] += size_bytes
+            work[edge["resource"]] += wire_bytes
             resource_domains[edge['resource']] = attribution
-            physical[edge["domain"]] += size_bytes
+            physical[edge["domain"]] += wire_bytes
             if edge["shared_resource"]:
-                work[edge["shared_resource"]] += size_bytes
+                work[edge["shared_resource"]] += wire_bytes
                 previous = resource_domains.get(edge['shared_resource'], attribution)
                 resource_domains[edge['shared_resource']] = attribution if previous == attribution else 'other'
             latency += edge["latency_s"]
@@ -657,6 +665,11 @@ class Topology:
                           "physical_bytes": sum(physical.values()), "physical_bytes_by_domain": dict(physical)}
         if self.io_groups:
             event_metadata['io_group_charges'] = io_charges
+        if self.packet is not None and route:
+            event_metadata['packet_count'] = packet_count
+            event_metadata['packet_route'] = [
+                {key: self.links[eid][key] for key in ('id', 'resource', 'shared_resource', 'latency_s')}
+                for eid in route]
         return Event(id, deps=tuple(deps), work=dict(work), startup_s=latency, metadata=event_metadata)
 
     def collective(self, graph: Graph, prefix: str, kind: str, ranks: list[str], size_bytes: float,

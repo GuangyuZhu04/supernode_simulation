@@ -160,13 +160,18 @@ def _effective_hardware(hardware):
     # decomposition can change local service/contending work, so guard it.
     if hardware.get('kernel_traces'):
         result['kernel_traces'] = hardware['kernel_traces']
+    packet = hardware.get('packet_simulation')
+    if packet is not None:
+        # Retention and work limits do not change a completed call's timing.
+        result['packet_simulation'] = {'payload_bytes': packet['payload_bytes'],
+                                       'header_bytes': packet.get('header_bytes', 0)}
     schedules = {key: points for key, points in hardware.get('bandwidth_schedules', {}).items() if points}
     if schedules:
         result['bandwidth_schedules'] = schedules
     handled = set(result) | {"mesh_width", "leaf_size", "explicit_links", "remote", "ssd", "kernel_traces", "bandwidth_schedules"}
     if hardware.get('calibration_context'):
         result['calibration_context'] = hardware['calibration_context']
-    ignored = {"collective_profiles", "collective_models", "calibration_context", "source", "description", "notes", "metadata"}
+    ignored = {"collective_profiles", "collective_models", "calibration_context", "source", "description", "notes", "metadata", "packet_simulation"}
     result["additional_hardware_controls"] = {key: value for key, value in hardware.items() if key not in handled | ignored}
     return result
 
