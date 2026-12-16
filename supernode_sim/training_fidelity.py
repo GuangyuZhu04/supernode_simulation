@@ -11,11 +11,14 @@ from pydantic import Field, model_validator
 from .case_studies.weak_scaling.inputs import Assumptions, Bucket, Count, Hardware, Model, Schedule
 from .case_studies.weak_scaling.performance import healthy
 from .config import Source, Spec, read_data
+from .fidelity_compute import ComputeSpec, compute_probe
+from .fidelity_network import NetworkSpec, network_probe
 
 
 LEVELS = {
     'L0': '整步计算、HBM、SU、SO 独占服务下界，忽略启动并允许完全重叠',
     'L1': '代表卡算子与集合通信依赖图，计入启动、分块重叠和预取',
+    'L2': '代表 GEMM 分块流水与逐包多跳传输，按算子工作量和轮次数量推算',
 }
 
 
@@ -32,6 +35,8 @@ class FidelityStudy(Spec):
     schedule: Schedule
     assumptions: Assumptions
     source: Source
+    compute: ComputeSpec = Field(default_factory=ComputeSpec)
+    network: NetworkSpec = Field(default_factory=NetworkSpec)
 
     @model_validator(mode='after')
     def layout(self):
@@ -46,6 +51,65 @@ class FidelityStudy(Spec):
                 n % self.su_size or n % self.fsdp or n % cp for n in self.cards):
             raise ValueError('cards must be distinct exact multiples of su_size, fsdp and CP')
         return self
+
+
+class _Probes:
+    """Replace services before applying the same overlap schedule as L1."""
+
+    def __init__(self, study, model, level):
+        self.study, self.model, self.level = study, model, level
+        self.kernels, self.paths = {}, {}
+
+    def operators(self, work, baseline, peak, bandwidth):
+        # Rate proxies for projection GEMMs, QK panels, and one expert. The
+        # number of identical launches is implicit in each family's FLOPs.
+        model, local = self.model, self.study.local_sequence_length
+        panels = min(local, self.study.schedule.attention_tiles)
+        tokens_per_expert = (local*model.top_k + model.experts-1)//model.experts
+        shapes = {
+            'dense_and_shared': (local, model.hidden, model.hidden),
+            'causal_attention': ((local+panels-1)//panels, self.study.sequence_length, model.head_dim),
+            'routed_experts': (tokens_per_expert, model.intermediate, model.hidden),
+        }
+        services = dict(baseline)
+        for key, (m, n, k) in shapes.items():
+            probe = compute_probe(self.study.compute, level=self.level, m=m, n=n, k=k,
+                                  peak_flops=peak, hbm_Bps=bandwidth)
+            scale = work[key]['flops']/probe['logical_flops']
+            probe['equivalent_calls'] = scale
+            self.kernels[key] = probe
+            # Keep the original non-GEMM streaming requirement as a floor.
+            # Do not add another whole GEMM or count L2 reads as HBM.
+            work[key]['baseline_hbm_bytes'] = work[key]['hbm_bytes']
+            work[key]['hbm_bytes'] = max(probe['hbm_bytes']*scale, work[key]['hbm_bytes'])
+            services[key] = max(probe['service_s']*scale, work[key]['hbm_bytes']/bandwidth)
+        return services
+
+    def transfers(self, traffic, su_rate, so_rate, su_rtt_us, so_rtt_us):
+        services = {}
+        for key, t in traffic.items():
+            rounds = t['calls']*t['phases']*t['rounds']
+            # Startup is the longest applicable path once per logical round.
+            # Serialize the two domain payloads, subtracting propagation that
+            # the common collective startup has already charged.
+            services[key] = t['startup_s']
+            for domain, rate, rtt in [('SU', su_rate, su_rtt_us), ('SO', so_rate, so_rtt_us)]:
+                amount = t[domain.lower()+'_bytes']
+                if not amount:
+                    continue
+                latency = rtt*0.5e-6
+                probe = network_probe(self.study.network, level=self.level, domain=domain,
+                                      payload_bytes=amount/rounds, bandwidth_Bps=rate,
+                                      latency_s=latency, peers=t['group']-1)
+                probe.update(rounds=rounds, payload_bytes=amount/rounds, latency_s=latency)
+                self.paths[key+'.'+domain] = probe
+                services[key] += (probe['service_s']-latency)*rounds
+        return services
+
+    def diagnostics(self):
+        return dict(compute_probes=self.kernels, network_probes=self.paths,
+                    projected_packets=sum(t['packet_count']*t['rounds'] for t in self.paths.values()),
+                    projected_wire_bytes=sum(t['wire_bytes']*t['rounds'] for t in self.paths.values()))
 
 
 def phase_graph(perf):
@@ -94,20 +158,27 @@ def run_case(study: FidelityStudy, name: str, cards: int, level: str) -> dict:
     bucket = Bucket(name='fixed', sequence_length=study.sequence_length)
     work = bucket.workload(study.local_sequence_length, cards)
     rates = study.assumptions.model_copy(update=hw.calibrated_efficiencies)
+    probes = _Probes(study, model, int(level[1:])) if level not in ('L0', 'L1') else None
     perf, _ = healthy(model, inv, hw, rates, study.schedule, work, cards=cards, su=study.su_size,
                       rtt_us=hw.su_rtt_us[study.su_size], ep=study.ep, fsdp=study.fsdp,
-                      mapping=study.mapping, aggregate_only=level == 'L0', describe_templates=level != 'L0')
+                      mapping=study.mapping, aggregate_only=level == 'L0', describe_templates=level != 'L0',
+                      probes=probes)
     if perf['status'] == 'feasible':
         if level != 'L0':
             perf['phase_graph'] = phase_graph(perf)
             perf['hbm_access_bytes'] = sum(d['hbm_bytes'] for d in perf['operator_work_per_rank'].values())
+        if probes is not None:
+            perf.update(probes.diagnostics())
         perf['tokens_per_s'] = work['effective_tokens']/perf['step_time_s']
+    samples = [*perf.get('compute_probes', {}).values(), *perf.get('network_probes', {}).values()]
+    counters = {key: sum(p.get(key, 0) for p in samples) for key in
+                ('sampled_tiles', 'sampled_packets', 'sampled_events', 'sampled_flits',
+                 'sampled_accesses', 'sampled_instructions')}
     return dict(model=name, cards=cards, level=level, inventory=inv, workload=work,
                 outer_dp=cards//study.fsdp, su_count=cards//study.su_size,
                 expansion=dict(rank_templates=1, layer_templates=min(model.layers, 3),
                                phase_nodes=len(perf.get('phase_graph', {})),
-                               sampled_tiles=0, sampled_packets=0, sampled_events=0,
-                               sampled_accesses=0, sampled_instructions=0),
+                               **counters),
                 **perf)
 
 
@@ -142,6 +213,7 @@ def write_fidelity_report(result, output):
     fields = ['model', 'cards', 'level', 'status', 'reason', 'total_params', 'active_params', 'global_batch_size',
               'step_time_s', 'tokens_per_s', 'mfu', 'hbm_peak_bytes', 'hbm_access_bytes',
               'compute_service_s', 'comm_service_s', 'comm_exposed_s', 'su_sent_bytes', 'so_sent_bytes',
+              'projected_packets', 'projected_wire_bytes',
               *result['cases'][0]['expansion']]
     with (directory / 'cases.csv').open('w', encoding='utf-8-sig', newline='') as file:
         writer = csv.DictWriter(file, fieldnames=fields, extrasaction='ignore')
@@ -162,6 +234,18 @@ def write_fidelity_report(result, output):
             lines.append(f"| {c['model']} | {c['cards']:,} | {c['level']} | {1e3*c['compute_service_s']:.3f} | "
                          f"{1e3*c['comm_service_s']:.3f} | {1e3*c['comm_exposed_s']:.3f} | "
                          f"{c['su_sent_bytes']/1e9:.2f} | {c['so_sent_bytes']/1e9:.2f} |")
+    sampled = [c for c in scheduled if 'compute_probes' in c]
+    if sampled:
+        lines += ['', '## 实际采样与全步推算', '',
+                  '按代表矩阵的单位 FLOP 服务时间和每轮平均消息推算。每卡包数及含头逐跳字节是整步推算值，'
+                  '队列及控制计数只覆盖样本。完整明细见 result.json 的 compute_probes 和 network_probes。',
+                  '', '| 模型 | 卡数 | 级别 | 采样 tile | 采样包 | 网络采样事件 | 推算包数/卡 | 逐跳 GB/卡 |',
+                  '|---|---:|---|---:|---:|---:|---:|---:|']
+        for c in sampled:
+            e = c['expansion']
+            lines.append(f"| {c['model']} | {c['cards']:,} | {c['level']} | {e['sampled_tiles']} | "
+                         f"{e['sampled_packets']} | {e['sampled_events']} | {c['projected_packets']:,} | "
+                         f"{c['projected_wire_bytes']/1e9:.2f} |")
     path = directory / 'report.md'
     path.write_text('\n'.join(lines)+'\n', encoding='utf-8')
     return path

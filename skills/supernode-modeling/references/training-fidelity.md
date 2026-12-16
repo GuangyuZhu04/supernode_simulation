@@ -16,6 +16,19 @@ python -m supernode_sim training-fidelity examples/training_fidelity.yaml --leve
 - **L0** 取整步计算、HBM、SU 和 SO 的服务时间最大值。计算含重算和 Adam，MFU 分子只计有效前反向。忽略启动与依赖，用于筛除明显不可行的目标。输出是给定假设下的乐观估算。
 - **L1** 复用弱扩展健康步的算子与通信公式。每卡有稠密及共享参数、因果 Attention、路由专家、Adam 四类工作。七类集合通信按组大小、步幅和域内比例计费，启动轮数为组大小以 2 为底的对数向上取整。分块重叠按 `overlap_efficiency` 折算，预取只能占用 CP/EP 尚未使用的计算窗口。梯度分片与外层归约完成后执行 Adam。检查 `phase_graph` 的等价阶段依赖和 `traffic_by_axis` 的暴露时间。各阶段合并了重复层，不代表某一层的物理时间线。
 
+## L2 分块与分包
+
+`--levels L0 L1 L2` 用相同工作量对照。可在清单顶层提供 `compute` 和 `network`，默认值在输出 `config` 中展开。示例参数均为假设。
+
+```yaml
+compute: {tile_m: 128, tile_n: 128, tile_k: 64, input_buffers: 2, active_cores: 32}
+network: {payload_bytes: 4096, header_bytes: 64, su_hops: 2, so_hops: 4, sample_packets: 32}
+```
+
+- 稠密/共享、因果注意力、路由专家分别取本地投影、QK 面板、平均分派向上取整的专家 GEMM 作为速率样本。FP8 分块、FP32 累加。每个形状只回放一个忙核和至多两个 K 片，用稳态间隔、输出波数和补齐量推算整矩阵。按算子族 FLOPs 换算等效调用数，保留原有 HBM 流量下界。Adam 保留独立 FP32 模型。检查 `compute_probes`，不要把等效调用数解释为实际 kernel 数。
+- 将每类集合通信按逻辑轮次分摊为 SU、SO 两种平均消息，逐跳存储转发。每条路径最多采样 `sample_packets` 包（含真实尾包）。首包填充和整步重复轮次通过算术计算，路径启动只计一次。各域按有效带宽串行计费，使用已扣除协议损耗的带宽时避免重复计头。检查 `network_probes` 及每卡 `projected_packets` 和 `projected_wire_bytes`。不存在跨消息逐包时间线或全网队列重放。
+- 用 [完整 GEMM 小图](tile-pipeline.md) 和 [逐包小图](packet-simulation.md) 核对局部机制。多形状与长尾、异构节点、跨算子缓存状态和通信抢占 HBM 的精度需要实测验证。机时与逐包数据量分开报告。
+
 ## 检查主机开销
 
 ```powershell

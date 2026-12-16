@@ -1,0 +1,55 @@
+"""Closed-form scaling, physical work and bounded micromodel checks."""
+import json
+
+import pytest
+
+from supernode_sim.fidelity_compute import ComputeSpec, compute_probe
+from supernode_sim.tile_pipeline import simulate_tile_pipeline
+
+
+def probe(level, m=256, n=512, k=256, **settings):
+    return compute_probe(ComputeSpec(**settings), level=level, m=m, n=n, k=k,
+                         peak_flops=6.5e14, hbm_Bps=3.2e12)
+
+
+@pytest.mark.parametrize('buffers', [1, 2])
+@pytest.mark.parametrize('load_rate', [8, 256])
+def test_compressed_k_replay_matches_uniform_waves_including_final_partial_k(buffers, load_rate):
+    spec = ComputeSpec(input_buffers=buffers, active_cores=4, mte2_bytes_per_cycle=load_rate)
+    shape = dict(m=256, n=512, k=1103)
+    hardware = spec.model_dump(include={
+        'clock_hz', 'active_cores', 'mte2_bytes_per_cycle', 'mte1_bytes_per_cycle',
+        'fixpipe_bytes_per_cycle', 'l1_bytes', 'l0a_bytes', 'l0b_bytes', 'l0c_bytes', 'l2_Bps'})
+    hardware.update(hbm_Bps=3.2e12, cube_ops_per_cycle=6.5e14 / spec.clock_hz / spec.active_cores)
+    exact = simulate_tile_pipeline(dict(
+        matmul=shape, tile=dict(m=128, n=128, k=64), hardware_name='test',
+        hardware=hardware, source='test', dtype='fp8', input_buffers=buffers))
+    replay = compute_probe(spec, level=2, **shape, peak_flops=6.5e14, hbm_Bps=3.2e12)
+    assert replay['waves'] == 2
+    assert replay['pipeline_k_slices'] == 2
+    assert replay['wave_cycles'] * 2 == exact['pipeline_cycles']
+    assert replay['hbm_bytes'] == exact['accounting']['hbm_bytes']
+
+
+def test_l2_preserves_padding_and_capacity_guard():
+    result = probe(2, 129, 33, 65)
+    assert result['logical_flops'] == 2 * 129 * 33 * 65
+    assert result['executed_flops'] == 2 * 2 * 2 * 128 * 128 * 64
+    assert result['hbm_bytes'] == (129 + 2 * 33) * 65 + 129 * 33
+    with pytest.raises(ValueError, match='l0c_bytes'):
+        probe(2, l0c_bytes=100)
+    with pytest.raises(ValueError, match='positive integers'):
+        probe(2, True)
+    with pytest.raises(ValueError, match='finite'):
+        compute_probe(ComputeSpec(), level=2, m=1, n=1, k=1, peak_flops=float('nan'), hbm_Bps=10)
+
+
+@pytest.mark.parametrize('level', [2])
+def test_work_bounds_do_not_grow_with_any_shape_axis(level):
+    base = probe(level, 4096, 2048, 2048)
+    large = probe(level, 2 ** 28, 2 ** 27, 2 ** 26)
+    for key in ('sampled_accesses', 'sampled_tiles', 'pipeline_k_slices', 'sampled_instructions'):
+        assert large[key] == base[key]
+    assert large['service_s'] >= large['executed_flops'] / 6.5e14
+    assert large['service_s'] >= large['hbm_bytes'] / 3.2e12
+    assert json.loads(json.dumps(large, allow_nan=False)) == large

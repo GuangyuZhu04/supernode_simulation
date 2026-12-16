@@ -85,3 +85,39 @@ def test_disabling_overlap_exposes_all_communication():
     for c in run_training_fidelity(data, ['L1'])['cases']:
         assert c['comm_exposed_s'] == c['comm_service_s']
         assert not any(c['overlap_s'].values())
+
+
+def test_packet_and_tile_windows_conserve_work_with_bounded_expansion():
+    result = run_training_fidelity(EXAMPLE, list(LEVELS)[2:])
+    budget = result['config']['network']
+    for c in result['cases']:
+        assert len(c['compute_probes']) == 3
+        for name, probe in c['compute_probes'].items():
+            work = c['operator_work_per_rank'][name]
+            assert probe['logical_flops']*probe['equivalent_calls'] == pytest.approx(work['flops'])
+            assert probe['pipeline_k_slices'] <= 2
+            assert c['operator_service_s'][name] >= probe['service_s']*probe['equivalent_calls']
+        paths = c['network_probes'].values()
+        assert len(paths) <= 14
+        assert c['expansion']['sampled_packets'] <= len(paths)*budget['sample_packets']
+        assert c['expansion']['sampled_events'] <= len(paths)*budget['max_sample_events']
+        assert c['projected_packets'] > c['expansion']['sampled_packets']
+        for domain in ('SU', 'SO'):
+            payload = sum(p['payload_bytes']*p['rounds'] for p in paths if p['domain'] == domain)
+            assert payload == pytest.approx(c[domain.lower()+'_sent_bytes'])
+        assert c['projected_wire_bytes'] >= c['su_sent_bytes'] + c['so_sent_bytes']
+
+
+def test_projection_changes_timing_without_repricing_startup_or_payload():
+    data = read_data(EXAMPLE)
+    base = run_training_fidelity(data, ['L1'])['cases'][0]
+    data['network'] = dict(su_hops=1, so_hops=1, header_bytes=0)
+    direct = run_training_fidelity(data, ['L2'])['cases'][0]
+    assert direct['comm_service_s'] == pytest.approx(base['comm_service_s'])
+    data['network']['header_bytes'] = 128
+    data['compute'] = dict(input_buffers=1)
+    slower = run_training_fidelity(data, ['L2'])['cases'][0]
+    assert slower['comm_service_s'] > direct['comm_service_s']
+    assert slower['compute_service_s'] > direct['compute_service_s']
+    assert slower['comm_by_collective'] == direct['comm_by_collective']
+    assert slower['step_time_s'] > direct['step_time_s']

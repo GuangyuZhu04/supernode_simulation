@@ -73,7 +73,7 @@ def local_peer_fraction(size, stride, su, cards):
 
 
 def healthy(model, inv, hw, assumptions, schedule, work, *, cards, su, rtt_us, ep, fsdp,
-            mapping, ddr=False, hbm_limit=None, aggregate_only=False, describe_templates=False):
+            mapping, ddr=False, hbm_limit=None, aggregate_only=False, describe_templates=False, probes=None):
     """Useful model FLOPs, roofline operators, collective service and simultaneous reserved buffers."""
     layers, h = model.layers, model.hidden
     cp = work['cp']
@@ -131,7 +131,7 @@ def healthy(model, inv, hw, assumptions, schedule, work, *, cards, su, rtt_us, e
         latency = (rtt_us if inside == 1 else max(rtt_us, assumptions.so_rtt_us))*0.5e-6
         traffic[name] = dict(su_bytes=amount*inside, so_bytes=amount*(1-inside),
                              startup_s=calls*phases*rounds*latency)
-        if describe_templates:
+        if describe_templates or probes is not None:
             traffic[name].update(group=group, stride=stride, local_peer_fraction=inside,
                                  calls=calls, phases=phases, rounds=rounds)
 
@@ -158,9 +158,11 @@ def healthy(model, inv, hw, assumptions, schedule, work, *, cards, su, rtt_us, e
                     mfu=useful_flops/(hw.fp8_flops*step), training_flops_per_step=useful_flops*cards,
                     executed_model_flops_per_step=(8*act*work['processed_tokens']+
                                                    16*h*layers*work['processed_pairs'])), None
-    if describe_templates:
+    if describe_templates or probes is not None:
         result['operator_work_per_rank'] = {
             key: dict(flops=f, hbm_bytes=size) for key, (f, size) in demands.items()}
+    if probes is not None:
+        operator = probes.operators(result['operator_work_per_rank'], operator, flops_rate, hbm_rate)
     result.update(status='feasible', useful_flops_per_rank=useful_flops,
                   training_flops_per_step=useful_flops*cards, operator_service_s=operator,
                   executed_model_flops_per_step=(8*act*work['processed_tokens']+
@@ -170,8 +172,11 @@ def healthy(model, inv, hw, assumptions, schedule, work, *, cards, su, rtt_us, e
     def timing(so_fraction=1.):
         su_rate = hw.su_Bps * assumptions.su_efficiency
         so_rate = hw.so_Bps * assumptions.so_efficiency * so_fraction
-        services = {key: t['startup_s'] + t['su_bytes']/su_rate + t['so_bytes']/so_rate
-                    for key, t in traffic.items()}
+        if probes is not None:
+            services = probes.transfers(traffic, su_rate, so_rate, rtt_us, assumptions.so_rtt_us)
+        else:
+            services = {key: t['startup_s'] + t['su_bytes']/su_rate + t['so_bytes']/so_rate
+                        for key, t in traffic.items()}
         # For n equal chunks the two-stage pipeline hides (n-1)/n of the shorter service.
         qos = schedule.overlap_efficiency
         cp_hidden = qos*(1-1/tile)*min(services['cp_kv_and_dkv'], operator['causal_attention'])
