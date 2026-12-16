@@ -452,6 +452,8 @@ MoE dispatch/combine 分别使用 `precision.moe_dispatch/moe_combine` 及 metad
 
 默认模式的事件同时占用多个资源，kernel 计算和访存服务时间采用 roofline 最大项。仅共享单链路的不同大小流会先获得相同 byte/s。
 
+对于规则 MoE 大规模训练，[`training-fidelity`](../skills/supernode-modeling/references/training-fidelity.md) 在创建逐卡事件图之前选择独立的规模推算路径。它将输入、输出和中间层折叠为不超过三个模板。完整组内的同域对数使用周期分解与欧几里得整数求和。在固定样本预算下，L0–L4 均无需为每张卡、每个专家或每个数据包分配对象。L2–L4 的代表矩阵和消息服务时间进入与 L1 相同的分块及预取模型，`phase_graph` 展示等效阶段依赖。L4 的向量发射、HBM、跨 Die 和信用流控是机制近似。原生引擎与分级路径的明细粒度不同，规模推算仅适用于给定的均衡假设。
+
 启用 [`hardware.packet_simulation`](../skills/supernode-modeling/references/packet-simulation.md) 后，`Topology.transfer` 按每条消息的包数计入逐跳包头，并保留端点有效字节。`PacketNetwork` 按物理有向链路管理 FIFO，在 `engine.simulate` 同一时钟上将每条链路的队首提交给共享资源求解器。每跳发完后经历传播延迟，再排下一跳。原传输从准入到最后交付一直占用缓冲和槽位。逐跳明细独立于父事件时间线，`estimate.packet_plan` 预估次数，`simulation.packet_simulation` 汇总实际排队和发送量。
 
 计算侧可在编译前用 [`simulate_tile_pipeline`](../skills/supernode-modeling/references/tile-pipeline.md) 回放指定 GEMM 的多核分块、搬运、Cube 依赖与片上循环槽。通过 `hardware.kernel_traces` 将各资源服务秒和流水耗时下界绑定到目标算子。核内按周期推算，核外调度按秒推进，保留与通信共享的 HBM 带宽。

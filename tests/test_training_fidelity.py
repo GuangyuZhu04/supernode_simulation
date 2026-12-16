@@ -141,7 +141,8 @@ def test_l3_local_mechanisms_feed_the_step_and_retain_logical_flops():
     data['models'].pop('20T')
 
     def case(**changes):
-        return run_training_fidelity({**data, **changes}, ['L3'])['cases'][0]
+        adjusted = {k: {**data[k], **values} for k, values in changes.items()}
+        return run_training_fidelity({**data, **adjusted}, ['L3'])['cases'][0]
 
     base = case()
     stats = base['sample_metrics']
@@ -156,3 +157,59 @@ def test_l3_local_mechanisms_feed_the_step_and_retain_logical_flops():
     no_feedback = case(network=dict(sample_packets=128, ecn_enabled=False, pfc_enabled=False))
     assert no_feedback['comm_service_s'] < base['comm_service_s']
     assert no_feedback['projected_wire_bytes'] == base['projected_wire_bytes']
+
+
+def test_l4_mixed_domains_and_die_pressure_reach_the_schedule():
+    data = read_data(EXAMPLE)
+    data['cards'] = [100000]
+    data['models'].pop('20T')
+    base = run_training_fidelity(data, ['L4'])['cases'][0]
+    for path in base['network_probes'].values():
+        assert path['control'] == ('flit_credit' if path['domain'] == 'SU' else 'finite_fifo_delayed_feedback')
+    s = base['sample_metrics']
+    assert s['credit_returns'] == base['expansion']['sampled_flits'] > 0
+    assert s['ecn_marks'] > 0
+    assert 0 < s['remote_fraction'] < 1
+    assert 0 < s['row_hit_fraction'] < 1
+    assert base['energy']['joules_per_token'] > 0
+    del data['energy']
+    data['compute']['inter_die_Bps'] = 1e9
+    data['compute']['max_outstanding'] = 1
+    data['network']['credit_flits'] = 1
+    slower = run_training_fidelity(data, ['L4'])['cases'][0]
+    assert 'energy' not in slower
+    assert slower['sample_metrics']['outstanding_wait_cycles'] > 0
+    assert slower['compute_service_s'] > base['compute_service_s']
+    assert slower['comm_service_s'] > base['comm_service_s']
+    assert slower['step_time_s'] > base['step_time_s']
+
+
+def test_template_and_replay_limits_are_independent_of_layer_and_rank_count():
+    data = read_data(EXAMPLE)
+    data['hardware']['hbm_bytes'] = 1e25
+    # Freeze message geometry where possible, and cap any changed DP tails.
+    data['cards'] = [100000, 200000, 10**12]
+    data['models'] = {'stress': {**data['models']['10T'], 'layers': 10**8}}
+    cases = run_training_fidelity(data)['cases']
+    for level in LEVELS:
+        rows = [c for c in cases if c['level'] == level]
+        assert all(c['status'] == 'feasible' for c in rows)
+        for key in ('layer_templates', 'rank_templates', 'phase_nodes', 'sampled_tiles',
+                    'sampled_accesses', 'sampled_instructions'):
+            assert len({c['expansion'][key] for c in rows}) == 1
+        for c in rows:
+            assert c['expansion']['sampled_packets'] <= 14*data['network']['sample_packets']
+            assert c['expansion']['sampled_events'] <= 14*65536
+
+
+def test_l4_stratifies_k_slices_instead_of_repeating_a_single_hbm_row():
+    data = read_data(EXAMPLE)
+    data['cards'] = [200000]
+    data['models'].pop('10T')
+    small = run_training_fidelity(data, ['L4'])['cases'][0]
+    data['compute']['sample_k_slices'] *= 2
+    larger = run_training_fidelity(data, ['L4'])['cases'][0]
+    probe = small['compute_probes']['routed_experts']
+    assert probe['controller']['sampled_banks'] == 16 * 16
+    assert small['step_time_s'] == pytest.approx(larger['step_time_s'], rel=0.01)
+    assert small['expansion']['sampled_accesses'] < larger['expansion']['sampled_accesses']

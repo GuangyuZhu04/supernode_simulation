@@ -1,6 +1,6 @@
 ---
 name: supernode-modeling
-description: Model supernode training and inference with supernode_sim and its editable dashboard. Use for SU/SO topology, packet-level communication and per-hop queues, hardware microarchitecture and GEMM tiling, operator traces, resource sizing, TTFT/TPOT (TPOP), latency-driven TP/SP/EP and minimum-SU searches, or calibration. Covers Ascend 950, Kimi K3, 10T MoE weak scaling, HSDP, pretraining fault recovery and Effective MFU, SFT, DPO, PPO/GRPO, megakernel, prefill/decode disaggregation, DSpark, CSA/HCA/KDA, quantization, checkpoint/offload and Adam/Muon.
+description: Model supernode training and inference with supernode_sim and its editable dashboard. Use for SU/SO topology, packet-level communication, PFC/ECN, Flit/Credit, chip microarchitecture, GEMM tiling, cache and bank conflicts, operator traces, resource sizing, TTFT/TPOT (TPOP), latency-driven TP/SP/EP and minimum-SU searches, or calibration. Covers L0–L4 training projections for 10T/20T MoE on 100k–200k cards, Ascend 950, Kimi K3, weak scaling, HSDP, pretraining fault recovery and Effective MFU, SFT, DPO, PPO/GRPO, megakernel, prefill/decode disaggregation, DSpark, CSA/HCA/KDA, quantization, checkpoint/offload and Adam/Muon.
 ---
 
 # 超节点资源与通信建模
@@ -66,7 +66,7 @@ python -m supernode_sim simulate examples/demo_inference.yaml -o outputs/demo-in
 
 ### 训练扩展与故障恢复
 
-对 10T/20T MoE、10 万/20 万卡的多精度训练仿真，优先用 [`training-fidelity` 分级推算](references/training-fidelity.md)。它按重复层和代表卡计费。需要逐卡轨迹时另选代表性小图，用原生引擎验证。
+对 10T/20T MoE、10 万/20 万卡的多级训练仿真，优先用 [`training-fidelity` 分级推算](references/training-fidelity.md)。L0 看资源下界，L1 看依赖与通信暴露，L2 看分块与分包，L3 看缓存、Bank 冲突与 PFC/ECN，L4 看微操作、HBM 行访问、跨 Die、Flit/Credit 和可选能耗。独立清单走 CLI，调用 `scripts/benchmark_training_fidelity.py` 验证主机开销。明确区分全步推算与局部采样，需要逐卡轨迹时另选代表性小图。
 
 | 研究问题 | 运行与交付 |
 | --- | --- |

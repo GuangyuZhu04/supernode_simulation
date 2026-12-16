@@ -7,6 +7,7 @@ requantization tile. None of these allocate the matrices or a per-core graph.
 from __future__ import annotations
 
 from collections import OrderedDict, defaultdict
+from heapq import heappop, heappush
 from math import ceil, isfinite, isqrt
 from typing import Annotated
 
@@ -54,10 +55,31 @@ class ComputeSpec(Spec):
     vector_ops_per_cycle: _Rate = 128
     vector_unroll: _Positive = 8
 
+    register_bytes: _Positive = 4096
+    vector_latency_cycles: _Positive = 4
+    vector_ii_cycles: _Positive = 1
+    issue_interval_cycles: _Positive = 1
+    max_outstanding: _Positive = 16
+    noc_Bps: _Rate = 10e12
+    dies: _Positive = 1
+    inter_die_Bps: _Rate | None = None
+    hbm_channels: _Positive = 16
+    banks_per_channel: _Positive = 16
+    row_bytes: _Positive = 2048
+    row_open_cycles: _Positive = 24
+    column_interval_cycles: _Positive = 2
+
     @model_validator(mode='after')
     def bounded_replay(self):
+        if self.dies > 1 and (not self.inter_die_Bps or self.active_cores % self.dies
+                              or self.hbm_channels % self.dies):
+            raise ValueError('Multiple dies require inter_die_Bps and evenly divisible cores and HBM channels')
+        if self.row_bytes % self.line_bytes:
+            raise ValueError('row_bytes must contain whole cache lines')
         if self.ub_bank_bytes % 4 or self.ub_stride_bytes % self.ub_bank_bytes:
             raise ValueError('UB needs whole FP32 words and ub_stride_bytes aligned to ub_bank_bytes')
+        if self.register_bytes < self.vector_lanes * self.ub_bank_bytes:
+            raise ValueError('register_bytes must fit one full vector')
         lines = _div(self.tile_m * self.tile_k, self.line_bytes) + _div(self.tile_n * self.tile_k, self.line_bytes)
         if self.sample_tiles * self.sample_k_slices * lines > 65536:
             raise ValueError('Sample exceeds 65536 cache accesses. Reduce sample_tiles or sample_k_slices.')
@@ -74,7 +96,7 @@ def _packed_lines(d, k, td, tk, line):
             + slices * _div(tail * tk, line) + _div(tail * final, line))
 
 
-def _memory(spec, m, n, k, rows, cols, slices):
+def _memory(spec, level, m, n, k, rows, cols, slices, hbm_Bps):
     """Sample a two-dimensional block of adjacent output tiles, in K-major order."""
     tm, tn, tk = spec.tile_m, spec.tile_n, spec.tile_k
     line = spec.line_bytes
@@ -85,10 +107,13 @@ def _memory(spec, m, n, k, rows, cols, slices):
     # Touch only referenced sets. No array sized by configured cache or model.
     sets = defaultdict(OrderedDict)
     accesses, misses = [0, 0], [0, 0]
+    channels, banks = {}, {}
+    row_hits = remote = 0
     a_pitch, b_pitch = _div(tm * tk, line), _div(tn * tk, line)
     b_base = rows * slices * a_pitch
 
-    def panel(operand, base, size):
+    def panel(operand, base, size, requester):
+        nonlocal row_hits, remote
         for addr in range(base, base + _div(size, line)):
             accesses[operand] += 1
             bucket = sets[addr % spec.l2_sets]
@@ -99,13 +124,29 @@ def _memory(spec, m, n, k, rows, cols, slices):
             if len(bucket) == spec.l2_ways:
                 bucket.popitem(last=False)
             bucket[addr] = None
+            if level == 4:
+                # Stripe lines across channels, then contiguous columns within an open row.
+                pos, channel = divmod(addr, spec.hbm_channels)
+                remote += channel % spec.dies != requester
+                row, bank = divmod(pos // (spec.row_bytes // line), spec.banks_per_channel)
+                key = (channel, bank)
+                previous, busy = banks.get(key, (None, 0))
+                row_hits += previous == row
+                busy += spec.column_interval_cycles + (0 if previous == row else spec.row_open_cycles)
+                banks[key] = row, busy
+                channels[channel] = channels.get(channel, 0) + 1
 
-    for s in range(ns):
+    # Stratify the sample across K. A short contiguous prefix may visit
+    # just one open row per channel, spuriously serializing all later rows.
+    for index in range(ns):
+        s = index * slices // ns
         kd = min(tk, k - s * tk)
         for i in range(nr):
             for j in range(nc):
-                panel(0, (i * slices + s) * a_pitch, min(tm, m - i * tm) * kd)
-                panel(1, b_base + (j * slices + s) * b_pitch, min(tn, n - j * tn) * kd)
+                # Output tiles and channels both use round-robin die placement.
+                requester = (i * cols + j) % spec.dies
+                panel(0, (i * slices + s) * a_pitch, min(tm, m - i * tm) * kd, requester)
+                panel(1, b_base + (j * slices + s) * b_pitch, min(tn, n - j * tn) * kd, requester)
 
     # Estimate A and B misses independently. Every unique panel must be read
     # once even if the sample sees more reuse than the full GEMM permits.
@@ -115,21 +156,49 @@ def _memory(spec, m, n, k, rows, cols, slices):
     cache = dict(sampled_tiles=nr * nc, sampled_k_slices=ns, sampled_accesses=sum(accesses),
                  sampled_misses=sum(misses), hit_fraction=1 - sum(misses) / sum(accesses),
                  compulsory_read_bytes=sum(cold) * line, projected_read_bytes=fills * line)
-    return cache
+    controller = None
+    if level == 4:
+        # Concurrent banks share the channel bus. The worse of bus demand and
+        # the longest bank service is an optimistic throughput bound, not an
+        # extra latency added after the HBM service.
+        bank_s = max(busy for _, busy in banks.values()) / spec.clock_hz
+        channel_s = max(channels.values()) * line * spec.hbm_channels / hbm_Bps
+        bridge_s = remote * line / spec.inter_die_Bps if remote else 0.
+        read_rate = min(hbm_Bps, sum(misses) * line / max(bank_s, channel_s, bridge_s))
+        controller = dict(row_hits=row_hits, row_opens=sum(misses) - row_hits,
+                          remote_fills=remote, remote_fraction=remote/sum(misses),
+                          bank_s=bank_s, channel_s=channel_s, inter_die_s=bridge_s,
+                          sampled_channels=len(channels), sampled_banks=len(banks),
+                          effective_read_Bps=read_rate)
+    return cache, controller
 
 
-def _epilogue(spec, elements):
+def _epilogue(spec, level, elements):
     """In-order VLD → requantize → VST bundles, with RAW and register reuse edges."""
     granule = spec.ub_bank_bytes
     width = spec.vector_lanes * granule  # FP32 inputs, FP8 output
     groups = _div(4 * elements, width)
     unroll = min(groups, spec.vector_unroll)
+    if level == 4:
+        unroll = min(unroll, spec.register_bytes // width)
     pipes = dict(load=0, convert=0, store=0)
-    conflicts = 0
+    inflight = []
+    scalar = blocked = conflicts = 0
     registers = [0] * unroll
 
     def issue(pipe, ready, occupancy, latency):
+        nonlocal scalar, blocked
         start = max(ready, pipes[pipe])
+        if level == 4:
+            start = max(scalar, start)
+            while inflight and inflight[0] <= start:
+                heappop(inflight)
+            if len(inflight) == spec.max_outstanding:
+                free = heappop(inflight)
+                blocked += free - start
+                start = free
+            heappush(inflight, start + latency)
+            scalar = start + spec.issue_interval_cycles
         pipes[pipe] = start + occupancy
         return start + latency
 
@@ -146,19 +215,21 @@ def _epilogue(spec, elements):
             registers[i] = issue('load', registers[i], cycles, cycles)
         for i in batch:
             service = ceil(counts[i] / spec.vector_ops_per_cycle)
-            registers[i] = issue('convert', registers[i], service, service)
+            ii = max(service, spec.vector_ii_cycles) if level == 4 else service
+            latency = service + spec.vector_latency_cycles - 1 if level == 4 else service
+            registers[i] = issue('convert', registers[i], ii, latency)
         for i in batch:
             cycles = _div(counts[i], spec.ub_banks * granule)
             registers[i] = issue('store', registers[i], cycles, cycles)
     return dict(cycles=max(registers), instructions=3 * groups, bank_conflict_cycles=conflicts,
-                effective_unroll=unroll, outstanding_wait_cycles=0)
+                effective_unroll=unroll, outstanding_wait_cycles=blocked)
 
 
 def compute_probe(spec: ComputeSpec, *, level: int, m: int, n: int, k: int,
                   peak_flops: float, hbm_Bps: float) -> dict:
     """Project one launch-free FP8 GEMM. Supply *effective* whole-chip rates."""
-    if type(level) is not int or level not in (2, 3):
-        raise ValueError('compute_probe supports levels 2 and 3')
+    if type(level) is not int or level not in (2, 3, 4):
+        raise ValueError('compute_probe supports levels 2, 3 and 4')
     if any(type(x) is not int or x <= 0 for x in (m, n, k)):
         raise ValueError('m, n, k must be positive integers')
     if any(type(rate) not in (float, int) or not isfinite(rate) or rate <= 0 for rate in (peak_flops, hbm_Bps)):
@@ -172,9 +243,12 @@ def compute_probe(spec: ComputeSpec, *, level: int, m: int, n: int, k: int,
     hbm_reads, read_rate, shared_rate = reads, hbm_Bps, spec.l2_Bps
     cache = controller = vector = None
     if level >= 3:
-        cache = _memory(spec, m, n, k, rows, cols, slices)
+        cache, controller = _memory(spec, level, m, n, k, rows, cols, slices, hbm_Bps)
         hbm_reads = cache['projected_read_bytes']
-        vector = _epilogue(spec, min(m, tm) * min(n, tn))
+        vector = _epilogue(spec, level, min(m, tm) * min(n, tn))
+        if controller:
+            read_rate = controller['effective_read_Bps']
+            shared_rate = min(shared_rate, spec.noc_Bps)
 
     # One busiest tile per wave. Spread exact valid chip bytes uniformly over
     # waves, while retaining per-core padded compute and finite buffer stalls.
@@ -214,4 +288,4 @@ def compute_probe(spec: ComputeSpec, *, level: int, m: int, n: int, k: int,
                 cache=cache, vector=vector, controller=controller,
                 scope='FP8 packed panels, FP32 accumulation, balanced waves and one representative busy core. '
                       'L3+ cold LRU panel sample, write-through output and vector requantization proxy. '
-                      'No instruction trace or device measurement.')
+                      'L4 row service applies to reads. No instruction trace or device measurement.')

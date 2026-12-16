@@ -12,6 +12,7 @@ from .case_studies.weak_scaling.inputs import Assumptions, Bucket, Count, Hardwa
 from .case_studies.weak_scaling.performance import healthy
 from .config import Source, Spec, read_data
 from .fidelity_compute import ComputeSpec, compute_probe
+from .fidelity_energy import EnergySpec, project_energy
 from .fidelity_network import NetworkSpec, network_probe
 
 
@@ -20,6 +21,7 @@ LEVELS = {
     'L1': '代表卡算子与集合通信依赖图，计入启动、分块重叠和预取',
     'L2': '代表 GEMM 分块流水与逐包多跳传输，按算子工作量和轮次数量推算',
     'L3': '组相联 L2、UB Bank 和向量依赖，有限交换缓存、PFC 暂停及 ECN 调速',
+    'L4': '向量微操作发射、寄存器与在途限制、HBM 行调度及片上带宽，按域选择 Flit 信用流控',
 }
 
 
@@ -38,6 +40,7 @@ class FidelityStudy(Spec):
     source: Source
     compute: ComputeSpec = Field(default_factory=ComputeSpec)
     network: NetworkSpec = Field(default_factory=NetworkSpec)
+    energy: EnergySpec | None = None
 
     @model_validator(mode='after')
     def layout(self):
@@ -125,6 +128,15 @@ class _Probes:
                 ecn_marks=sum(p['ecn_marks'] for p in paths),
                 upstream_holds=sum(p['upstream_holds'] for p in paths),
                 min_rate_fraction=min((p['min_rate_fraction'] for p in paths), default=1.))
+        if self.level == 4:
+            kernels = self.kernels.values()
+            controllers = [p['controller'] for p in kernels]
+            fills = sum(p['cache']['sampled_misses'] for p in kernels)
+            report['sample_metrics'].update(
+                row_hit_fraction=sum(c['row_hits'] for c in controllers)/fills,
+                remote_fraction=sum(c['remote_fills'] for c in controllers)/fills,
+                outstanding_wait_cycles=sum(p['vector']['outstanding_wait_cycles'] for p in kernels),
+                credit_returns=sum(p['credit_returns'] for p in self.paths.values()))
         return report
 
 
@@ -190,12 +202,14 @@ def run_case(study: FidelityStudy, name: str, cards: int, level: str) -> dict:
     counters = {key: sum(p.get(key, 0) for p in samples) for key in
                 ('sampled_tiles', 'sampled_packets', 'sampled_events', 'sampled_flits',
                  'sampled_accesses', 'sampled_instructions')}
-    return dict(model=name, cards=cards, level=level, inventory=inv, workload=work,
-                outer_dp=cards//study.fsdp, su_count=cards//study.su_size,
-                expansion=dict(rank_templates=1, layer_templates=min(model.layers, 3),
-                               phase_nodes=len(perf.get('phase_graph', {})),
-                               **counters),
-                **perf)
+    result = dict(model=name, cards=cards, level=level, inventory=inv, workload=work,
+                  outer_dp=cards//study.fsdp, su_count=cards//study.su_size,
+                  expansion=dict(rank_templates=1, layer_templates=min(model.layers, 3),
+                                 phase_nodes=len(perf.get('phase_graph', {})), **counters),
+                  **perf)
+    if level == 'L4' and study.energy is not None and perf['status'] == 'feasible':
+        result['energy'] = project_energy(study.energy, result)
+    return result
 
 
 def run_training_fidelity(manifest, levels=None):
@@ -229,13 +243,16 @@ def write_fidelity_report(result, output):
     fields = ['model', 'cards', 'level', 'status', 'reason', 'total_params', 'active_params', 'global_batch_size',
               'step_time_s', 'tokens_per_s', 'mfu', 'hbm_peak_bytes', 'hbm_access_bytes',
               'compute_service_s', 'comm_service_s', 'comm_exposed_s', 'su_sent_bytes', 'so_sent_bytes',
-              'projected_packets', 'projected_wire_bytes',
+              'projected_packets', 'projected_wire_bytes', 'l2_hit_fraction', 'bank_conflict_cycles',
+              'peak_buffer_bytes', 'pfc_pauses', 'ecn_marks', 'upstream_holds', 'row_hit_fraction',
+              'remote_fraction', 'credit_returns', 'board_power_w', 'cluster_power_w', 'joules_per_token',
               *result['cases'][0]['expansion']]
     with (directory / 'cases.csv').open('w', encoding='utf-8-sig', newline='') as file:
         writer = csv.DictWriter(file, fieldnames=fields, extrasaction='ignore')
         writer.writeheader()
         for c in result['cases']:
-            writer.writerow({**c, **c['inventory'], **c['workload'], **c['expansion']})
+            writer.writerow({**c, **c['inventory'], **c['workload'], **c['expansion'],
+                             **c.get('sample_metrics', {}), **c.get('energy', {})})
             scores = (f"{c['step_time_s']*1e3:.3f} | {c['tokens_per_s']:,.0f} | {c['mfu']:.2%}"
                       if c['status'] == 'feasible' else '— | — | —')
             lines.append(f"| {c['model']} | {c['inventory']['total_params']/1e12:.3f} | {c['cards']:,} | "
@@ -274,6 +291,30 @@ def write_fidelity_report(result, output):
             lines.append(f"| {c['model']} | {c['cards']:,} | {c['level']} | {s['l2_hit_fraction']:.2%} | "
                          f"{s['bank_conflict_cycles']:,} | {s['peak_buffer_bytes']:,.0f} | "
                          f"{s['pfc_pauses']} | {s['ecn_marks']} | {s['upstream_holds']} |")
+    fine = [c for c in detailed if c['level'] == 'L4']
+    if fine:
+        domains = ', '.join(cfg['network']['l4_credit_domains']) or '无'
+        lines += ['', '## L4 微操作与网络', '',
+                  f'采用 Flit/Credit 的域为 {domains}。其余多跳路径保留 L3 的流控。'
+                  'HBM 行命中与跨 Die 比例的分母为样本未命中读取次数。指令计数只覆盖向量尾处理。',
+                  '', '| 模型 | 卡数 | 微操作 | 在途限制等待周期 | 行命中 | 跨 Die | Flit | 信用返回 |',
+                  '|---|---:|---:|---:|---:|---:|---:|---:|']
+        for c in fine:
+            e, s = c['expansion'], c['sample_metrics']
+            lines.append(f"| {c['model']} | {c['cards']:,} | {e['sampled_instructions']:,} | "
+                         f"{s['outstanding_wait_cycles']:,} | {s['row_hit_fraction']:.2%} | "
+                         f"{s['remote_fraction']:.2%} | {e['sampled_flits']:,} | {s['credit_returns']:,} |")
+    power = [c for c in fine if 'energy' in c]
+    if power:
+        lines += ['', '## L4 固定频率能耗估算', '', cfg['energy']['source']['description'],
+                  '集群功耗含计算板及外部互联估算，不含设施制冷。温度用单节点热阻热容近似，未反馈到频率。',
+                  '', '| 模型 | 卡数 | 板均功耗 W | 集群 MW | J/token | 步末温度 °C |',
+                  '|---|---:|---:|---:|---:|---:|']
+        for c in power:
+            energy = c['energy']
+            end = f"{energy['thermal']['end_of_step_c']:.2f}" if energy['thermal'] else '—'
+            lines.append(f"| {c['model']} | {c['cards']:,} | {energy['board_power_w']:.2f} | "
+                         f"{energy['cluster_power_w']/1e6:.3f} | {energy['joules_per_token']:.4g} | {end} |")
     path = directory / 'report.md'
     path.write_text('\n'.join(lines)+'\n', encoding='utf-8')
     return path

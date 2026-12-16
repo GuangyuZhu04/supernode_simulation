@@ -10,6 +10,7 @@ from __future__ import annotations
 from collections import deque
 import heapq
 import math
+from typing import Literal
 
 from pydantic import Field, StrictBool, StrictInt, model_validator
 
@@ -39,6 +40,7 @@ class NetworkSpec(Spec):
     flit_bytes: StrictInt = Field(default=256, gt=0)
     credit_flits: StrictInt = Field(default=64, gt=0)
     credit_return_s: float = Field(default=5e-8, ge=0, strict=True)
+    l4_credit_domains: list[Literal['SU', 'SO']] = Field(default_factory=lambda: ['SU', 'SO'])
 
     @model_validator(mode='after')
     def valid_thresholds(self):
@@ -171,16 +173,53 @@ def _finite_switch(spec, hops, packets, sources, rate, latency):
             return (free[-1] + hop_latency)*tick, stats
 
 
+def _credit_switch(spec, hops, packets, sources, rate, latency):
+    """Whole flits on virtual ingress lanes share a finite pool of credits."""
+    stats = _counters()
+    flit = spec.flit_bytes
+    units = [0] * sources
+    for i, packet in enumerate(packets):
+        units[i % sources] += math.ceil(packet/flit)
+    n = sum(units)
+    stats.update(sampled_events=(hops+1)*n, sampled_flits=n, credit_returns=n)
+    slots = min(spec.credit_flits, spec.buffer_bytes // flit)
+    returned, releases = deque(), deque()
+    free = [0] * sources
+    tick = math.ulp(flit/rate)
+    tx = round((flit/rate)/tick)
+    prop = round((latency/hops)/tick)
+    reverse = round(spec.credit_return_s/tick)
+    egress = 0
+    for _ in range(n):
+        ready, source = min((free[i], i) for i, count in enumerate(units) if count)
+        units[source] -= 1
+        # One slot is reserved from injection until its credit returns.
+        if len(returned) == slots:
+            ready = max(ready, returned.popleft())
+        free[source] = ready + tx
+        arrival = free[source] + prop
+        while releases and releases[0] <= arrival:
+            releases.popleft()
+        start = max(arrival, egress)
+        egress = start + tx
+        returned.append(egress + reverse)
+        releases.append(egress)
+        stats['queue_wait_s'] += (start - arrival)*tick
+        stats['peak_buffer_bytes'] = max(stats['peak_buffer_bytes'], len(releases)*flit)
+    # Downstream equal-rate stages transmit the flits in lockstep.
+    return (egress + prop + (hops-2)*(tx+prop))*tick, stats
+
+
 def network_probe(spec: NetworkSpec, *, level: int, domain: str, payload_bytes: float,
                   bandwidth_Bps: float, latency_s: float, peers: int) -> dict:
     """Project one representative message; queue/control metrics are sample-only.
 
     L2 is an equal-rate store-and-forward pipeline. L3 adds a finite switch
     FIFO, one priority class and delayed PFC/ECN with simplified AIMD pacing.
-    Other traffic is not replicated by peer count.
+    L4 uses flit credits in selected domains and retains L3 on other paths.
     """
-    if type(level) is not int or level not in (2, 3) or domain not in ('SU', 'SO'):
-        raise ValueError('Expected network level 2 or 3 and domain SU or SO')
+    if type(level) is not int or level not in (2, 3, 4) or domain not in ('SU', 'SO'):
+        raise ValueError('Expected network level 2, 3 or 4 and domain SU or SO')
     if type(peers) is not int or peers < 0:
         raise ValueError('peers must be a nonnegative integer')
     if (any(type(x) not in (int, float) or not math.isfinite(x) or x < 0
@@ -192,35 +231,56 @@ def network_probe(spec: NetworkSpec, *, level: int, domain: str, payload_bytes: 
     sample = min(count, spec.sample_packets)
     size = spec.payload_bytes + spec.header_bytes
     tail = (remainder or spec.payload_bytes) + spec.header_bytes if count else 0
-    sampled_units = sample
+    flits = level == 4 and domain in spec.l4_credit_domains
+    per_full = math.ceil(size / spec.flit_bytes) if flits else 1
+    per_tail = math.ceil(tail / spec.flit_bytes) if flits else int(count > 0)
+    sampled_units = max(0, sample-1)*per_full + per_tail
+    # Bound before allocating any flits. At most one credit or ECN response
+    # plus XOFF and XON frames can be generated for each accepted unit.
     controls = 0
-    if hops > 1 and level == 3:
+    if hops > 1 and level >= 3 and not flits:
         controls = int(spec.ecn_enabled) + 2*int(spec.pfc_enabled)
+    if hops > 1 and flits:
+        controls = 1
     if sampled_units*(hops + controls) > spec.max_sample_events:
         raise ValueError('Network window exceeds max_sample_events; reduce sample_packets or increase the budget')
     max_size = size if count > 1 else tail
-    if count and hops > 1 and level >= 3 and max_size > spec.buffer_bytes:
-        raise ValueError('buffer_bytes must hold one complete packet')
+    if count and hops > 1 and level >= 3 and (spec.flit_bytes if flits else max_size) > spec.buffer_bytes:
+        raise ValueError('buffer_bytes must hold one complete packet (L3) or flit (L4)')
     sources = min(max(1, peers), spec.max_incast, max(1, sample)) if level > 2 and hops > 1 else 1
     packets = [size] * max(0, sample-1) + ([tail] if sample else [])
     wire = payload_bytes + count*spec.header_bytes
-    sampled_wire = sum(packets)
+    if flits:
+        wire = ((count-sample)*per_full + sampled_units)*spec.flit_bytes
+    sampled_wire = sampled_units*spec.flit_bytes if flits else sum(packets)
     if not count or hops == 1 or level == 2:
         duration, stats = _pipeline(hops, packets, bandwidth_Bps, latency_s)
-    else:
+        if flits:
+            duration = latency_s + sampled_wire/bandwidth_Bps if count else 0.
+            stats.update(sampled_flits=sampled_units, sampled_events=sampled_units)
+    elif not flits:
         duration, stats = _finite_switch(spec, hops, packets, sources, bandwidth_Bps, latency_s)
-    largest = max_size
+    else:
+        duration, stats = _credit_switch(spec, hops, packets, sources, bandwidth_Bps, latency_s)
+    largest = spec.flit_bytes if flits else max_size
     fill = latency_s + (hops-1)*largest/bandwidth_Bps if count else 0.
     # Charge latency and pipeline fill exactly once. Only the sampled excess
     # over ideal serialization is projected at a constant rate per wire byte.
     excess = max(0., duration - fill - sampled_wire/bandwidth_Bps) if level > 2 and hops > 1 else 0.
     service = fill + wire/bandwidth_Bps + (excess*wire/sampled_wire if count else 0.)
+    if flits and hops > 1 and count:
+        # A short sample might not even exhaust the initial credit window.
+        slots = min(spec.credit_flits, spec.buffer_bytes // spec.flit_bytes)
+        slot_s = spec.flit_bytes/bandwidth_Bps
+        cycle_s = 2*slot_s + latency_s/hops + spec.credit_return_s
+        waves = (wire//spec.flit_bytes-1)//slots
+        service = max(service, fill + wire/bandwidth_Bps + waves*max(0., cycle_s - slots*slot_s))
     if not math.isfinite(service) or not math.isfinite(wire*hops):
         raise ValueError('Projected network service or traffic is not finite')
     return dict(domain=domain, level=level, hops=hops, ingress_sources=sources,
                 service_s=service, wire_bytes=wire*hops, packet_count=count,
                 sampled_packets=sample, sample_service_s=duration if count else 0.,
                 projected=count > sample, sample_wire_bytes=sampled_wire*hops,
-                control=('direct' if hops == 1 else
-                         {2: 'fifo', 3: 'finite_fifo_delayed_feedback'}[level]),
+                control=('direct' if hops == 1 else 'fifo' if level == 2 else
+                         'flit_credit' if flits else 'finite_fifo_delayed_feedback'),
                 **stats)

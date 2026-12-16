@@ -8,7 +8,17 @@ sequence_length: 8192
 local_sequence_length: 2048
 # Keep the same bounded window across sizes. A short burst can finish
 # before a delayed congestion notification reaches the sending port.
-network: {sample_packets: 128}
+network: {sample_packets: 128, l4_credit_domains: [SU], credit_flits: 512}
+compute: {dies: 2, inter_die_Bps: 4.0e+12, sample_k_slices: 16}
+# Optional L4 arithmetic exercise. These are not measured chip specifications.
+energy:
+  source: {status: assumed, description: 仅演示能量与热量计算，全部能耗和热参数为合成假设。}
+  fp8_pj_per_flop: 0.4
+  adam_pj_per_flop: 3.0
+  hbm_pj_per_byte: 15
+  fabric_pj_per_byte_hop: 25
+  static_board_w: 100
+  thermal: {ambient_c: 25, initial_c: 35, resistance_k_per_w: 0.15, capacitance_j_per_k: 200}
 models:
   10T:
     layers: 61

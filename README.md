@@ -2,6 +2,8 @@
 
 [分级训练仿真](skills/supernode-modeling/references/training-fidelity.md) 可用 `python -m supernode_sim training-fidelity examples/training_fidelity.yaml -o outputs/levels` 比较 10T/20T MoE 在 10 万、20 万卡上的步时、MFU 和 HBM。该入口使用均衡代表卡与重复层数量，避免按全机器和全部参数展开执行图。
 
+通过 `--levels L0 L1 L2 L3 L4` 选择整步下界、算子与集合通信、分块与分包、缓存与拥塞控制、微操作与信用流控。高精度级别在固定窗口内模拟局部机制，按工作量推算全步。对照[五级训练结果](docs/examples/training-fidelity/report.md)和[仿真主机开销](docs/examples/training-fidelity/benchmark.md)。后者可用 `python scripts/benchmark_training_fidelity.py --repeats 11` 重跑。规模上限针对规则布局的 `training-fidelity`，原生 `simulate` 仍用于小规模完整事件追踪。
+
 训练仿真的 `report.md` 和 Web 结果页均展示百分比堆叠图。完整数值记录在 `training_summary.json`，包含峰值卡 HBM 构成、平均步关键路径、各卡空泡、计算算子及暴露通信算子占比。可在仓库根目录运行 `python -m supernode_sim simulate examples/training_overlap_qos.yaml -o outputs/training-overlap` 复现这组 8 卡合成示例。[示例图表](docs/examples/training-overlap-qos/training_breakdown.svg) · [结果记录](docs/examples/training-overlap-qos/training_summary.json)
 
 训练扩卡可运行 `python -m supernode_sim training-scaling examples/training_scaling.yaml -o outputs/training-scaling`。同一份校准配置生成基线和各留出点的预测、独立实测误差及分段图。随仓示例在 64、128、256 卡上保持每步 1,024 个 token，硬件与负载为合成配置。[跨规模训练验证与指标定义](skills/supernode-modeling/references/training.md#跨规模训练验证) · [64/128/256 卡结果](docs/examples/training-scaling/training_scaling.json)

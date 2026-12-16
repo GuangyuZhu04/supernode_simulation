@@ -44,7 +44,7 @@ def test_l2_preserves_padding_and_capacity_guard():
         compute_probe(ComputeSpec(), level=2, m=1, n=1, k=1, peak_flops=float('nan'), hbm_Bps=10)
 
 
-@pytest.mark.parametrize('level', [2, 3])
+@pytest.mark.parametrize('level', [2, 3, 4])
 def test_work_bounds_do_not_grow_with_any_shape_axis(level):
     base = probe(level, 4096, 2048, 2048)
     large = probe(level, 2 ** 28, 2 ** 27, 2 ** 26)
@@ -81,3 +81,29 @@ def test_same_work_different_ub_strides_and_port_counts():
         ComputeSpec(sample_tiles=64, sample_k_slices=32)
     with pytest.raises(ValueError, match='ub_stride_bytes'):
         ComputeSpec(ub_stride_bytes=3)
+
+
+def test_l4_issue_register_and_outstanding_constraints():
+    ref = probe(4)['vector']
+    assert ref['instructions'] == 128 * 3
+    assert ref['cycles'] == ref['instructions']
+    limited = probe(4, max_outstanding=1)['vector']
+    assert limited['outstanding_wait_cycles'] == 128 * 3
+    assert limited['cycles'] == ref['cycles'] + limited['outstanding_wait_cycles']
+    for setting in (dict(register_bytes=512), dict(vector_latency_cycles=18),
+                    dict(vector_ii_cycles=10), dict(issue_interval_cycles=3)):
+        variant = probe(4, **setting)['vector']
+        assert variant['instructions'] == ref['instructions']
+        assert variant['cycles'] > ref['cycles']
+
+
+def test_l4_controller_counts_only_misses_and_bounds_drain():
+    ref = probe(4)
+    controller = ref['controller']
+    assert controller['row_hits'] + controller['row_opens'] == ref['cache']['sampled_misses']
+    assert 0 < controller['effective_read_Bps'] <= 3.2e12
+    slow = probe(4, row_open_cycles=400)
+    assert slow['controller']['effective_read_Bps'] < controller['effective_read_Bps']
+    assert slow['service_s'] > ref['service_s']
+    noc = probe(4, noc_Bps=1e9)
+    assert noc['service_s'] >= noc['l2_bytes'] / 1e9

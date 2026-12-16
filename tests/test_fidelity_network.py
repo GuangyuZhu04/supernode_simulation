@@ -12,7 +12,7 @@ def probe(level, payload=3200, *, peers=4, latency=0, domain='SU', **options):
                          payload_bytes=payload, bandwidth_Bps=100, latency_s=latency, peers=peers)
 
 
-@pytest.mark.parametrize('level', [2, 3])
+@pytest.mark.parametrize('level', [2, 3, 4])
 def test_bounded_window_and_conservation(level):
     empty = probe(level, 0, latency=5, peers=0)
     assert empty['service_s'] == empty['wire_bytes'] == empty['sampled_events'] == 0
@@ -78,3 +78,17 @@ def test_l3_line_rate_drain_precedes_simultaneous_arrival():
                       bandwidth_Bps=70e9, latency_s=2.5e-6, peers=100_000)
     assert r['pfc_pauses'] == r['ecn_marks'] == r['queue_wait_s'] == 0
     assert r['peak_buffer_bytes'] == 4160
+
+
+def test_l4_credit_return_time_and_flit_padding():
+    # 25 B fits three 10 B flits. With a single slot each waits for the
+    # previous flit to clear the two-hop route and a 2 s credit return.
+    r = probe(4, 25, credit_flits=1)
+    assert r['wire_bytes'] == 60
+    assert r['sampled_flits'] == r['credit_returns'] == 3
+    assert r['service_s'] == pytest.approx(3*.2 + 2*2)
+    assert r['peak_buffer_bytes'] <= 10
+    assert probe(4, 25, credit_flits=3)['service_s'] == pytest.approx(.4)
+    assert probe(4, 25, su_hops=1)['service_s'] == pytest.approx(.3)
+    with pytest.raises(ValueError, match='max_sample_events'):
+        probe(4, 10**15, payload_bytes=10**10, flit_bytes=1)
