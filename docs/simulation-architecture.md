@@ -450,7 +450,11 @@ MoE dispatch/combine 分别使用 `precision.moe_dispatch/moe_combine` 及 metad
 5. 时间跳到最近的 startup 结束或事件完成点，更新进度、资源工作量和 busy time，再进入循环。
 6. 事件完成后释放已消费的后继邻接项，事件准入后移除其依赖计数；这些内部索引缩减不修改输入 Graph。全部完成返回 `feasible`；无 active 且 ready 事件因容量无法启动，返回 `status=infeasible`、`diagnostics.code=memory_admission_deadlock`；非法图、错误释放或其他无法推进情形返回 `error`。
 
-一个事件对多个资源同时推进，因此 kernel 计算和访存服务时间采用 roofline 最大项，不简单相加。相同单链路上的不同大小流会先获得相同 byte/s，而不是相同完成时间。引擎是确定性流体近似，未实现包级排队、拥塞控制或周期级硬件行为。
+默认模式的事件同时占用多个资源，kernel 计算和访存服务时间采用 roofline 最大项。仅共享单链路的不同大小流会先获得相同 byte/s。
+
+启用 [`hardware.packet_simulation`](../skills/supernode-modeling/references/packet-simulation.md) 后，`Topology.transfer` 按每条消息的包数计入逐跳包头，并保留端点有效字节。`PacketNetwork` 按物理有向链路管理 FIFO，在 `engine.simulate` 同一时钟上将每条链路的队首提交给共享资源求解器。每跳发完后经历传播延迟，再排下一跳。原传输从准入到最后交付一直占用缓冲和槽位。逐跳明细独立于父事件时间线，`estimate.packet_plan` 预估次数，`simulation.packet_simulation` 汇总实际排队和发送量。
+
+计算侧可在编译前用 [`simulate_tile_pipeline`](../skills/supernode-modeling/references/tile-pipeline.md) 回放指定 GEMM 的多核分块、搬运、Cube 依赖与片上循环槽。通过 `hardware.kernel_traces` 将各资源服务秒和流水耗时下界绑定到目标算子。核内按周期推算，核外调度按秒推进，保留与通信共享的 HBM 带宽。
 
 slot 从事件准入起持有到完成，覆盖 startup 与工作阶段；当前排队和重叠行为由 DAG、slot、容量准入和共享速率共同决定。按 ID 准入是一种确定的调度策略，结果不表示所有可行调度策略中的最优值。路由在构图时确定，不随运行时拥塞调整。
 
@@ -624,7 +628,7 @@ python -m supernode_sim web --output outputs/web
 | 新流式执行范围 | structured barrier 与 streaming 状态交接；先验证依赖、容量准入、资源和指标等价性 |
 | 新 Web 任务类型 / 展示 | web 的任务协议 → web_worker → 有界 UI 摘要 / 静态前端；保留原始配置与产物计数 |
 
-当前限制包括：无异构 P/D 重分片或在线池调度、expert offload、continuous batching、动态 KV 抢占、包级与周期级模拟；serve 已支持显式 arrival、固定成批排队和有限样本 P99，不能承诺生产尾延迟；投机仅有输入接受数的同步轮次模型，megakernel 只融合合法局部链。原生 Clos/Fat-tree 模板使用简化单 spine；拓扑子 skill 编译器支持配置多个 spine 及上联共享约束，原生显式图可选 `ecmp_hash` 按物理设备对稳定选择一条等 hop 路径，不做 packet spraying 或随拥塞改路。MoE 默认均匀路由，稀疏 decode 权重读取按期望触达专家估算。缓存/MTE 输出是工作集和搬运需求，不可直接解释为精确 L1/L2/L3 容量或硬件通道数。
+当前未实现异构 P/D 重分片或在线池调度、expert offload、continuous batching、动态 KV 抢占、有限交换机缓存及拥塞控制、整芯片指令级模拟。serve 已支持显式 arrival、固定成批排队和有限样本 P99，不能承诺生产尾延迟。投机仅有输入接受数的同步轮次模型，megakernel 只融合合法局部链。原生 Clos/Fat-tree 模板使用简化单 spine。拓扑子 skill 编译器支持配置多个 spine 及上联共享约束，原生显式图可选 `ecmp_hash` 按物理设备对稳定选择一条等 hop 路径，不做 packet spraying 或随拥塞改路。MoE 默认均匀路由，稀疏 decode 权重读取按期望触达专家估算。通用缓存/MTE 输出是工作集和搬运需求，不可直接解释为精确 L1/L2/L3 容量或硬件通道数。
 
 配置显式拒绝的组合还包括无 architecture 的 Muon、跨 PP 的 tied embedding 和 AttnRes、非权重状态使用 FP4，以及非结构化推理 / TP=1 / PP>1 下的 SP。MLA compressed/expanded 的容量和访存均受布局影响，kernel 时延需要分别校准。
 
@@ -641,7 +645,7 @@ python -m supernode_sim web --output outputs/web
 | Skill 编排与数值引擎分离 | 自然语言理解与可重跑计算分别维护 | Skill 必须找到引擎并读取真实结果 |
 | 构图路径统一到 Graph 事件语义 | 全图和流式 chunk 共享资源调度与准入 | 预算版与结构化版仍有不同策略；流式不保留完整归因记录 |
 | 全图解析下界先行，必要时仿真 | 快速发现必要条件失败，并支持安全剪枝 | 下界不能证明 SLO 满足；搜索目前重复构图 |
-| 速率、容量和执行槽分别建模 | 同时表达吞吐争用、内存峰值和互斥 | 抽象粒度不覆盖包级与周期级行为 |
+| 速率、容量和执行槽分别建模 | 同时表达吞吐争用、内存峰值和互斥 | 可选逐包排队和 GEMM 流水周期估算，实际拥塞控制和指令行为需要独立验证 |
 | 拓扑规范独立编译 | 将 SO 域成员和高层网络描述转换为严格原生图 | 显式图规模变化必须重编译 |
 | 完成态检查点与报告分离 | 数值执行完成后可恢复耗时的归因与导出 | 不支持仿真循环中途续算 |
 | 本地 HTTP 与数值 worker 隔离 | 界面可轮询、下载与取消，不阻塞 HTTP 线程 | 单活动任务、文件状态；不提供远程/多用户部署协议 |

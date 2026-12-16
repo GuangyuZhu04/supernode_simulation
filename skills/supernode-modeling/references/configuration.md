@@ -12,6 +12,7 @@
 |---|---|
 | `model` | `name`, `total_params`, `active_params`, `layers`, `hidden_dim`, `intermediate_dim`, `num_heads`, `kv_heads`, `head_dim`, `attention_kind`；MoE 另设 `num_experts`, `top_k`, `moe_layer_fraction`, `expert_parameter_fraction` |
 | `hardware` | `npu_count`, `su_size`, `npus_per_host`, `topology`, `routing_policy`, `npu`, `cpu`, `scale_up`, `scale_out`, `host_link`, `remote`, `ssd` |
+| 可选细化 | [`hardware.packet_simulation`](packet-simulation.md) 控制逐包逐跳执行。[GEMM 分块流水](tile-pipeline.md) 经 `hardware.kernel_traces` 绑定，独立硬件工作量文件交给生成器。 |
 | `workload` | `scenario: training/inference`, `batch_size`；`training.kind: pretrain/sft/dpo/rl` 及专用参数见 [训练任务](training-tasks.md)，其他字段见训练/推理参考 |
 | `execution` | `tp`, `cp`, `attention_dp`, `expert_tp`, `ep`, `expert_dp`, `sequence_parallel`, `pp`, `dp`, `fsdp`, `rank_order`, `precision`, `features` |
 | `targets` | `throughput_tokens_s`, `ttft_s`, `tpot_s`, `step_time_s`，及搜索候选字段 |

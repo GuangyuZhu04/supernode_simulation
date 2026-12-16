@@ -189,13 +189,14 @@ def feedback(config: Config, search: FeedbackSpec | dict | None = None, *, worke
     if output_length < 2:
         raise ValueError('feedback output_length must be at least 2 to measure TPOT')
     features = config.execution.features
-    requires_graph = (features.speculative_decode.enabled or features.megakernel.enabled
+    requires_graph = (config.hardware.packet_simulation is not None
+                      or features.speculative_decode.enabled or features.megakernel.enabled
                       or features.prefill_decode_disaggregation.enabled)
     supports_streaming = (config.model.architecture is not None
                           and config.execution.dp == config.execution.pp == 1 and not requires_graph)
     if search.engine == 'streaming' and not supports_streaming:
         raise ValueError('streaming feedback requires structured inference and DP=PP=1; '
-                         'speculative decode, megakernel and PD require ordinary simulate')
+                         'packet_simulation, speculative decode, megakernel and PD require ordinary simulate')
     engine = ('streaming' if supports_streaming else 'simulate') if search.engine == 'auto' else search.engine
     prefill_lengths = search.prefill_lengths or _bounded_grid(max(config.workload.input_lengths))
     batch_sizes = search.decode_batch_sizes or _bounded_grid(config.workload.batch_size)

@@ -1,6 +1,6 @@
 ---
 name: supernode-modeling
-description: Model supernode training and inference resources, pretraining fault recovery (control plane and data plane latency, overlap and goodput), optional acceleration features, and TTFT/TPOT (TPOP) latency breakdowns with supernode_sim, automatically opening its editable local web dashboard. Use for Ascend 10T MoE weak scaling to 100k–200k cards with dataset-derived CP, HSDP and Effective MFU, pretraining, SFT, DPO, PPO/GRPO post-training with operator-level rollout/scoring/update costs, megakernel fusion, prefill/decode disaggregation, DSpark draft/verify, CSA/HCA/KDA attention, quantization, checkpoint/offload, Adam/Muon, Kimi K3 and Ascend 950, SU/SO topology and minimum-SU searches, or feedback searches for TP/SP/EP, prefill length and decode batch under latency targets.
+description: Model supernode training and inference with supernode_sim and its editable dashboard. Use for SU/SO topology, packet-level communication and per-hop queues, hardware microarchitecture and GEMM tiling, operator traces, resource sizing, TTFT/TPOT (TPOP), latency-driven TP/SP/EP and minimum-SU searches, or calibration. Covers Ascend 950, Kimi K3, 10T MoE weak scaling, HSDP, pretraining fault recovery and Effective MFU, SFT, DPO, PPO/GRPO, megakernel, prefill/decode disaggregation, DSpark, CSA/HCA/KDA, quantization, checkpoint/offload and Adam/Muon.
 ---
 
 # 超节点资源与通信建模
@@ -9,7 +9,7 @@ description: Model supernode training and inference resources, pretraining fault
 
 实际建模默认先打开可编辑网页。用户指定纯 CLI，或环境无法启动服务时，直接用命令行完成数值工作并说明网页状态。仅维护 skill、参考资料或引擎代码时跳过网页启动。只设计互联拓扑时，直接使用[拓扑子 skill](subskills/supernode-topology/SKILL.md)，无需模型或负载。
 
-[运行示例](#从配置跑一次仿真) · [按问题选命令](#按问题选择资料和命令) · [解读结果](#解释结果时的关键口径) · [校准方法](#按数据来源选择校准方法)
+[运行示例](#从配置跑一次仿真) · [仿真粒度](#选择通信与计算粒度) · [按问题选命令](#按问题选择资料和命令) · [解读结果](#解释结果时的关键口径) · [校准方法](#按数据来源选择校准方法)
 
 ## 从配置跑一次仿真
 
@@ -42,6 +42,14 @@ python -m supernode_sim simulate examples/demo_inference.yaml -o outputs/demo-in
 ```
 
 打开 `outputs/demo-inference/report.md` 看结论。同目录的 `result.json` 中，`metrics.latency_breakdown.ttft.sequence` 标出哪条请求决定了批次的首 token 时延。`config.resolved.json` 可直接用于复跑。
+
+## 选择通信与计算粒度
+
+大规模筛选沿用默认流体通信和算子 roofline。需要解释具体瓶颈时，保留同一模型、并行组、物理放置和负载作为对照，按问题选择可独立启用的细化项。
+
+- **通信包级仿真（packet level）**。研究分包、短尾包、汇聚排队或逐跳流水时配置 `hardware.packet_simulation`。先用 `estimate.packet_plan` 核对规模，再用普通 `simulate` 查看 `packet_hops.csv`、链路积压和最后一包交付时刻。区分端点 payload、含头逐跳字节和关键路径时间。[包级调度与校验](references/packet-simulation.md)
+- **硬件微架构**。从编译实现确认 GEMM 的 M/N/K、tile、核数、时钟和搬运路径。用 `build_tile_pipeline.py` 检查片上容量、尾块、单双缓冲和流水依赖，再绑定到匹配的父算子。其他算子按实际实现用子算子 trace、微基准或 NPUSim 校准。[分块流水与双卡联合示例](references/tile-pipeline.md)
+- **联合分析**。分别运行基线、仅分包、仅细化计算和两项同时开启的场景。对比步时或 TTFT/TPOT、命中范围、瓶颈链路和关键路径。两项可能经 HBM 争用或依赖相互影响，最终时延取联合调度结果。合成输入只验证机制，误差用同条件留出数据评估。
 
 ## 按问题选择资料和命令
 
@@ -113,6 +121,6 @@ python -m supernode_sim simulate examples/demo_inference.yaml -o outputs/demo-in
 
 ## 大型仿真与断点恢复
 
-大型结构化推理且 DP=PP=1，只需性能、流量和容量峰值时优先流式运行。需要完整生命周期、训练、megakernel 或 PD 时使用普通引擎。批量搜索按主机内存选择 `--workers`，在相同场景下比较主机耗时和数值。[流式推理](references/inference.md#大规模结构化推理)
+大型结构化推理且 DP=PP=1，只需性能、流量和容量峰值时优先流式运行。需要包级通信、完整生命周期、训练、megakernel 或 PD 时使用普通引擎。批量搜索按主机内存选择 `--workers`，在相同场景下比较主机耗时和数值。[流式推理](references/inference.md#大规模结构化推理)
 
 读取大型结果前查 `artifact_export` 的实际文件名。`estimate` 和 `simulate` 都可用 `--full-detail` 导出该模式的全部明细，实际事件时间线取自 `simulate`。恢复中断的实验先检查原输出和 `checkpoint/`，匹配已提交的数值轨迹后继续导出。[运行资源、导出与恢复](references/resource-usage.md)

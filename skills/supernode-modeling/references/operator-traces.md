@@ -45,6 +45,8 @@ trace 先展开，再处理 megakernel 和 kernel profiles。融合只对当前�
 
 ## 可选的微架构服务需求
 
+有实际 GEMM tile、时钟、核内带宽和芯片共享带宽时，可用[分块流水生成器](tile-pipeline.md)计算下述字段，核对容量、末波利用和双缓冲时序。绑定时给 `build_operator_trace.py` 加 `--resolved` 可直接导出完整可运行的场景，默认仍导出校准片段。
+
 operation 可提供 `resource_demands` 列表，每项为 `resource`、`service_s`、`kind`、`source`、`evidence_kind`。`kind` 为 `compute`、`memory` 或 `issue`；`evidence_kind` 为 `measured_reference`、`architecture`、`inferred` 或 `assumed`。`source` 写明报告章节或本次测量身份。`service_s` 是同范围工作量除以可比有效吞吐后的资源服务秒数，不是已经包含所有资源的整个 kernel 时间。
 
 同 NPU、同 `resource` 的需求在一个 operation 内相加，在并发事件间共享；不同 NPU 隔离。资源名应指向实际共享的物理资源，不能给读写、MTE/SIMT 或每个算子任意起不同名来规避共享限制。只有已证明独立的资源使用不同名称。同名资源的 `kind` 应保持一致。

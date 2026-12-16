@@ -42,7 +42,7 @@ SU/SO 域规划是固定图输入。修改总卡数、SU 大小或域成员的�
 
 - Full-mesh 同域走直接 SU 边；边按需生成。
 - Mesh 使用二维邻接，`mesh_width` 可指定宽度，确定性最短跳路由。
-- Clos/Fat-tree 使用 leaf 与单 spine 的流体容量抽象；`leaf_size` 和 SU `uplink_Bps` 控制上联汇聚。它不是完整交换芯片、ECMP 或包级模型。
+- Clos/Fat-tree 使用 leaf 与单 spine，`leaf_size` 和 SU `uplink_Bps` 控制上联汇聚。多 spine 可改用显式有向图，包级模式沿已选路径转发。
 - 跨 SU 路径使用独立 SO attachment、每主机 NIC、每域共享 uplink 和 SO spine。
 - 远程内存/SSD 路径经过主机 bridge；硬件 profile 必须声明容量、带宽、延迟和随机 IOPS。
 
@@ -71,7 +71,7 @@ collective 按实际轮次生成通信事件，并申请/释放 send 和 receive
 
 `payload_bytes` 是传输事件实际携带的 payload；ring 中多轮转发会体现在 transport payload 总量。`physical_bytes_by_domain` 按路径每条边累加；多跳 mesh/Clos 可能大于 transport payload。DDR/HBM 访问字节、注入字节、物理链路字节是不同资源账本，不能全部相加当作通信量。
 
-事件资源采用 roofline 独占速率，再对共享资源做归一化 max-min 分配；存在 startup、依赖与执行槽位。它可以评估拥塞与重叠，不模拟拥塞控制协议、报文、交换机 buffer 或真实 tail latency。
+默认事件资源采用 roofline 独占速率，再对共享资源做归一化 max-min 分配。[包级仿真](packet-simulation.md) 可切换为逐跳 FIFO 和存储转发，此时 `physical_bytes_by_domain` 含每跳包头。两种模式都保留依赖和执行槽位，未模拟拥塞控制协议或有限交换机缓存。
 
 ring 会展开约 `ranks * (ranks-1)` 个事件/阶段。大 FSDP 群和长序列应先做容量/解析检查、缩小搜索集合；不要将小型样例的执行成本外推到数千 rank 的完整事件图。
 

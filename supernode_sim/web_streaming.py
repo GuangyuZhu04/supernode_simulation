@@ -28,6 +28,7 @@ def should_stream(config: Config, mode: str, memory_limit: int = DEFAULT_LIMIT_B
     execution = config.execution
     features = execution.features
     if (mode != 'simulate' or config.workload.scenario != 'inference'
+            or config.hardware.packet_simulation is not None
             or config.model.architecture is None or execution.dp != 1 or execution.pp != 1
             or features.megakernel.enabled or features.prefill_decode_disaggregation.enabled):
         return False

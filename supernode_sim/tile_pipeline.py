@@ -1,0 +1,200 @@
+"""Opt-in synchronous GEMM tile schedule for a scoped operator trace.
+
+One core owns each output tile and accumulates all K slices in L0C. In a
+wave, cores issue each stage in lockstep. MTE2 and FixPipe share the chip's
+HBM/L2 paths, with the output drain completed before the next wave.
+"""
+from __future__ import annotations
+
+import math
+from typing import Annotated, Literal
+
+from pydantic import Field, StrictInt
+
+from .config import Spec
+from .core import DTYPE_BYTES
+
+
+_Count = Annotated[StrictInt, Field(gt=0)]
+_Rate = Annotated[float, Field(gt=0, strict=True)]
+_Label = Annotated[str, Field(pattern=r'\S')]
+_TIMELINE_LIMIT = 128
+
+
+class _Dimensions(Spec):
+    m: _Count
+    n: _Count
+    k: _Count
+
+
+class _Hardware(Spec):
+    clock_hz: _Rate
+    active_cores: _Count
+    cube_ops_per_cycle: _Rate
+    mte2_bytes_per_cycle: _Rate
+    mte1_bytes_per_cycle: _Rate
+    fixpipe_bytes_per_cycle: _Rate
+    hbm_Bps: _Rate
+    l2_Bps: _Rate
+    l1_bytes: _Count
+    l0a_bytes: _Count
+    l0b_bytes: _Count
+    l0c_bytes: _Count
+
+
+class _Workload(Spec):
+    hardware_name: _Label
+    source: _Label
+    dtype: Literal['bf16', 'fp16', 'fp32', 'int8', 'fp8']
+    matmul: _Dimensions
+    tile: _Dimensions
+    input_buffers: StrictInt = Field(ge=1, le=2)
+    hardware: _Hardware
+    epilogue_cycles_per_tile: StrictInt = Field(default=0, ge=0)
+
+
+def _ceil_div(value: int, divisor: int) -> int:
+    return (value + divisor - 1) // divisor
+
+
+def _cycles(work: int, rate: float) -> int:
+    duration = work / rate
+    if not math.isfinite(duration) or duration <= 0:
+        raise ValueError('Stage duration must be finite and positive')
+    return math.ceil(duration)
+
+
+def simulate_tile_pipeline(document: dict) -> dict:
+    """Return isolated device service and physical work, excluding launch."""
+    spec = _Workload.model_validate(document)
+    hw, shape, tile = spec.hardware, spec.matmul, spec.tile
+    size, buffers = int(DTYPE_BYTES[spec.dtype]), spec.input_buffers
+    a, b = tile.m * tile.k * size, tile.n * tile.k * size
+    required = {'l1_bytes': (a + b) * buffers, 'l0a_bytes': a * buffers,
+                'l0b_bytes': b * buffers, 'l0c_bytes': tile.m * tile.n * 4}
+    for key, amount in required.items():
+        if amount > getattr(hw, key):
+            raise ValueError(f'{key} needs {amount} bytes per core, capacity is {getattr(hw, key)}')
+
+    rows, cols = _ceil_div(shape.m, tile.m), _ceil_div(shape.n, tile.n)
+    slices = _ceil_div(shape.k, tile.k)
+    tiles = rows * cols
+    waves = _ceil_div(tiles, hw.active_cores)
+    if max(tiles, waves * slices) > 1_000_000:
+        raise ValueError('Tile replay exceeds 1,000,000 output tiles or wave K slices. Choose a smaller workload.')
+
+    useful = 2 * shape.m * shape.n * shape.k
+    ops = 2 * tile.m * tile.n * tile.k
+    executed = ops * tiles * slices
+    # No inter-tile reuse. The final K slice loads only valid elements.
+    reads = size * shape.k * (shape.m * cols + shape.n * rows)
+    writes = size * shape.m * shape.n
+    local = tiles * slices * (a + b)
+    copy_cycles = _cycles(a + b, hw.mte1_bytes_per_cycle)
+    cube_cycles = _cycles(ops, hw.cube_ops_per_cycle)
+    chip_rate = min(hw.hbm_Bps, hw.l2_Bps) / hw.clock_hz
+    if not math.isfinite(chip_rate) or chip_rate <= 0:
+        raise ValueError('Chip bandwidth per cycle must be finite and positive')
+
+    busy = dict.fromkeys(('mte2', 'mte1', 'cube', 'epilogue', 'fixpipe'), 0)
+    timeline = []
+
+    def stage(name, start, duration, k_slice=None):
+        busy[name] += duration
+        if len(timeline) < _TIMELINE_LIMIT:
+            timeline.append({'wave': wave, 'cores': cores, 'k_slice': k_slice,
+                             'stage': name, 'start_cycle': start, 'end_cycle': start + duration})
+        return start + duration
+
+    now = 0
+    for wave in range(waves):
+        first = wave * hw.active_cores
+        cores = min(hw.active_cores, tiles - first)
+        read_sum = read_max = write_sum = write_max = 0
+        for index in range(first, first + cores):
+            row, col = divmod(index, cols)
+            m = min(tile.m, shape.m - row * tile.m)
+            n = min(tile.n, shape.n - col * tile.n)
+            read_sum += (m + n) * size
+            read_max = max(read_max, (m + n) * size)
+            write_sum += m * n * size
+            write_max = max(write_max, m * n * size)
+
+        # L1 slot released by MTE1; L0A/B slot released by Cube. A single
+        # buffer can still overlap a new L1 fill with the current Cube.
+        l1_free = [now] * buffers
+        l0_free = [now] * buffers
+        load = copy = cube = now
+        for index in range(slices):
+            k = min(tile.k, shape.k - index * tile.k)
+            slot = index % buffers
+            load_cycles = max(_cycles(read_sum * k, chip_rate),
+                              _cycles(read_max * k, hw.mte2_bytes_per_cycle))
+            load = stage('mte2', max(load, l1_free[slot]), load_cycles, index)
+            copy = stage('mte1', max(load, copy, l0_free[slot]), copy_cycles, index)
+            l1_free[slot] = copy
+            cube = stage('cube', max(copy, cube), cube_cycles, index)
+            l0_free[slot] = cube
+        if spec.epilogue_cycles_per_tile:
+            cube = stage('epilogue', cube, spec.epilogue_cycles_per_tile)
+        now = stage('fixpipe', cube, max(_cycles(write_sum, chip_rate),
+                                        _cycles(write_max, hw.fixpipe_bytes_per_cycle)))
+
+    # Normalize actual work by the full assigned capacity. Rounding, tails,
+    # buffer stalls and drain bubbles belong to the schedule, not work.
+    clock = hw.clock_hz
+    core_rate = clock * hw.active_cores
+    services = {
+        'cube': executed / hw.cube_ops_per_cycle / core_rate,
+        'mte2': reads / hw.mte2_bytes_per_cycle / core_rate,
+        'mte1': local / hw.mte1_bytes_per_cycle / core_rate,
+        'fixpipe': writes / hw.fixpipe_bytes_per_cycle / core_rate,
+        'hbm': (reads + writes) / hw.hbm_Bps,
+        'l2': (reads + writes) / hw.l2_Bps,
+    }
+    if spec.epilogue_cycles_per_tile:
+        services['epilogue'] = tiles * spec.epilogue_cycles_per_tile / core_rate
+    if any(not math.isfinite(s) or s <= 0 for s in [now / clock, *services.values()]):
+        raise ValueError('Service durations must be finite and positive')
+    return {
+        'model_kind': 'synchronous_gemm_tile_pipeline',
+        'workload': spec.model_dump(),
+        'accounting': {
+            'useful_ops': useful, 'executed_ops': executed, 'padding_ops': executed - useful,
+            'hbm_read_bytes': reads, 'hbm_write_bytes': writes, 'hbm_bytes': reads + writes,
+            'l2_bytes': reads + writes, 'mte1_bytes': local, 'required_buffer_bytes': required,
+            'output_tiles': tiles, 'waves': waves, 'k_tiles_per_output': slices,
+        },
+        'resource_demands': [
+            {'resource': name, 'service_s': seconds,
+             'kind': 'compute' if name in ('cube', 'epilogue') else 'memory',
+             'source': spec.source, 'evidence_kind': 'assumed'}
+            for name, seconds in services.items()
+        ],
+        'pipeline_cycles': now, 'dependency_floor_s': now / clock,
+        'stage_busy_cycles': busy, 'timeline': timeline,
+        'timeline_truncated': waves * (slices * 3 + 1 + bool(spec.epilogue_cycles_per_tile)) > len(timeline),
+        'limitations': [
+            'Synchronous row-major output waves, no split-K or prefetch across waves. Timeline groups stages by K slice.',
+            'Packed inputs and output share dtype. L1 zero-pads edge tiles, L0C holds 32-bit accumulators.',
+            'No cache reuse, bank conflicts, spills or instruction simulation. HBM/L2 see identical valid bytes.',
+            'Isolated schedule excludes launch. External contention uses aggregate demands and a fixed schedule floor.',
+        ],
+    }
+
+
+def operator_document(result: dict, *, kernel: str, trace_id: str) -> dict:
+    """Build one GEMM operation for the scoped operator-trace binder."""
+    if not kernel.strip() or not trace_id.strip():
+        raise ValueError('kernel and trace_id must be nonempty')
+    workload, work = result['workload'], result['accounting']
+    return {
+        'id': trace_id,
+        'source': {'status': 'assumed', 'description': 'Modeled GEMM tile pipeline. ' + workload['source']},
+        'operations': [{
+            'kernel': kernel, 'matmul': workload['matmul'], 'flops': work['useful_ops'],
+            'memory_bytes': work['hbm_bytes'], 'resource_demands': result['resource_demands'],
+            'dependency_floor_s': result['dependency_floor_s'],
+            'implementation': {'tile_pipeline': workload},
+        }],
+    }

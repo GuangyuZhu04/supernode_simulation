@@ -1,9 +1,10 @@
-"""Deterministic fluid, operator-granularity discrete-event simulation.
+"""Deterministic discrete-event simulation with optional packet queues.
 
 Each event advances from zero to one. Its ``work`` is charged to every
 resource simultaneously; normalized max-min fairness shares each event's
 fraction of its solo roofline rate among contending events. This is a multi-resource
-roofline approximation, not a packet or instruction simulator.
+roofline approximation. Packet mode submits one service per busy directed
+link, using the same clock and shared resources as compute events.
 """
 from __future__ import annotations
 
@@ -14,6 +15,7 @@ from itertools import chain
 from typing import Any
 
 from .core import Graph
+from .packet import Hop, PacketNetwork
 from .route_schedule import RouteWindow
 
 
@@ -142,6 +144,13 @@ def simulate(graph: Graph, *, retain_event_payload: bool = True,
     aborts = graph.metadata.get('recovery_abort_times', {})
     switches = sorted(reroutes, key=lambda window: window.start, reverse=True)
     backups = {}
+    packets = None
+    if 'packet_simulation' in graph.metadata:
+        if stop_at_s is not None or reroutes or aborts or qos_weights:
+            raise ValueError('packet_simulation requires uninterrupted execution with FIFO arbitration')
+        if any(resource.capacity_schedule for resource in graph.resources.values()):
+            raise ValueError('packet_simulation requires fixed resource capacities')
+        packets = PacketNetwork(events, graph.metadata['packet_simulation'])
 
     def result(status: str) -> dict[str, Any]:
         metrics = {}
@@ -154,6 +163,7 @@ def simulate(graph: Graph, *, retain_event_payload: bool = True,
                 "utilization": work_done[key] / available if available > 0 else 0.0,
             }
         return {
+            **({'packet_simulation': packets.stats} if packets is not None else {}),
             "status": status, "duration_s": now, "trace": trace,
             "trace_payload_fields_omitted": [] if retain_event_payload else ['work', 'allocations', 'releases'],
             "memory_log": memory_log,
@@ -276,6 +286,9 @@ def simulate(graph: Graph, *, retain_event_payload: bool = True,
     ready_timing = {eid: {"dependency_ready_s": 0.0, "slot_wait_s": 0.0, "memory_wait_s": 0.0}
                     for eid in ready}
     while completed_count < len(events):
+        if packets is not None:
+            for eid in packets.advance(now):
+                active[eid]["remaining"] = 0.
         if changes and changes[-1][0] <= now:
             changed = set()
             while changes and changes[-1][0] <= now:
@@ -375,6 +388,9 @@ def simulate(graph: Graph, *, retain_event_payload: bool = True,
             active[eid] = {"start": now, "ready": now + event.startup_s, "remaining": 1.0,
                            "service": _prepare_service(event.work, capacities),
                            "admission_timing": ready_timing.pop(eid)}
+            if packets is not None and 'packet_route' in event.metadata:
+                packets.admit(event, now)
+                active[eid]["ready"] = now
             admitted = True
         if admitted or finished:
             continue
@@ -387,10 +403,23 @@ def simulate(graph: Graph, *, retain_event_payload: bool = True,
                 break
             return fail("error", "scheduler_deadlock", "No executable event remains")
         working = {eid: state["service"] for eid, state in active.items() if now >= state["ready"]}
+        if packets is not None:
+            # Dispatch only after all zero-time admissions at this timestamp.
+            packets.dispatch(now)
+            for eid in packets.outstanding:
+                del working[eid]
+            for hop in packets.running.values():
+                working[hop] = _prepare_service(hop.work, capacities)
         rates = (weighted_fabric_rates(working, capacities, qos_weights, _max_min_rates)
                  if qos_weights and len(working) > 1 else _max_min_rates(working, capacities))
         intervals = [state["ready"] - now for state in active.values() if state["ready"] > now]
-        intervals.extend(active[eid]["remaining"] / rate for eid, rate in rates.items() if rate > 0)
+        if packets is None:
+            intervals.extend(active[eid]["remaining"] / rate for eid, rate in rates.items() if rate > 0)
+        else:
+            if packets.pending:
+                intervals.append(packets.pending[0][0] - now)
+            intervals.extend((eid.remaining if isinstance(eid, Hop) else active[eid]["remaining"]) / rate
+                             for eid, rate in rates.items() if rate > 0)
         if aborts:
             intervals.extend(aborts[eid] - now for eid in active.keys() & aborts.keys())
         if not intervals:
@@ -417,17 +446,22 @@ def simulate(graph: Graph, *, retain_event_payload: bool = True,
             return fail("error", "invalid_time_step", "Nonfinite or negative simulation time step")
         busy_resources: set[str] = set()
         for eid, rate in rates.items():
-            remaining = active[eid]["remaining"]
+            is_hop = packets is not None and isinstance(eid, Hop)
+            remaining = eid.remaining if is_hop else active[eid]["remaining"]
             progress = min(remaining, delta * rate)
-            if completion_tolerance == 0 and rate > 0 and remaining / rate <= delta:
+            if (is_hop or completion_tolerance == 0) and rate > 0 and remaining / rate <= delta:
                 progress = remaining
-            active[eid]["remaining"] -= progress
+            if is_hop:
+                eid.remaining -= progress
+            else:
+                active[eid]["remaining"] -= progress
             if stop_at_s is not None or reroutes or eid in aborts:
                 # Subtraction from 1 loses short prefixes of very long events.
                 active[eid]["progress"] = active[eid].get("progress", 0.0) + progress
                 if reroutes:
                     active[eid]['last_rate'] = rate
-            for key, amount in events[eid].work.items():
+            work = eid.work if is_hop else events[eid].work
+            for key, amount in work.items():
                 work_done[key] += amount * progress
                 if amount > 0 and progress > 0:
                     busy_resources.add(key)

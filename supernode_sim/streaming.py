@@ -108,6 +108,8 @@ def run_streaming(config: Config | dict, *, phase: str = 'all',
     if phase not in ('all', 'prefill', 'decode'):
         raise ValueError("phase must be 'all', 'prefill', or 'decode'")
     spec = config if isinstance(config, Config) else Config.model_validate(config)
+    if spec.hardware.packet_simulation is not None:
+        raise ValueError('packet_simulation requires ordinary simulate. Streaming does not retain packet queues.')
     if spec.execution.features.megakernel.enabled or spec.execution.features.prefill_decode_disaggregation.enabled:
         raise ValueError('Megakernel fusion and prefill/decode disaggregation require ordinary simulate; streaming graph boundaries do not implement these features')
     if spec.workload.scenario != 'inference' or spec.model.architecture is None:

@@ -53,7 +53,7 @@ SU 图的终端是同一 SU 的 NPU。SO 域内图的终端按 SU 索引排序�
 - `clos/fat_tree` 均为终端 → leaf → spine 的两层流体容量抽象，支持多个 spine；确定性最短跳选择一条路径，不进行 ECMP。`leaf_size` 是每个 leaf 的最大终端数：例如 SO 域有 2 个 SU 网关和 1 个域网关共 3 个终端，`leaf_size: 2` 产生终端数为 2、1 的两个 leaf。自然语言若要求每个 leaf 恰好满配，应指出终端数不整除的冲突或澄清，不能补造终端。
 - Clos leaf 上联总容量取 `uplink_Bps`，省略时取 `bandwidth_Bps * leaf_size`。leaf 到每个 spine 的边使用此速率，并由按方向的 shared group 限制所有 spine 边的总容量；增添 spine 不增加 leaf 聚合容量。
 - 每个 SU 的 SO attachment 按发送/接收方向共享总容量 `scale_out.uplink_Bps`；省略时取 `scale_out.bandwidth_Bps * (su_size / npus_per_host)`。SO 主机 NIC 使用 `scale_out.injection_Bps * efficiency`。`scale_out.uplink_Bps` 也约束 SO Clos 的 leaf 聚合上联；不能把它解释为两项可相加的额外带宽。
-- 链路有效容量为原始速率乘 `efficiency`。拓扑使用各边延迟累加；交换机没有额外的包级处理、队列或 buffer 模型。
+- 链路有效容量为原始速率乘 `efficiency`。默认调度累加各边延迟。需要逐跳排队时，在编译后的原生场景中配置 [`hardware.packet_simulation`](../../../references/packet-simulation.md)，使用无限 FIFO 和存储转发。
 
 不要仅凭“Clos”或“Fat-tree”名称补出交换芯片端口数、完整生产布线、oversubscription、协议、实测延迟或 SLO。
 

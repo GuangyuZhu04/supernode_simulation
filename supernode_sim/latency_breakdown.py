@@ -37,10 +37,10 @@ def latency_breakdown_metadata() -> dict[str, Any]:
             "A matched collective call timer is a concurrent completion lower bound, classified as other communication when it dominates. Its whole-call measurement may include pack/unpack; it is not split into unsupported fabric or compute measurements.",
             "Components are additive wall-clock seconds on one observed latest-finishing dependency path; parallel ranks/events are not summed. Equal completion times choose the lexically smallest event ID.",
             "TTFT uses [0, first-token completion]. TPOT is the mean of consecutive output-token windows; aggregate TTFT and TPOT each select the same worst request as the scalar metric, not the maximum of each component.",
-            "Compute includes operator-local memory service and launch time. Transfer baseline uses the maximum work/capacity resource time, attributed to that bottleneck's path domain; equal resource times choose the lexically smallest resource ID. Endpoint memory bottlenecks are other communication, not fabricated network time.",
+            "Compute includes operator-local memory service and launch time. Fluid transfer baseline uses the maximum work/capacity resource time, attributed to that bottleneck's path domain. Equal resource times choose the lexically smallest resource ID. Endpoint memory bottlenecks are other communication.",
             "Path startup is allocated by link-domain latency. node means one CPU host and its attached NPUs; scale-up means inter-host SU links, and scale-out follows SO links regardless of host numbering.",
             "Dependency fan-in waiting is already represented by the selected predecessor and is not added again. Synchronization includes explicit barrier startup only; zero-duration barriers can therefore report zero synchronization time.",
-            "Resource contention is active work duration minus solo roofline time. Slot wait takes precedence when slot and memory admission both block. A window clipping part of an event prorates its service/contending share or admission wait reasons; exact sub-event progress is not retained.",
+            "For fluid service, resource contention is active work duration minus solo roofline time. Packet transfers attribute their entire interval including queues to communication, using other for mixed paths. Slot wait takes precedence when slot and memory admission both block. A window clipping part of an event prorates its service/contending share or admission wait reasons.",
             "Fixed-batch model: no arrival queue, tokenization, serving frontend, or unmodeled host scheduling delay. TPOP is an alias of TPOT (time per output token), excluding the first token.",
             "operator_breakdown refines the same window by phase/component/operator. Compute and memory overlap: baseline service is assigned to the limiting resource, not summed. Kernel launch, waits and contention are separate; opaque kernel profile time remains unattributed_service_s. Operator shares divide by the window; internal shares divide by that operator's attributed time.",
         ],
@@ -169,6 +169,14 @@ class _WindowAttributor:
             costs["scheduling_wait_s"] += slot * scale
             costs["memory_wait_s"] += memory * scale
             costs["other_s"] += max(0.0, clipped_wait - (slot + memory) * scale)
+        if 'packet_route' in event.metadata:
+            # Filling/draining a pipeline is not fluid contention. Attribute
+            # the observed parent interval once, including its queue waits.
+            elapsed = self._overlap(event_start, event_end, start, end)
+            domains = {self._resource_domain(event, edge['resource']) for edge in event.metadata['packet_route']}
+            parts[_domain_component(domains.pop() if len(domains) == 1 else 'other')] += elapsed
+            costs['communication_s'] += elapsed
+            return
         startup_end = min(event_end, event_start + event.startup_s)
         clipped_startup = self._overlap(event_start, startup_end, start, end)
         transfer = event.metadata.get("type") == "transfer"

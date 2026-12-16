@@ -1,0 +1,50 @@
+# Synthetic 2-rank training. Output GEMM matches tile-pipeline.synthetic.json.
+model:
+  name: synthetic-packet-training
+  layers: 1
+  hidden_dim: 16
+  num_heads: 4
+  kv_heads: 2
+  head_dim: 4
+  architecture:
+    vocab_size: 32
+    attention_by_layer: [GQA]
+    ffn_by_layer: [Dense]
+    dense_intermediate_dim: 32
+hardware:
+  name: synthetic-small-device-not-a-product
+  npu_count: 2
+  su_size: 2
+  npus_per_host: 1
+  topology: clos
+  leaf_size: 1
+  scale_up:
+    bandwidth_Bps: 1000000000
+    uplink_Bps: 500000000
+    latency_s: 0.0000001
+    efficiency: 1
+  packet_simulation:
+    payload_bytes: 256
+    header_bytes: 16
+    max_packet_hops: 10000
+    trace_limit: 1000
+  npu:
+    hbm_bytes: 67108864
+    hbm_Bps: 1000000000
+    flops: {fp16: 1000000000, bf16: 1000000000, fp32: 100000000}
+    efficiency: 1
+    runtime_bytes: 65536
+    workspace_bytes: 4096
+workload:
+  scenario: training
+  batch_size: 1
+  sequence_length: 8
+  gradient_accumulation: 1
+  training_steps: 1
+execution:
+  dp: 2
+  precision: {weight: bf16, compute: bf16, gradient: bf16, activation: bf16}
+sources:
+  '*':
+    status: assumed
+    description: Synthetic two-rank DP with a four-hop SU route. All device and protocol parameters are illustrative.
