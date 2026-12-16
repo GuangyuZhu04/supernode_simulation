@@ -66,6 +66,8 @@ python -m supernode_sim simulate examples/demo_inference.yaml -o outputs/demo-in
 
 ### 训练扩展与故障恢复
 
+对 10T/20T MoE、10 万/20 万卡的多精度训练仿真，优先用 [`training-fidelity` 分级推算](references/training-fidelity.md)。它按重复层和代表卡计费。需要逐卡轨迹时另选代表性小图，用原生引擎验证。
+
 | 研究问题 | 运行与交付 |
 | --- | --- |
 | 单个超节点扩到多个，训练效率如何变化？ | `training-scaling` 从同一份已解析模型、硬件速率和软件配置出发。强扩展固定全局每步 token，弱扩展固定每卡每步 token。分列每卡发送量、每卡暴露通信、步关键路径通信和峰值 HBM。留出实测只用于评分。[跨规模训练验证](references/training.md#跨规模训练验证) |

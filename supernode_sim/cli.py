@@ -60,6 +60,10 @@ def parser() -> argparse.ArgumentParser:
             p.add_argument('--output-length', type=int, help='输出 token 数（含首 token），至少为 2')
             p.add_argument('--max-candidates', type=int, help='允许评估的最大候选数')
             p.add_argument('--engine', choices=['auto', 'simulate', 'streaming'], help='候选仿真引擎')
+    p = sub.add_parser('training-fidelity', help='分级仿真均衡 MoE 训练，按代表卡和重复层推算整步')
+    p.add_argument('manifest', type=Path)
+    p.add_argument('--levels', nargs='+', help='按指定顺序执行仿真级别，省略时运行全部级别')
+    p.add_argument('-o', '--output', type=Path, default=Path('outputs') / 'training-fidelity')
     p = sub.add_parser('training-weak-study', help='按数据集与单卡长度派生负载，研究十万卡预训练的弱扩展与有效 MFU')
     p.add_argument('manifest', type=Path)
     p.add_argument('--dataset', type=Path, help='完整序列长度与文档装箱分布，省略时输出待绑定的研究计划')
@@ -112,6 +116,13 @@ def _main(argv: list[str] | None = None) -> int:
             else:
                 print(data)
             return 0
+        if args.command == 'training-fidelity':
+            from .training_fidelity import run_training_fidelity, write_fidelity_report
+            study = run_training_fidelity(args.manifest, args.levels)
+            path = write_fidelity_report(study, args.output)
+            print(json.dumps(dict(status=study['status'], output=str(path), cases=len(study['cases']),
+                                  levels=list(study['levels'])), ensure_ascii=False))
+            return 3 if study['status'] == 'infeasible' else 0
         if args.command == 'training-weak-study':
             from .case_studies.weak_scaling.report import run_bundle
             summary = run_bundle(args.manifest, args.dataset, args.output, plan_only=args.plan_only)

@@ -81,22 +81,31 @@ class Model(Spec):
     kv_heads: Count | None = None
 
     def inventory(self):
+        """Count a homogeneous MoE stack using at most three layer templates.
+
+        Keep the canonical tensor definitions for both boundary layers (input
+        embeddings and final norm/output) and repeat only an interior layer.
+        A one-layer model owns both boundaries on the same rank-local layer.
+        """
         heads, remainder = divmod(self.hidden, self.head_dim)
         kv = self.kv_heads or heads
         if remainder or not heads or heads % kv or self.top_k > self.experts or self.reported_active > self.reported_total:
             raise ValueError('Invalid attention, expert or parameter dimensions')
-        shape = {'hidden_dim': self.hidden, 'layers': self.layers, 'num_heads': heads, 'kv_heads': kv,
+        templates = min(self.layers, 3)
+        shape = {'hidden_dim': self.hidden, 'layers': templates, 'num_heads': heads, 'kv_heads': kv,
                  'head_dim': self.head_dim, 'architecture': {'vocab_size': self.vocab,
-                 'attention_by_layer': ['MHA' if heads == kv else 'GQA'] * self.layers,
-                 'ffn_by_layer': ['MoE'] * self.layers, 'moe': {'num_experts': self.experts,
+                 'attention_by_layer': ['MHA' if heads == kv else 'GQA'] * templates,
+                 'ffn_by_layer': ['MoE'] * templates, 'moe': {'num_experts': self.experts,
                  'top_k': self.top_k, 'num_shared_experts': self.shared, 'intermediate_dim': self.intermediate}}}
-        tensors = parameter_inventory(shape)
-        total = sum(t.accounted_elements for t in tensors)
-        active = sum(t.active_elements for t in tensors)
-        routed = sum(t.accounted_elements for t in tensors if t.ep_shard)
-        layers = [0.] * self.layers
-        for t in tensors:
-            if not t.ep_shard:
+        total = active = routed = 0
+        layers = [0.] * templates
+        for t in parameter_inventory(shape):
+            copies = self.layers - 2 if templates == 3 and t.layer == 1 else 1
+            total += t.accounted_elements * copies
+            active += t.active_elements * copies
+            if t.ep_shard:
+                routed += t.accounted_elements * copies
+            else:
                 layers[t.layer] += t.accounted_elements
         return dict(total_params=total, active_params=active, active_fraction=active/total, routed_params=routed,
                     max_dense_layer_params=max(layers), kv_width=kv*self.head_dim,

@@ -1,0 +1,58 @@
+# Synthetic geometry. 1000 and 4000 divide both fleet sizes exactly.
+cards: [100000, 200000]
+su_size: 1000
+fsdp: 4000
+ep: 32
+mapping: contiguous_ep
+sequence_length: 8192
+local_sequence_length: 2048
+models:
+  10T:
+    layers: 61
+    hidden: 7168
+    experts: 1792
+    shared: 1
+    top_k: 24
+    intermediate: 4096
+    reported_total: 1.0e+13
+    reported_active: 1.53e+11
+    vocab: 131072
+    head_dim: 128
+  20T:
+    layers: 64
+    hidden: 12288
+    experts: 2048
+    shared: 1
+    top_k: 16
+    intermediate: 4096
+    reported_total: 2.0e+13
+    reported_active: 2.2e+11
+    vocab: 131072
+    head_dim: 128
+hardware:
+  fp8_flops: 2.0e+15
+  su_Bps: 4.0e+11
+  so_Bps: 1.0e+11
+  hbm_bytes: 2.88e+11
+  hbm_Bps: 9.6e+12
+  su_rtt_us: {1000: 2}
+schedule:
+  prefetch_layers: 1
+  attention_tiles: 4
+  moe_chunks: 4
+  overlap_efficiency: 0.75
+assumptions:
+  compute_efficiency: 0.65
+  hbm_efficiency: 0.8
+  su_efficiency: 0.75
+  so_efficiency: 0.7
+  so_rtt_us: 5
+  hbm_limit: 0.9
+  runtime_bytes: 8.0e+9
+  ddr_bytes_per_card: 1.28e+11
+  ddr_Bps_per_card: 8.0e+9
+  fp32_to_fp8_peak: 0.05
+  source: {status: assumed, description: Synthetic rates and memory admission.}
+source:
+  status: assumed
+  description: 形状沿用 training_weak_scaling_10t.yaml 的 MoE 假设。SU、时钟、带宽、微架构及互联均为合成参数，未做真机校准。
