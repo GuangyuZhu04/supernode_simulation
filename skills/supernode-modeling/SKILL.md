@@ -68,6 +68,8 @@ python -m supernode_sim simulate examples/demo_inference.yaml -o outputs/demo-in
 
 对 10T/20T MoE、10 万/20 万卡的多级训练仿真，优先用 [`training-fidelity` 分级推算](references/training-fidelity.md)。L0 看资源下界，L1 看依赖与通信暴露，L2 看分块与分包，L3 看缓存、Bank 冲突与 PFC/ECN，L4 看微操作、HBM 行访问、跨 Die、Flit/Credit 和可选能耗。独立清单走 CLI，调用 `scripts/benchmark_training_fidelity.py` 验证主机开销。明确区分全步推算与局部采样，需要逐卡轨迹时另选代表性小图。
 
+需要分级单步算子占比或 Chrome/Perfetto Trace 时，交付 `timeline.json` 或 `traces/*.trace.json`、`operator_trace.html` 和 `operator_breakdown.csv`。L0 按限制资源解释下界，L1–L4 按计算与暴露通信解释整步。单独标明子算子估算及其分摊依据。[单步算子 Trace](references/training-fidelity.md#单步算子-trace)
+
 | 研究问题 | 运行与交付 |
 | --- | --- |
 | 单个超节点扩到多个，训练效率如何变化？ | `training-scaling` 从同一份已解析模型、硬件速率和软件配置出发。强扩展固定全局每步 token，弱扩展固定每卡每步 token。分列每卡发送量、每卡暴露通信、步关键路径通信和峰值 HBM。留出实测只用于评分。[跨规模训练验证](references/training.md#跨规模训练验证) |

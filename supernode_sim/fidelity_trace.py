@@ -1,0 +1,172 @@
+"""Operator accounting for a single homogeneous training step.
+
+The bounded phase graph represents totals over repeated layers. A segment on
+the attribution track owns wall time exactly once. Other tracks can overlap.
+L0 only supplies resource bounds, never observations of operator order.
+"""
+from __future__ import annotations
+
+from math import fsum, isclose
+
+
+COMPUTE = {
+    'dense_and_shared': '稠密与共享专家',
+    'causal_attention': '因果 Attention',
+    'routed_experts': 'MoE 路由专家',
+    'adam': 'Adam 更新',
+}
+COMMUNICATION = {
+    'cp_kv_and_dkv': 'CP · KV / dKV',
+    'ep_dispatch_combine': 'EP · Dispatch / Combine',
+    'fsdp_ag_dense': 'FSDP · AllGather 稠密',
+    'fsdp_ag_expert': 'FSDP · AllGather 专家',
+    'fsdp_rs_dense': 'FSDP · ReduceScatter 稠密',
+    'fsdp_rs_expert': 'FSDP · ReduceScatter 专家',
+    'dp_gradient_ar': 'DP · AllReduce',
+}
+LABELS = {**COMPUTE, **COMMUNICATION}
+PARTS = {
+    'word_embeddings': 'Embedding', 'pre_norm': 'PreNorm', 'post_norm': 'PostNorm',
+    'attention.q': 'Q 投影', 'attention.k': 'K 投影', 'attention.v': 'V 投影',
+    'attention.output': 'O 投影', 'moe.router': 'MoE Router',
+    'moe.shared.gate': '共享专家 Gate', 'moe.shared.up': '共享专家 Up',
+    'moe.shared.down': '共享专家 Down', 'final_norm': 'FinalNorm',
+    'output': 'LM Head', 'moe.routed.gate': '路由专家 Gate',
+    'moe.routed.up': '路由专家 Up', 'moe.routed.down': '路由专家 Down',
+    'attention.qk': 'Q × Kᵀ', 'attention.pv': 'P × V',
+    'cp.kv': 'CP · KV', 'cp.dkv': 'CP · dKV',
+    'ep.dispatch': 'EP · Dispatch', 'ep.combine': 'EP · Combine',
+}
+RESOURCES = {'compute': '计算', 'hbm': 'HBM', 'su': 'SU', 'so': 'SO'}
+GATHER = ('fsdp_ag_dense', 'fsdp_ag_expert')
+SCATTER = ('fsdp_rs_dense', 'fsdp_rs_expert')
+
+
+def _detail_weights(case):
+    # Splits follow the model's FLOP and call formulas. These are display
+    # estimates within a parent budget, not additional kernel launches.
+    parts = {key: ('active_parameters', weights) for key, weights in
+             case['inventory']['active_params_by_operator'].items()}
+    parts.update({
+        'causal_attention': ('attention_flops', {'attention.qk': 1, 'attention.pv': 1}),
+        'cp_kv_and_dkv': ('equal_payload_calls', {'cp.kv': 3, 'cp.dkv': 1}),
+        'ep_dispatch_combine': ('equal_payload_calls', {'ep.dispatch': 3, 'ep.combine': 3}),
+    })
+    return parts
+
+
+def _split(start, end, weights):
+    """Cut a time interval at cumulative weights, keeping endpoints shared."""
+    total = fsum(weights.values())
+    if total <= 0:
+        return
+    cursor, cumulative = start, 0.
+    positive = [(key, value) for key, value in weights.items() if value > 0]
+    for i, (key, value) in enumerate(positive):
+        cumulative += value
+        right = end if i == len(positive)-1 else min(end, start + (end-start)*(cumulative/total))
+        yield key, cursor, right
+        cursor = right
+
+
+def _bound_segments(case):
+    # Stacking within each resource is a visualization of demand. All
+    # resource lanes start at zero; only the limiting one owns step time.
+    for lane, weights in case['resource_service_by_operator_s'].items():
+        for key, start, end in _split(0., case['resource_bounds_s'][lane], weights):
+            yield dict(operator=key, lane=lane, stage=lane, start_s=start, end_s=end,
+                       overlap=None)
+
+
+def _scheduled_segments(case):
+    services = case['comm_service_by_collective_s']
+    for stage, node in case['phase_graph'].items():
+        if not node['duration_s']:
+            continue
+        hidden = stage.endswith('_overlap') or stage.startswith('prefetch_')
+        if stage == 'gather_exposed' or stage.startswith('prefetch_'):
+            # The phase graph combines dense/expert FSDP. Allocate both the
+            # exposed and prefetch windows in proportion to the two services.
+            names = GATHER
+        elif stage == 'reduce_scatter':
+            names = SCATTER
+        else:
+            names = (stage.removesuffix('_exposed').removesuffix('_overlap'),)
+        weights = {k: 1. if k in COMPUTE else services[k] for k in names}
+        end = case['step_time_s'] if stage == 'adam' else node['end_s']
+        for key, left, right in _split(node['start_s'], end, weights):
+            yield dict(operator=key, lane='compute' if key in COMPUTE else 'communication',
+                       stage=stage, start_s=left, end_s=right, overlap=hidden)
+
+
+def step_trace(case):
+    if case['status'] != 'feasible':
+        return dict(available=False, reason=case.get('reason', 'step_unavailable'),
+                    operators=[], segments=[])
+    step = case['step_time_s']
+    bound = case['level'] == 'L0'
+    limiting = max(RESOURCES, key=case['resource_bounds_s'].get) if bound else None
+    segments = list(_bound_segments(case) if bound else _scheduled_segments(case))
+    for seg in segments:
+        seg['attributed'] = seg['lane'] == limiting if bound else not seg['overlap']
+    details = _detail_weights(case)
+    rows = []
+    for key, label in LABELS.items():
+        local = key in COMPUTE
+        if bound:
+            by_lane = {lane: weights.get(key, 0.) for lane, weights in
+                       case['resource_service_by_operator_s'].items()}
+            service = max(by_lane.values())
+            attributed, overlap = by_lane[limiting], None
+        else:
+            by_lane = {}
+            service = case['operator_service_s' if local else 'comm_service_by_collective_s'][key]
+            overlap = fsum(s['end_s']-s['start_s'] for s in segments
+                           if s['operator'] == key and s['overlap'])
+            overlap = min(service, overlap)
+            attributed = service - overlap
+        row = dict(operator=key, label=label, kind='compute' if local else 'communication',
+                   service_s=service, attributed_s=attributed, overlap_s=overlap,
+                   share_pct=100*attributed/step, resource_s=by_lane, parts=[])
+        if key in details:
+            method, weights = details[key]
+            total = fsum(weights.values())
+            for name, amount in weights.items():
+                ratio = amount/total
+                row['parts'].append(dict(operator=name, label=PARTS[name], method=method,
+                    fraction=ratio, service_s=service*ratio, attributed_s=attributed*ratio,
+                    overlap_s=None if bound else overlap*ratio, share_pct=row['share_pct']*ratio))
+        rows.append(row)
+    if not isclose(fsum(row['attributed_s'] for row in rows), step, rel_tol=1e-10):
+        raise ValueError('Operator attribution does not cover the modeled step')
+    return dict(available=True, step_time_s=step, limiting_resource=limiting,
+                basis='resource_lower_bound' if bound else 'representative_schedule',
+                operators=rows, segments=segments)
+
+
+def trace_lanes(trace):
+    """One definition of visible tracks for both the browser and Trace Event JSON."""
+    bound = trace['limiting_resource']
+    if bound:
+        for key, name in RESOURCES.items():
+            yield key, name + ' 需求' + (' · 限制资源' if key == bound else ''), [
+                s for s in trace['segments'] if s['lane'] == key]
+    else:
+        yield 'attribution', '步时归因 · 100%', [s for s in trace['segments'] if s['attributed']]
+        for key, name in [('compute', '计算'), ('communication', '通信 · 含重叠')]:
+            yield key, name, [s for s in trace['segments'] if s['lane'] == key]
+    # Keep proportional estimates off the modeled service tracks.
+    parents = {row['operator']: row for row in trace['operators']}
+    detail_lanes = RESOURCES if bound else {'compute': '计算', 'communication': '通信'}
+    for lane, title in detail_lanes.items():
+        parts = []
+        for s in trace['segments']:
+            if s['lane'] != lane:
+                continue
+            parent = parents[s['operator']]
+            weights = {p['operator']: p['fraction'] for p in parent['parts']}
+            for op, left, right in _split(s['start_s'], s['end_s'], weights):
+                parts.append({**s, 'operator': op, 'parent': parent['operator'],
+                              'start_s': left, 'end_s': right})
+        if parts:
+            yield lane+'_detail', title+'细分 · 估算', parts

@@ -8,6 +8,27 @@ python -m supernode_sim training-fidelity examples/training_fidelity.yaml --leve
 
 省略 `--levels` 可执行全部支持的级别。查看 `report.md`、`cases.csv` 和 `result.json`。在结果的 `config` 中核对所有输入，在 `cases[].expansion` 中核对实际展开量。各级共用一份逻辑工作量与容量账本。
 
+## 单步算子 Trace
+
+```powershell
+python -m supernode_sim training-fidelity examples/training_fidelity.yaml -o outputs/levels
+```
+
+1. 打开 `outputs/levels/operator_trace.html`，选择模型、卡数和级别。点时间条或算子行联动高亮，点“定位区间”查看短算子。切换“整步”“计算内部”“通信内部”时，分母依次为单步时长、全部计算服务时长、含重叠的全部通信服务时长。L0 使用独立资源分母。页面可以离线使用，下载当前场景或全部场景的 JSON。
+2. 在 Chrome 地址栏输入 `chrome://tracing`，点 **Load** 选 `timeline.json` 或 `traces/` 目录下的单个 `.trace.json`。若浏览器提示内部调试页未启用，可按其提示查看 `chrome://chrome-urls`，或在 [Perfetto](https://ui.perfetto.dev/) 选择 **Open trace file**。导入前请区分普通 `result.json` 和包含 `traceEvents` 的时间线文件。
+3. 汇总文件中每个进程代表一个独立的“模型 × 卡数 × 级别”组合，各自从 0 开始。同一场景的线程是不同展示轨道。点击切片查看算子 ID、时长、占比、重叠及可用的采样参数。Trace Event 的 `ts` 和 `dur` 单位为微秒，`args` 中时长字段标注了各自的单位。极短的相邻切片有独立显示行，避免 Chrome 将其误判为嵌套调用。
+
+| 视图 | 怎样解读 |
+|---|---|
+| L0 资源下界 | 计算、HBM、SU 和 SO 各自从零堆叠。每条轨道上的百分比以本资源总需求为分母。最长轨道决定步时下界，并列按计算、HBM、SU、SO 顺序择一。其他资源上的算子仍有工作量。没有可推断的实际执行顺序。 |
+| L1–L4 步时归因 | 在“步时归因”轨道按计算优先归因，通信只计未被计算掩盖的部分，合计 100%。FSDP 的稠密和专家 AllGather 按各自服务时间比例分摊暴露区间和预取区间。ReduceScatter 同样按服务时间分拆。 |
+| 计算、通信 | 采用 `phase_graph` 聚合的代表卡全步时间，合并重复层。通信服务含预取和 CP/EP 重叠时间，斜纹表示被掩盖部分。禁止跨轨道累加或把 `operator_share_pct` 按事件重复求和。 |
+| 子算子估算 | 稠密、共享和路由专家组按活跃参数拆分，QK 与 PV 按计算量等分，KV 与 dKV 按等载荷调用次数 3∶1 拆分，Dispatch 与 Combine 各半。细分在父区间内按权重排布，不能据此推断指令顺序、单核实测时延或跨层先后。 |
+
+`operator_breakdown.svg` 总览每个场景的算子构成。`operator_breakdown.csv` 的 `granularity=group` 行可按场景汇总，`estimated_part` 行只能替换对应父项。用 `attributed_s / step_time_s × 100` 核对 `share_pct`，`service_s` 表示服务需求（L0 为单算子各资源需求最大值），`overlap_s` 在 L0 留空。程序读取 `result.json` 的 `cases[].operator_trace`。失败场景保留原因，不生成时间切片。合并图只依赖固定的算子和阶段类别，规模增加时不展开所有层、卡或报文。
+
+原生 `simulate` 用户仍可导入该命令输出的 `timeline.json` 查看实际调度的仿真事件。需要大图的所有原始事件时用 `--full-detail`，不要把原生逐事件输出与上述分级估算混用。
+
 ## 适用范围
 
 - [清单](../../../examples/training_fidelity.yaml) 保留弱扩展研究的模型假设，10T、20T 是标称量，按形状推得约 9.649T、19.844T。精确参训 100000、200000 卡，采用合成 SU1000、FSDP4000、EP32，外层 DP 为 25、50。换成其他 SU 时须同时核对卡数和 `su_rtt_us`。不自动取整。单卡 2048 token，完整序列 8192，CP4。固定每卡负载，卡数翻倍时全局 batch 也翻倍。

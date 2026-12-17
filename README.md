@@ -2,6 +2,8 @@
 
 [分级训练仿真](skills/supernode-modeling/references/training-fidelity.md) 可用 `python -m supernode_sim training-fidelity examples/training_fidelity.yaml -o outputs/levels` 比较 10T/20T MoE 在 10 万、20 万卡上的步时、MFU 和 HBM。该入口使用均衡代表卡与重复层数量，避免按全机器和全部参数展开执行图。
 
+**[下载 Chrome Trace 示例](docs/examples/training-fidelity/timeline.json)**，在 `chrome://tracing` 选择 **Load** 导入。汇总文件按模型、卡数和级别划分为 20 个独立进程。运行上面的命令后，也可以打开 `outputs/levels/operator_trace.html` 离线查看算子排行、放大时间线并下载单场景 JSON。[离线 HTML 示例](docs/examples/training-fidelity/operator_trace.html) · [算子占比图](docs/examples/training-fidelity/operator_breakdown.svg) · [Trace 轨道与分母说明](skills/supernode-modeling/references/training-fidelity.md#单步算子-trace)
+
 通过 `--levels L0 L1 L2 L3 L4` 选择整步下界、算子与集合通信、分块与分包、缓存与拥塞控制、微操作与信用流控。高精度级别在固定窗口内模拟局部机制，按工作量推算全步。对照[五级训练结果](docs/examples/training-fidelity/report.md)和[仿真主机开销](docs/examples/training-fidelity/benchmark.md)。后者可用 `python scripts/benchmark_training_fidelity.py --repeats 11` 重跑。规模上限针对规则布局的 `training-fidelity`，原生 `simulate` 仍用于小规模完整事件追踪。
 
 训练仿真的 `report.md` 和 Web 结果页均展示百分比堆叠图。完整数值记录在 `training_summary.json`，包含峰值卡 HBM 构成、平均步关键路径、各卡空泡、计算算子及暴露通信算子占比。可在仓库根目录运行 `python -m supernode_sim simulate examples/training_overlap_qos.yaml -o outputs/training-overlap` 复现这组 8 卡合成示例。[示例图表](docs/examples/training-overlap-qos/training_breakdown.svg) · [结果记录](docs/examples/training-overlap-qos/training_summary.json)

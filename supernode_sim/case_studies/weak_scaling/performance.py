@@ -147,20 +147,28 @@ def healthy(model, inv, hw, assumptions, schedule, work, *, cards, su, rtt_us, e
     host_time = 24*owned/assumptions.ddr_Bps_per_card if ddr else 0.
     su_total = sum(t['su_bytes'] for t in traffic.values())
     so_total = sum(t['so_bytes'] for t in traffic.values())
+    if describe_templates or probes is not None:
+        result['operator_work_per_rank'] = {
+            key: dict(flops=f, hbm_bytes=size) for key, (f, size) in demands.items()}
     if aggregate_only:
         hbm_bytes = sum(size for _, size in demands.values())
         bounds = dict(compute=sum(compute_s.values()), hbm=hbm_bytes/hbm_rate,
                       su=su_total/(hw.su_Bps*assumptions.su_efficiency),
                       so=so_total/(hw.so_Bps*assumptions.so_efficiency), ddr=host_time)
         step = max(bounds.values())
+        if describe_templates:
+            # L0 has four independent budgets, no scheduled start times.
+            result['resource_service_by_operator_s'] = {
+                'compute': compute_s,
+                'hbm': {key: size/hbm_rate for key, (_, size) in demands.items()},
+                'su': {key: t['su_bytes']/(hw.su_Bps*assumptions.su_efficiency) for key, t in traffic.items()},
+                'so': {key: t['so_bytes']/(hw.so_Bps*assumptions.so_efficiency) for key, t in traffic.items()},
+            }
         return dict(result, status='feasible', resource_bounds_s=bounds, step_time_s=step,
                     hbm_access_bytes=hbm_bytes, su_sent_bytes=su_total, so_sent_bytes=so_total,
                     mfu=useful_flops/(hw.fp8_flops*step), training_flops_per_step=useful_flops*cards,
                     executed_model_flops_per_step=(8*act*work['processed_tokens']+
                                                    16*h*layers*work['processed_pairs'])), None
-    if describe_templates or probes is not None:
-        result['operator_work_per_rank'] = {
-            key: dict(flops=f, hbm_bytes=size) for key, (f, size) in demands.items()}
     if probes is not None:
         operator = probes.operators(result['operator_work_per_rank'], operator, flops_rate, hbm_rate)
     result.update(status='feasible', useful_flops_per_rank=useful_flops,

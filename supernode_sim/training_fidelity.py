@@ -14,6 +14,7 @@ from .config import Source, Spec, read_data
 from .fidelity_compute import ComputeSpec, compute_probe
 from .fidelity_energy import EnergySpec, project_energy
 from .fidelity_network import NetworkSpec, network_probe
+from .fidelity_trace import step_trace
 
 
 LEVELS = {
@@ -182,14 +183,14 @@ def run_case(study: FidelityStudy, name: str, cards: int, level: str) -> dict:
     if level not in LEVELS or cards not in study.cards or name not in study.models:
         raise ValueError('Choose a supported level and a model/card count in the manifest')
     model, hw = study.models[name], study.hardware
-    inv = model.inventory()
+    inv = model.inventory(include_operator_weights=True)
     bucket = Bucket(name='fixed', sequence_length=study.sequence_length)
     work = bucket.workload(study.local_sequence_length, cards)
     rates = study.assumptions.model_copy(update=hw.calibrated_efficiencies)
     probes = _Probes(study, model, int(level[1:])) if level not in ('L0', 'L1') else None
     perf, _ = healthy(model, inv, hw, rates, study.schedule, work, cards=cards, su=study.su_size,
                       rtt_us=hw.su_rtt_us[study.su_size], ep=study.ep, fsdp=study.fsdp,
-                      mapping=study.mapping, aggregate_only=level == 'L0', describe_templates=level != 'L0',
+                      mapping=study.mapping, aggregate_only=level == 'L0', describe_templates=True,
                       probes=probes)
     if perf['status'] == 'feasible':
         if level != 'L0':
@@ -209,6 +210,7 @@ def run_case(study: FidelityStudy, name: str, cards: int, level: str) -> dict:
                   **perf)
     if level == 'L4' and study.energy is not None and perf['status'] == 'feasible':
         result['energy'] = project_energy(study.energy, result)
+    result['operator_trace'] = step_trace(result)
     return result
 
 
@@ -227,8 +229,11 @@ def run_training_fidelity(manifest, levels=None):
 
 
 def write_fidelity_report(result, output):
+    from .fidelity_trace_export import export_traces
+
     directory = Path(output)
     directory.mkdir(parents=True, exist_ok=True)
+    trace_files = export_traces(result, directory)
     (directory / 'result.json').write_text(
         json.dumps(result, indent=2, ensure_ascii=False, allow_nan=False), encoding='utf-8')
     cfg = result['config']
@@ -238,6 +243,25 @@ def write_fidelity_report(result, output):
              '均衡代表卡，TP=PP=1，FP8 权重、BF16 梯度、Adam 和整层重算。按形状计算参数，'
              '卡数为实际参训数。L0 吞吐与 MFU 仅为乐观上界。', '']
     lines += [f'- **{k}** {v}' for k, v in result['levels'].items()]
+    lines += ['', '## 一步训练的算子 Trace', '',
+              '[交互查看算子占比](operator_trace.html) · [算子明细 CSV](operator_breakdown.csv)', '']
+    if any(trace_files):
+        lines += ['[汇总 Chrome Trace](timeline.json) 将每个可行场景放在独立进程，起点均为 0。'
+                  '在 `chrome://tracing` 中选择 Load，或用 Perfetto 打开 JSON。'
+                  '下表可单独下载每个场景。', '',
+                  '![一步训练算子占比](operator_breakdown.svg)', '',
+                  '| 模型 | 卡数 | 级别 | 最大贡献项 | 占比 | Chrome Trace |',
+                  '|---|---:|---|---|---:|---|']
+        for c, trace_file in zip(result['cases'], trace_files):
+            if trace_file:
+                top = max(c['operator_trace']['operators'], key=lambda row: row['share_pct'])
+                lines.append(f"| {c['model']} | {c['cards']:,} | {c['level']} | {top['label']} | "
+                             f"{top['share_pct']:.2f}% | [JSON]({trace_file}) |")
+        lines += ['', 'L0 按限制资源分摊下界，各资源的堆叠顺序无时序含义。L1–L4 是代表卡的等价阶段，'
+                  '“步时归因”轨道只计计算和暴露通信。细分轨道按工作量估算，不能与父算子相加。']
+    else:
+        lines.append('所有场景均未通过容量检查，没有可导入的训练步。')
+    lines += ['', '## 训练结果']
     lines += ['', '| 模型 | 参数 T | 卡数 | 级别 | 步时 ms | token/s | MFU | HBM GB/卡 | 状态 |',
               '|---|---:|---:|---|---:|---:|---:|---:|---|']
     fields = ['model', 'cards', 'level', 'status', 'reason', 'total_params', 'active_params', 'global_batch_size',
@@ -246,13 +270,15 @@ def write_fidelity_report(result, output):
               'projected_packets', 'projected_wire_bytes', 'l2_hit_fraction', 'bank_conflict_cycles',
               'peak_buffer_bytes', 'pfc_pauses', 'ecn_marks', 'upstream_holds', 'row_hit_fraction',
               'remote_fraction', 'credit_returns', 'board_power_w', 'cluster_power_w', 'joules_per_token',
+              'trace_file', 'trace_basis',
               *result['cases'][0]['expansion']]
     with (directory / 'cases.csv').open('w', encoding='utf-8-sig', newline='') as file:
         writer = csv.DictWriter(file, fieldnames=fields, extrasaction='ignore')
         writer.writeheader()
-        for c in result['cases']:
+        for c, trace_file in zip(result['cases'], trace_files):
             writer.writerow({**c, **c['inventory'], **c['workload'], **c['expansion'],
-                             **c.get('sample_metrics', {}), **c.get('energy', {})})
+                             **c.get('sample_metrics', {}), **c.get('energy', {}),
+                             'trace_file': trace_file, 'trace_basis': c['operator_trace'].get('basis')})
             scores = (f"{c['step_time_s']*1e3:.3f} | {c['tokens_per_s']:,.0f} | {c['mfu']:.2%}"
                       if c['status'] == 'feasible' else '— | — | —')
             lines.append(f"| {c['model']} | {c['inventory']['total_params']/1e12:.3f} | {c['cards']:,} | "
