@@ -80,7 +80,7 @@ class Model(Spec):
     head_dim: Count
     kv_heads: Count | None = None
 
-    def inventory(self):
+    def inventory(self, *, include_operator_weights=False):
         """Count a homogeneous MoE stack using at most three layer templates.
 
         Keep the canonical tensor definitions for both boundary layers (input
@@ -99,15 +99,24 @@ class Model(Spec):
                  'top_k': self.top_k, 'num_shared_experts': self.shared, 'intermediate_dim': self.intermediate}}}
         total = active = routed = 0
         layers = [0.] * templates
+        weights = {'dense_and_shared': {}, 'routed_experts': {}}
         for t in parameter_inventory(shape):
             copies = self.layers - 2 if templates == 3 and t.layer == 1 else 1
             total += t.accounted_elements * copies
             active += t.active_elements * copies
+            if include_operator_weights:
+                # All interior layers share the same tensor names after
+                # removing the layer number. Never visit individual layers.
+                name = t.name.split('.', 2)[2] if t.name.startswith('layers.') else t.name
+                name = name.removesuffix('.weight')
+                group = weights['routed_experts' if t.ep_shard else 'dense_and_shared']
+                group[name] = group.get(name, 0.) + t.active_elements * copies
             if t.ep_shard:
                 routed += t.accounted_elements * copies
             else:
                 layers[t.layer] += t.accounted_elements
-        return dict(total_params=total, active_params=active, active_fraction=active/total, routed_params=routed,
+        return dict(**({'active_params_by_operator': weights} if include_operator_weights else {}),
+                    total_params=total, active_params=active, active_fraction=active/total, routed_params=routed,
                     max_dense_layer_params=max(layers), kv_width=kv*self.head_dim,
                     reported_total=self.reported_total, reported_active=self.reported_active,
                     reported_active_fraction=self.reported_active/self.reported_total,

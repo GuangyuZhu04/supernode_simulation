@@ -1,5 +1,15 @@
 # 分级 MoE 训练仿真
 
+[汇总 Chrome Trace](timeline.json) · [离线交互视图](operator_trace.html) · [轨道语义与复跑](../../../skills/supernode-modeling/references/training-fidelity.md#单步算子-trace)
+
+下载 JSON 后在 `chrome://tracing` 选择 Load。也可单独下载 HTML，在本地切换模型、卡数和级别，导出所选场景的 Trace。L0 展示各资源下界，L1–L4 采用代表卡的聚合阶段，细分算子按工作量分摊。
+
+时间构成轨道将整步划分为仅计算、仅通信和 Overlap。L1–L4 可在 Overlap 轨道查看计算与通信的配对。两条服务轨道均包含重叠时间，三项占比只在时间构成轨道上相加。
+
+![仅计算、仅通信和重叠的单步占比](step_activity.svg)
+
+![一步训练中的算子占比](operator_breakdown.svg)
+
 形状沿用 training_weak_scaling_10t.yaml 的 MoE 假设。SU、时钟、带宽、微架构及互联均为合成参数，未做真机校准。
 
 每个 SU 有 1,000 卡，FSDP 域 4,000 卡，EP 32。完整序列 8,192，每卡 2,048 token。

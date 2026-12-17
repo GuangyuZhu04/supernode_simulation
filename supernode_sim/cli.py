@@ -121,6 +121,8 @@ def _main(argv: list[str] | None = None) -> int:
             study = run_training_fidelity(args.manifest, args.levels)
             path = write_fidelity_report(study, args.output)
             print(json.dumps(dict(status=study['status'], output=str(path), cases=len(study['cases']),
+                                  operator_trace=str(args.output/'operator_trace.html'),
+                                  timeline=(str(args.output/'timeline.json') if study['status'] != 'infeasible' else None),
                                   levels=list(study['levels'])), ensure_ascii=False))
             return 3 if study['status'] == 'infeasible' else 0
         if args.command == 'training-weak-study':
