@@ -171,6 +171,18 @@ def step_trace(case):
     segments = list(_bound_segments(case) if bound else _scheduled_segments(case))
     for seg in segments:
         seg['attributed'] = seg['lane'] == limiting if bound else not seg['overlap']
+    activity = _activity(case, segments)
+    # Relate both sides of each intersection to the original operators.
+    # This is service time, distinct from the compute-first cost attribution.
+    partners = {key: {} for key in LABELS}
+    if not bound:
+        for span in activity['intervals']:
+            if span['state'] != 'overlap':
+                continue
+            compute, comm = span['compute_operator'], span['communication_operator']
+            for key, other in ((compute, comm), (comm, compute)):
+                times = partners[key]
+                times[other] = times.get(other, 0.) + (span['end_s']-span['start_s'])
     details = _detail_weights(case)
     rows = []
     for key, label in LABELS.items():
@@ -190,6 +202,10 @@ def step_trace(case):
         row = dict(operator=key, label=label, kind='compute' if local else 'communication',
                    service_s=service, attributed_s=attributed, overlap_s=overlap,
                    share_pct=100*attributed/step, resource_s=by_lane, parts=[])
+        if not bound:
+            concurrent = min(service, fsum(partners[key].values()))
+            row.update(exclusive_s=service-concurrent, concurrent_s=concurrent,
+                       overlap_partners_s=partners[key])
         if key in details:
             method, weights = details[key]
             total = fsum(weights.values())
@@ -203,33 +219,21 @@ def step_trace(case):
         raise ValueError('Operator attribution does not cover the modeled step')
     return dict(available=True, step_time_s=step, limiting_resource=limiting,
                 basis='resource_lower_bound' if bound else 'representative_schedule',
-                operators=rows, segments=segments, activity=_activity(case, segments))
+                operators=rows, segments=segments, activity=activity)
 
 
 def trace_lanes(trace):
     """One definition of visible tracks for both the browser and Trace Event JSON."""
     bound = trace['limiting_resource']
-    # Merge adjacent identical states for a legible overview. The separate
-    # Overlap track retains every intersecting operator pair.
-    runs, pairs = [], []
-    for interval in trace['activity']['intervals']:
-        if runs and runs[-1]['state'] == interval['state']:
-            runs[-1]['end_s'] = interval['end_s']
-        else:
-            runs.append({k: interval[k] for k in ('start_s', 'end_s', 'state')})
-        if interval['state'] == 'overlap':
-            pairs.append(interval)
-    yield 'activity', '理想构成 · 100%' if bound else '时间构成 · 100%', runs
+    # Keep the original operator tracks first, including their thread order.
     if bound:
         for key, name in RESOURCES.items():
             yield key, name + ' 需求' + (' · 限制资源' if key == bound else ''), [
                 s for s in trace['segments'] if s['lane'] == key]
     else:
-        for key, name in [('compute', '计算 · Compute'), ('communication', '通信 · Communication')]:
-            yield key, name, [s for s in trace['segments'] if s['lane'] == key]
-    yield 'overlap', 'Overlap · 理想重叠' if bound else 'Overlap · 重叠配对', pairs
-    if not bound:
         yield 'attribution', '步时归因 · 100%', [s for s in trace['segments'] if s['attributed']]
+        for key, name in [('compute', '计算'), ('communication', '通信 · 含重叠')]:
+            yield key, name, [s for s in trace['segments'] if s['lane'] == key]
     # Keep proportional estimates off the modeled service tracks.
     parents = {row['operator']: row for row in trace['operators']}
     detail_lanes = RESOURCES if bound else {'compute': '计算', 'communication': '通信'}
@@ -245,3 +249,13 @@ def trace_lanes(trace):
                               'start_s': left, 'end_s': right})
         if parts:
             yield lane+'_detail', title+'细分 · 估算', parts
+    # Do not coalesce neighbouring intervals with different operators.
+    # Both views reference the same cuts on the same representative clock.
+    activity = trace['activity']
+    intervals = activity['intervals']
+    yield 'activity', '理想构成 · 100%' if bound else '时间构成 · 100%', intervals
+    for state, title in [('compute_only', '仅计算'), ('communication_only', '仅通信'),
+                         ('overlap', 'Overlap')]:
+        title = ('理想' if bound else '') + title
+        yield state, f"{title} · {activity['share_pct'][state]:.2f}%", [
+            s for s in intervals if s['state'] == state]

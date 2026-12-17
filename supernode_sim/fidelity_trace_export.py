@@ -119,7 +119,8 @@ def chrome_events(case, index):
     else:
         info.update(compute_ms=1000*case['compute_service_s'], exposed_ms=1000*case['comm_exposed_s'],
                     scope='代表卡全步等价阶段，跨轨道时间不可累加')
-    span(track(0, '训练步下界' if bound else '代表训练步'), summary, 'training.step', 0, step, info)
+    info['activity_summary'] = summary
+    span(track(0, '训练步下界' if bound else '代表训练步'), title, 'training.step', 0, step, info)
     number = 0
     for lane, name, segments in trace_lanes(trace):
         if not segments:
@@ -139,21 +140,26 @@ def chrome_events(case, index):
             else:
                 tid = lanes[slot][0]
                 lanes[slot] = tid, end
-            if lane in ('activity', 'overlap'):
+            if lane == 'activity' or lane in ACTIVITY:
                 state = s['state']
                 args = dict(track=lane, state=state, basis=activity['basis'],
                             slice_pct_of_step=100*(end-start)/step,
                             state_total_ms=activity['totals_s'][state]*1000,
                             state_share_pct=activity['share_pct'][state])
                 label = ACTIVITY_NAMES[state]
-                if lane == 'overlap':
+                if state == 'overlap':
                     args['slice_pct_of_overlap'] = 100*(end-start)/activity['totals_s']['overlap']
-                    if not bound:
-                        comp, comm = s['compute_operator'], s['communication_operator']
-                        label = f"Overlap · {LABELS[comp]} × {LABELS[comm]}"
-                        args.update(compute_operator=comp, communication_operator=comm)
                 if bound:
                     label = '理想 · ' + label
+                else:
+                    names = []
+                    for field in ('compute_operator', 'communication_operator'):
+                        if s[field]:
+                            args[field] = s[field]
+                            names.append(LABELS[s[field]])
+                    actors = ' × '.join(names)
+                    state_label = 'Overlap' if state == 'overlap' else ACTIVITY[state]
+                    label = f'{state_label} · {actors}' if lane == 'activity' else actors
                 span(tid, label, 'training.'+lane, start, end, args)
                 continue
             key = s['operator']
@@ -177,7 +183,22 @@ def chrome_events(case, index):
                             share_of_resource_pct=100*(end-start)/case['resource_bounds_s'][resource])
                 label = f"{_percent(args['share_of_resource_pct'])} · {label}"
             else:
-                args.update(overlapped=bool(s['overlap']), operator_overlap_ms=row['overlap_s']*1000)
+                # Cost attribution hides communication only. The actual
+                # intersection, however, belongs to both service tracks.
+                args.update(overlapped=bool(s['overlap']), operator_hidden_comm_ms=row['overlap_s']*1000)
+                if 'concurrent_s' in row:
+                    # A compute group has one continuous service slice. A
+                    # communication group can have both exposed and hidden slices.
+                    concurrent = (row['concurrent_s'] if key in COMPUTE else
+                                  end-start if s['overlap'] else 0.)
+                    concurrent = min(concurrent, end-start)
+                    args.update(operator_exclusive_ms=row['exclusive_s']*1000,
+                                operator_overlap_ms=row['concurrent_s']*1000,
+                                overlapped=concurrent > 0,
+                                slice_overlap_ms=concurrent*1000,
+                                slice_exclusive_ms=(end-start-concurrent)*1000,
+                                overlap_partners=' | '.join(
+                                    f'{LABELS[k]} ({v*1000:.6g} ms)' for k, v in row['overlap_partners_s'].items()))
                 if lane == 'attribution':
                     label = f"{_percent(row['share_pct'])} · {label}"
                 elif s['overlap']:
@@ -200,6 +221,7 @@ def _csv_rows(index, case, path):
             item = {field: row[field] for field in
                     ('operator', 'label', 'service_s', 'overlap_s', 'attributed_s', 'share_pct')}
             item.update(kind=group['kind'], parent=group['operator'] if row is not group else None,
+                        exclusive_s=row.get('exclusive_s'), concurrent_s=row.get('concurrent_s'),
                         granularity='group' if row is group else 'estimated_part', split_by=row.get('method'))
             for resource, seconds in group['resource_s'].items():
                 item[resource+'_s'] = seconds*row.get('fraction', 1)
@@ -296,7 +318,7 @@ def export_traces(result, directory: Path):
     fields = ['case_id', 'model', 'cards', 'level', 'status', 'reason', 'trace_file',
               'basis', 'limiting_resource', 'step_time_s', 'granularity', 'kind', 'parent',
               'operator', 'label', 'split_by', 'attributed_s', 'share_pct', 'service_s', 'overlap_s',
-              'compute_s', 'hbm_s', 'su_s', 'so_s']
+              'compute_s', 'hbm_s', 'su_s', 'so_s', 'exclusive_s', 'concurrent_s']
     views = []
     with (directory/'operator_breakdown.csv').open('w', encoding='utf-8-sig', newline='') as output, \
             (directory/'timeline.json').open('w', encoding='utf-8') as combined:

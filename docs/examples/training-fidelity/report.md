@@ -1,10 +1,12 @@
 # 分级 MoE 训练仿真
 
-[汇总 Chrome Trace](timeline.json) · [离线交互视图](operator_trace.html) · [轨道语义与复跑](../../../skills/supernode-modeling/references/training-fidelity.md#单步算子-trace)
+[20T、20 万卡 L4 合并 Trace](20T-200000-L4-merged.trace.json) · [全部场景](timeline.json) · [离线交互视图](operator_trace.html) · [轨道语义与复跑](../../../skills/supernode-modeling/references/training-fidelity.md#单步算子-trace)
 
 下载 JSON 后在 `chrome://tracing` 选择 Load。也可单独下载 HTML，在本地切换模型、卡数和级别，导出所选场景的 Trace。L0 展示各资源下界，L1–L4 采用代表卡的聚合阶段，细分算子按工作量分摊。
 
-时间构成轨道将整步划分为仅计算、仅通信和 Overlap。L1–L4 可在 Overlap 轨道查看计算与通信的配对。两条服务轨道均包含重叠时间，三项占比只在时间构成轨道上相加。
+单个 JSON 内保留原始算子轨道，并在下方对齐展示时间构成、仅计算、仅通信和 Overlap。L1–L4 可点击原算子查看独占与重叠耗时，再对照 Overlap 轨道核对配对。时间构成和步时归因分别合计 100%，不可跨视图相加。
+
+20T、20 万卡 L4 示例中，轨道 00–06 展示算子，07 展示按算子边界拆分的三种状态。轨道 08–10 分别是仅计算 2.06%、仅通信 89.94%、重叠 8.00%。点击 01 上的 MoE 路由专家可看到 2,823.49 ms 的服务时间，其中 1,964.78 ms 与通信重叠。
 
 ![仅计算、仅通信和重叠的单步占比](step_activity.svg)
 

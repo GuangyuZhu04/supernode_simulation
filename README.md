@@ -4,7 +4,7 @@
 
 **[下载 Chrome Trace 示例](docs/examples/training-fidelity/timeline.json)**，在 `chrome://tracing` 选择 **Load** 导入。汇总文件按模型、卡数和级别划分为 20 个独立进程。运行上面的命令后，也可以打开 `outputs/levels/operator_trace.html` 离线查看算子排行、放大时间线并下载单场景 JSON。[离线 HTML 示例](docs/examples/training-fidelity/operator_trace.html) · [算子占比图](docs/examples/training-fidelity/operator_breakdown.svg) · [Trace 轨道与分母说明](skills/supernode-modeling/references/training-fidelity.md#单步算子-trace)
 
-查看[仅计算、仅通信和 Overlap 的整步占比](docs/examples/training-fidelity/step_activity.svg)时，在 Perfetto 或 Chrome 中展开“时间构成”轨道。三项合计 100%。L1–L4 的“Overlap · 重叠配对”轨道列出同时执行的计算和通信算子，`step_activity.csv` 保存起止时间。L0 只展示完全重叠假设下的理论分解。
+同一份 Trace 先列出算子归因、计算、通信和算子细分，再按同一时钟列出[时间构成、仅计算、仅通信和 Overlap](docs/examples/training-fidelity/step_activity.svg)。后三条轨道互斥，合计 100%。L1–L4 中点击原算子即可检查独占时间、重叠时间与配对算子。L0 只展示完全重叠假设下的理论分解。
 
 通过 `--levels L0 L1 L2 L3 L4` 选择整步下界、算子与集合通信、分块与分包、缓存与拥塞控制、微操作与信用流控。高精度级别在固定窗口内模拟局部机制，按工作量推算全步。对照[五级训练结果](docs/examples/training-fidelity/report.md)和[仿真主机开销](docs/examples/training-fidelity/benchmark.md)。后者可用 `python scripts/benchmark_training_fidelity.py --repeats 11` 重跑。规模上限针对规则布局的 `training-fidelity`，原生 `simulate` 仍用于小规模完整事件追踪。
 

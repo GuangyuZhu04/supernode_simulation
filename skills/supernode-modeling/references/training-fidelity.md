@@ -16,12 +16,12 @@ python -m supernode_sim training-fidelity examples/training_fidelity.yaml -o out
 
 1. 打开 `outputs/levels/operator_trace.html`，选择模型、卡数和级别。点时间条或算子行联动高亮，点“定位区间”查看短算子。切换“整步”“计算内部”“通信内部”时，分母依次为单步时长、全部计算服务时长、含重叠的全部通信服务时长。L0 使用独立资源分母。页面可以离线使用，下载当前场景或全部场景的 JSON。
 2. 在 Chrome 地址栏输入 `chrome://tracing`，点 **Load** 选 `timeline.json` 或 `traces/` 目录下的单个 `.trace.json`。若浏览器提示内部调试页未启用，可按其提示查看 `chrome://chrome-urls`，或在 [Perfetto](https://ui.perfetto.dev/) 选择 **Open trace file**。导入前请区分普通 `result.json` 和包含 `traceEvents` 的时间线文件。
-3. 汇总文件中每个进程代表一个独立的“模型 × 卡数 × 级别”组合，各自从 0 开始。同一场景的线程是不同展示轨道。点击切片查看算子 ID、时长、占比、重叠及可用的采样参数。Trace Event 的 `ts` 和 `dur` 单位为微秒，`args` 中时长字段标注了各自的单位。极短的相邻切片有独立显示行，避免 Chrome 将其误判为嵌套调用。
+3. 汇总文件中每个进程代表一个独立的“模型 × 卡数 × 级别”组合，各自从 0 开始。每个场景只需导入一个文件。原算子轨道排在前面，时间构成和三条互斥轨道在同一进程内向下对齐。Trace Event 的 `ts` 和 `dur` 单位为微秒，`args` 中时长字段标注了各自的单位。极短的相邻切片有独立显示行，避免 Chrome 将其误判为嵌套调用。
 
 | 视图 | 怎样解读 |
 |---|---|
 | 时间构成 · 100% | 仅计算、仅通信和 Overlap 按时间顺序互斥分段。三项均以单步时长为分母。只计算这条轨道就能还原整步。 |
-| Overlap · 重叠配对 | L1–L4 从代表卡的计算与通信服务区间取交集。点击切片，查看 `compute_operator`、`communication_operator`、`slice_pct_of_step` 和 `slice_pct_of_overlap`。配对取自等价阶段及 FSDP 比例拆分。L0 只有理想重叠，没有算子配对。 |
+| 仅计算、仅通信、Overlap | 三条轨道各自只显示属于该状态的区间。L1–L4 点击仅计算或仅通信可查到对应算子，Overlap 切片同时列出 `compute_operator`、`communication_operator`、`slice_pct_of_step` 和 `slice_pct_of_overlap`。配对取自等价阶段及 FSDP 比例拆分。L0 只有理想重叠，没有算子配对。零时长的状态不创建虚假切片。 |
 | L0 资源下界 | 计算、HBM、SU 和 SO 各自从零堆叠。每条轨道上的百分比以本资源总需求为分母。最长轨道决定步时下界，并列按计算、HBM、SU、SO 顺序择一。其他资源上的算子仍有工作量。没有可推断的实际执行顺序。 |
 | L1–L4 步时归因 | 在“步时归因”轨道按计算优先归因，通信只计未被计算掩盖的部分，合计 100%。FSDP 的稠密和专家 AllGather 按各自服务时间比例分摊暴露区间和预取区间。ReduceScatter 同样按服务时间分拆。 |
 | 计算、通信 | 采用 `phase_graph` 聚合的代表卡全步时间，合并重复层。通信服务含预取和 CP/EP 重叠时间，斜纹表示被掩盖部分。禁止跨轨道累加或把 `operator_share_pct` 按事件重复求和。 |
@@ -35,6 +35,8 @@ python -m supernode_sim training-fidelity examples/training_fidelity.yaml -o out
 
 打开交互视图的“Overlap 配对”，按交集时间排列同时执行的算子，选中一行可联动高亮并定位。计算和通信服务轨道都含重叠。查看单步占比时用下列口径。
 
+在 L1–L4 原算子组切片中，`operator_exclusive_ms`、`operator_overlap_ms` 和 `overlap_partners` 显示整组的独占时间、重叠时间和对端。当前区间看 `slice_exclusive_ms`、`slice_overlap_ms`。同一段重叠会在双方各显示一次，整步只计算一次。算子表的 `exclusive_s` 和 `concurrent_s` 对应这两项服务时间，旧字段 `overlap_s` 仍只扣除被掩盖的通信。细分估算不推断独立的子算子配对。
+
 ```text
 计算总时长 = 仅计算 + Overlap
 通信总时长 = 仅通信 + Overlap
@@ -44,7 +46,7 @@ python -m supernode_sim training-fidelity examples/training_fidelity.yaml -o out
 L0 将本地服务取为计算与 HBM 两项下界的最大值，网络服务取为 SU 和 SO 下界的最大值，假定二者同时开始。较小值是理想重叠，不能推断实际调度。L1–L4 在每个算子起止点划分半开区间。首尾恰好相接的两段没有重叠。没有重叠时显示 0，不生成虚构的配对事件。
 
 - `step_activity.svg` 和 `cases.csv` 的 `compute_only_pct`、`communication_only_pct`、`overlap_pct` 展示三项整步占比。对应的 `_s` 字段为秒。通信掩盖率另用 Overlap 除以总通信时长。
-- `step_activity.csv` 与 `cases[].operator_trace.activity.intervals` 逐区间记录状态、起止和参与算子。Trace 中的 `training.activity` 合并相邻同状态区间，`training.overlap` 按配对保留明细。不能将两个轨道再次相加。
+- `step_activity.csv` 与 `cases[].operator_trace.activity.intervals` 逐区间记录状态、起止和参与算子。`training.activity` 保留每个算子边界。`training.compute_only`、`training.communication_only`、`training.overlap` 按状态分行展示同一组区间。汇总时只选前者或后三者之一组。
 - 在 Perfetto 的 SQL 查询页可按进程核对三项时间。Perfetto 的 `dur` 单位为纳秒，下面转换为毫秒。
 
 ```sql

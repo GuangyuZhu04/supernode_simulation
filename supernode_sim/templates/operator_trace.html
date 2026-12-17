@@ -59,6 +59,9 @@ header .tools button{font-weight:550;padding:9px 15px}
 .lname{font-size:13px;color:#415371;white-space:nowrap}
 .lane .rail{height:31px;position:relative;border-radius:5px;overflow:hidden;background:#eff3f7;background-image:linear-gradient(90deg,#dce3eb 1px,transparent 1px);background-size:25% 100%}
 .lane.major .rail{height:37px}
+.lane[data-track=activity]{border-top:1px solid var(--line);padding-top:10px;margin-top:12px}
+.lane[data-track=compute_only] .lname{color:#05776d;font-weight:600}
+.lane[data-track=communication_only] .lname{color:#a34a0a;font-weight:600}
 .major .lname{font-weight:650;color:var(--ink)}
 .band{height:100%;border:0;position:absolute;inset-block:0;padding:0;border-radius:0;overflow:hidden;text-overflow:clip;white-space:nowrap;text-align:center;font-weight:600;font-size:12px}
 .band[aria-pressed=true]{box-shadow:inset 0 0 0 2px #142b45}
@@ -251,7 +254,7 @@ function load(){
   byId('scope').textContent=bound?
     Object.entries(resources).map(([k,v])=>v+' '+ms(current.resource_bounds_s[k])+' ms').join(' · ')+
     '。两组资源均取较大值并从零同时开始，仅展示理想下界，不推断算子先后或配对。':
-    '时间构成按仅计算、仅通信、重叠互斥划分。选择紫色 Overlap 区间可查看同时运行的算子。下方步时归因将重叠计入计算。';
+    '上方保留算子归因，重叠时间计入计算。下方按同一时间轴拆为仅计算、仅通信和 Overlap。点任一算子或区间可联动查看。';
   byId('legend').hidden=!!bound;
   renderChart();renderRows();
 }
@@ -277,18 +280,18 @@ function link(el,r,msg){
 }
 function intervalTitle(e){
   const a=e.args;
-  if(a.compute_operator){
-    const name=id=>current.trace.operators.find(r=>r.operator===id).label;
-    return name(a.compute_operator)+' × '+name(a.communication_operator);
-  }
-  return (current.trace.limiting_resource?'理想 · ':'')+activityLabels[a.state];
+  const actors=[a.compute_operator,a.communication_operator].filter(Boolean)
+    .map(id=>current.trace.operators.find(r=>r.operator===id).label);
+  if(actors.length===2)return actors.join(' × ');
+  return (current.trace.limiting_resource?'理想 · ':'')+activityLabels[a.state]+
+    (actors.length?' · '+actors[0]:'');
 }
 function intervalLink(el,e){
   el.traceEvent=e;
   el.dataset.interval=e.args.state;
   const msg=intervalTitle(e)+'\n'+num(e.ts/1000,4)+' – '+num((e.ts+e.dur)/1000,4)+' ms'+
     '\n区间 '+ms(e.dur/1e6)+' ms · 占整步 '+pct(e.args.slice_pct_of_step)+
-    (e.args.track==='overlap'?' · 占重叠 '+pct(e.args.slice_pct_of_overlap):'');
+    (e.args.state==='overlap'?' · 占重叠 '+pct(e.args.slice_pct_of_overlap):'');
   el.setAttribute('aria-label',msg);
   el.onpointermove=event=>tooltip(event,msg);
   el.onpointerleave=hideTip;
@@ -321,12 +324,12 @@ function highlight(){
   const t=current.trace;
   if(windowFocus){
     const note=ms(windowFocus.dur/1e6)+' ms · 占整步 '+pct(key.slice_pct_of_step)+
-      (key.track==='overlap'?' · 占重叠 '+pct(key.slice_pct_of_overlap):'');
+      (key.state==='overlap'?' · 占重叠 '+pct(key.slice_pct_of_overlap):'');
     box.append(node('strong','',intervalTitle(windowFocus)),node('span','',note));
   }else{
     const note=t.limiting_resource?'限制资源贡献 '+pct(entry.share_pct):
       '计入整步 '+ms(entry.attributed_s)+' ms · '+pct(entry.share_pct)+'　服务 '+ms(entry.service_s)+' ms'+
-      (entry.kind==='communication'?'　掩盖 '+ms(entry.overlap_s)+' ms':'');
+      (entry.concurrent_s!=null?'　独占 '+ms(entry.exclusive_s)+' ms　重叠 '+ms(entry.concurrent_s)+' ms':'');
     box.append(dot(entry.group),node('strong','',entry.label),node('span','',note));
   }
   const fit=node('button','','定位区间'),clear=node('button','','清除选择');
@@ -363,7 +366,8 @@ function renderChart(){
     ruler.append(tick);
   }
   const titles={activity:bound?'理想构成':'时间构成',overlap:bound?'理想重叠':'Overlap',attribution:'步时归因',
-                compute:'计算',communication:'通信',compute_detail:'计算细分*',communication_detail:'通信细分*'};
+                compute_only:'仅计算',communication_only:'仅通信',
+                compute:'计算',communication:'通信 · 含重叠',compute_detail:'计算细分*',communication_detail:'通信细分*'};
   if(bound)for(const [key,value] of Object.entries(resources)){
     titles[key]=value;titles[key+'_detail']=value+'细分*';
   }
@@ -372,11 +376,11 @@ function renderChart(){
     const lane=e.args.track;
     if(e.ph!=='X'||!lane||((!byId('detail').checked||mode==='overlap')&&lane.endsWith('_detail')))continue;
     if(!tracks.has(lane)){
-      const major=lane==='activity';
+      const major=lane==='activity'||lane==='attribution';
       const wrap=node('div',major?'lane major':'lane');
       wrap.dataset.track=lane;
       const rail=node('div','rail');
-      const suffix=major?' · 100%':lane==='overlap'?' · '+pct(t.activity.share_pct.overlap):'';
+      const suffix=major?' · 100%':lane in activityColors?' · '+pct(t.activity.share_pct[lane]):'';
       wrap.append(node('span','lname',titles[lane]+suffix),rail);host.append(wrap);
       tracks.set(lane,rail);
     }
@@ -387,18 +391,22 @@ function renderChart(){
     const available=w*ruler.clientWidth;
     const button=node('button','band');
     button.style.left=(Math.max(0,x)*100)+'%';button.style.width=(w*100)+'%';
-    if(lane==='activity'||lane==='overlap'){
-      button.classList.toggle('pair',lane==='overlap');
+    if(e.args.state){
+      button.classList.add('pair');
       button.style.backgroundColor=activityColors[e.args.state];
       button.style.color='#fff';
-      const label=e.args.state==='overlap'?'Overlap':activityLabels[e.args.state];
-      if(available>126)button.textContent=label+'  '+ms(e.dur/1e6)+' ms';
-      else if(available>54)button.textContent=label;
+      const state=e.args.state==='overlap'?'Overlap':activityLabels[e.args.state];
+      const actor=operators.get(e.args.compute_operator||e.args.communication_operator);
+      const label=lane==='activity'||!actor?state:actor.label.replace('FSDP · ','');
+      if(available>245)button.textContent=label+'  '+ms(e.dur/1e6)+' ms';
+      else if(available>148)button.textContent=label;
+      else if(available>54)button.textContent=lane==='activity'?state:pct(e.args.slice_pct_of_step);
       intervalLink(button,e);tracks.get(lane).append(button);
       continue;
     }
     const r=operators.get(e.args.operator);
-    button.classList.toggle('stripe',!!e.args.overlapped);
+    const hidden=e.args.overlapped&&r.kind==='communication';
+    button.classList.toggle('stripe',!!hidden);
     button.traceEvent=e;
     button.style.backgroundColor=color(r.group);
     button.style.color=['fsdp_ag_expert','fsdp_rs_expert'].includes(r.group)?'#321e15':'#fff';
@@ -406,9 +414,10 @@ function renderChart(){
     const value=bound?e.args.share_of_resource_pct:e.args.slice_pct_of_step;
     if(available>190)button.textContent=label+'  '+num(value,1)+'%';
     else if(available>61)button.textContent=num(value,1)+'%';
-    const msg=r.label+(e.args.overlapped?' · 被计算掩盖':'')+(e.args.parent?' · 工作量估算':'')
+    const msg=r.label+(hidden?' · 被计算掩盖':'')+(e.args.parent?' · 工作量估算':'')
       +'\n'+num(e.ts/1000,4)+' – '+num((e.ts+e.dur)/1000,4)+' ms'
-      +'\n当前区间 '+ms(e.dur/1e6)+' ms · 占'+(bound?'资源':'整步')+' '+pct(value);
+      +'\n当前区间 '+ms(e.dur/1e6)+' ms · 占'+(bound?'资源':'整步')+' '+pct(value)
+      +(e.args.slice_overlap_ms!=null?'\n区间独占 '+ms(e.args.slice_exclusive_ms/1000)+' ms · 重叠 '+ms(e.args.slice_overlap_ms/1000)+' ms':'');
     link(button,r,msg);tracks.get(lane).append(button);
   }
   byId('scale').textContent=num(zoom,zoom<10&&!Number.isInteger(zoom)?1:0)+'×';
@@ -437,6 +446,7 @@ function renderRows(){
     denominator=t.operators.filter(r=>r.kind===mode).reduce((a,r)=>a+r.service_s,0);
     caption=mode==='compute'?'以全部计算算子的服务时间为分母。':'以全部通信服务时间为分母，包含被掩盖的部分。';
   }
+  if(!bound)caption+=' 重叠列在计算和通信双方都显示，不能跨行相加。';
   if(detail)caption+=' * 细分按活跃参数、注意力 FLOPs 或等载荷调用次数估算，替代父项。';
   byId('method').textContent=caption;
   const rows=byId('rows');rows.replaceChildren();
@@ -449,7 +459,7 @@ function renderRows(){
   const share=r=>denominator?100*value(r)/denominator:0;
   const header=node('div','row h');
   for(const [txt,cls] of [['算子',''],['','scale'],['占比','num'],[bound?'单项下界 ms':'服务 ms','sec num'],
-      [bound?'步时贡献 ms':'掩盖通信 ms','sec num'],[bound?'资源 ms':mode==='all'?'计入步时 ms':'组内 ms','num']]){
+      [bound?'步时贡献 ms':'重叠 ms','sec num'],[bound?'资源 ms':mode==='all'?'计入步时 ms':'组内 ms','num']]){
     header.append(node('span',cls,txt));
   }
   rows.append(header);
@@ -460,7 +470,7 @@ function renderRows(){
     const meter=node('span','meter scale'),bar=node('i');
     bar.style.background=color(r.group);bar.style.width=Math.min(100,share(r))+'%';meter.append(bar);
     line.append(name,meter,node('span','num pct',pct(share(r))),node('span','sec num',ms(r.service_s)),
-      node('span','sec num',ms(bound?r.attributed_s:r.kind==='communication'?r.overlap_s:null)),node('span','num',ms(value(r))));
+      node('span','sec num',ms(bound?r.attributed_s:r.concurrent_s)),node('span','num',ms(value(r))));
     link(line,r,r.label+(r.method?' · 估算':'')+'\n'+choices[mode]+'占比 '+pct(share(r))+
       '\n'+ms(value(r))+' / '+ms(denominator)+' ms'+(r.method?'\n占父算子 '+pct(r.fraction*100):''));
     rows.append(line);

@@ -124,6 +124,71 @@ def test_serial_training_has_no_false_overlap_at_touching_boundaries():
         assert not any(e.get('cat') == 'training.overlap' for e in chrome_events(c, 1))
 
 
+def test_original_operator_tracks_and_three_states_share_one_clock(matrix):
+    for pid, case in enumerate(matrix['cases'], 1):
+        events = chrome_events(case, pid)
+        assert {e['pid'] for e in events} == {pid}
+        headers = {e['tid']: e['args']['name'] for e in events if e['name'] == 'thread_name'}
+        title, = (e['args']['name'] for e in events if e['name'] == 'process_name')
+        step, = (e for e in events if e.get('cat') == 'training.step')
+        assert step['name'] == title
+        tracks = defaultdict(list)
+        for e in events:
+            if e['ph'] == 'X' and 'track' in e['args']:
+                tracks[e['args']['track']].append(e)
+        if case['level'] != 'L0':
+            # Keep the original operator-first layout used in saved views.
+            assert list(headers.values())[:4] == [
+                '00 · 代表训练步', '01 · 步时归因 · 100%', '02 · 计算', '03 · 通信 · 含重叠']
+            assert max(e['tid'] for e in tracks['communication_detail']) < tracks['activity'][0]['tid']
+
+        def signature(event):
+            args = event['args']
+            return (event['ts'], event['dur'], args['state'], args.get('compute_operator'),
+                    args.get('communication_operator'))
+
+        split = [e for lane in ('compute_only', 'communication_only', 'overlap') for e in tracks[lane]]
+        assert [signature(e) for e in tracks['activity']] == sorted(signature(e) for e in split)
+        for e in split:
+            assert e['args']['track'] == e['args']['state']
+            if case['level'] == 'L0':
+                assert 'compute_operator' not in e['args'] and 'communication_operator' not in e['args']
+                continue
+            # Each atomic state is entirely contained by its original operator(s).
+            for lane in ('compute', 'communication'):
+                actor = e['args'].get(lane+'_operator')
+                owners = [s['args']['operator'] for s in tracks[lane]
+                          if s['ts'] <= e['ts'] and s['ts']+s['dur'] >= e['ts']+e['dur']]
+                assert owners == ([actor] if actor else [])
+
+
+def test_concurrency_is_visible_from_both_operators_but_counted_only_once(matrix):
+    for i, case in enumerate(matrix['cases'], 1):
+        if case['level'] == 'L0':
+            continue
+        trace = case['operator_trace']
+        totals = trace['activity']['totals_s']
+        rows = {row['operator']: row for row in trace['operators']}
+        for kind in ('compute', 'communication'):
+            group = [row for row in rows.values() if row['kind'] == kind]
+            assert fsum(r['exclusive_s'] for r in group) == pytest.approx(totals[kind+'_only'])
+            assert fsum(r['concurrent_s'] for r in group) == pytest.approx(totals['overlap'])
+            for row in group:
+                assert row['service_s'] == pytest.approx(row['exclusive_s']+row['concurrent_s'])
+                assert row['concurrent_s'] == pytest.approx(fsum(row['overlap_partners_s'].values()))
+                for partner, duration in row['overlap_partners_s'].items():
+                    assert rows[partner]['overlap_partners_s'][row['operator']] == duration
+        for event in chrome_events(case, i):
+            if event.get('cat') not in ('training.attribution', 'training.compute', 'training.communication'):
+                continue
+            args = event['args']
+            row = rows[args['operator']]
+            assert args['operator_overlap_ms'] == pytest.approx(row['concurrent_s']*1000)
+            assert args['slice_exclusive_ms']+args['slice_overlap_ms'] == pytest.approx(event['dur']/1000, abs=2e-6)
+            assert args['operator_hidden_comm_ms'] == pytest.approx(row['overlap_s']*1000)
+            assert bool(args['overlap_partners']) == bool(row['concurrent_s'])
+
+
 @pytest.mark.parametrize('resource,field', [
     ('compute', 'fp8_flops'), ('hbm', 'hbm_Bps'), ('su', 'su_Bps'), ('so', 'so_Bps')])
 def test_l0_is_a_resource_budget_not_a_serial_schedule(resource, field):
