@@ -77,6 +77,53 @@ def test_all_operators_and_exposed_communication_reconcile(matrix):
                     case['overlap_s']['fsdp']*rows[key]['service_s']/total)
 
 
+def test_activity_partitions_each_step_and_pairs_have_both_producers(matrix):
+    for case in matrix['cases']:
+        trace = case['operator_trace']
+        activity = trace['activity']
+        totals, spans = activity['totals_s'], activity['intervals']
+        assert set(totals) == {'compute_only', 'communication_only', 'overlap'}
+        assert_coverage([(s['start_s'], s['end_s']) for s in spans], case['step_time_s'])
+        assert fsum(totals.values()) == pytest.approx(case['step_time_s'])
+        assert fsum(activity['share_pct'].values()) == pytest.approx(100)
+        assert totals['compute_only'] + totals['overlap'] == pytest.approx(activity['compute_total_s'])
+        assert totals['communication_only'] + totals['overlap'] == pytest.approx(activity['communication_total_s'])
+        if case['level'] == 'L0':
+            assert activity['basis'] == 'ideal_full_overlap'
+            assert totals['overlap'] == min(activity['compute_total_s'], activity['communication_total_s'])
+            assert all(s['compute_operator'] is None and s['communication_operator'] is None for s in spans)
+            continue
+        assert activity['basis'] == 'schedule_intersection'
+        assert activity['compute_total_s'] == case['compute_service_s']
+        assert activity['communication_total_s'] == case['comm_service_s']
+        assert totals['communication_only'] == pytest.approx(case['comm_exposed_s'])
+        assert totals['overlap'] == pytest.approx(fsum(case['overlap_s'].values()))
+        # Independently intersect the two service lanes. No pre-labelled
+        # overlap flags or cost attribution are used in this oracle.
+        lanes = trace['segments']
+        expected = {}
+        for comp in (s for s in lanes if s['lane'] == 'compute'):
+            for comm in (s for s in lanes if s['lane'] == 'communication'):
+                start, end = max(comp['start_s'], comm['start_s']), min(comp['end_s'], comm['end_s'])
+                if end - start > 1e-12:
+                    expected[comp['operator'], comm['operator']] = end - start
+        actual = {(s['compute_operator'], s['communication_operator']): s['end_s']-s['start_s']
+                  for s in spans if s['state'] == 'overlap'}
+        assert actual == pytest.approx(expected)
+        assert fsum(expected.values()) == pytest.approx(totals['overlap'])
+
+
+def test_serial_training_has_no_false_overlap_at_touching_boundaries():
+    data = one_case()
+    data['schedule']['overlap_efficiency'] = 0
+    for c in run_training_fidelity(data, ['L1', 'L2', 'L3', 'L4'])['cases']:
+        a = c['operator_trace']['activity']
+        assert a['totals_s']['overlap'] == a['share_pct']['overlap'] == 0
+        assert a['totals_s']['compute_only'] == pytest.approx(c['compute_service_s'])
+        assert a['totals_s']['communication_only'] == pytest.approx(c['comm_service_s'])
+        assert not any(e.get('cat') == 'training.overlap' for e in chrome_events(c, 1))
+
+
 @pytest.mark.parametrize('resource,field', [
     ('compute', 'fp8_flops'), ('hbm', 'hbm_Bps'), ('su', 'su_Bps'), ('so', 'so_Bps')])
 def test_l0_is_a_resource_budget_not_a_serial_schedule(resource, field):
@@ -86,6 +133,8 @@ def test_l0_is_a_resource_budget_not_a_serial_schedule(resource, field):
     t = c['operator_trace']
     assert t['basis'] == 'resource_lower_bound'
     assert t['limiting_resource'] == resource
+    times = t['activity']['totals_s']
+    assert times['communication_only' if resource in ('compute', 'hbm') else 'compute_only'] == 0.
     assert 'phase_graph' not in c
     for lane, amounts in c['resource_service_by_operator_s'].items():
         assert fsum(amounts.values()) == pytest.approx(c['resource_bounds_s'][lane])
@@ -98,6 +147,7 @@ def test_trace_import_schema_combined_and_individual_outputs(matrix, tmp_path):
     report = write_fidelity_report(matrix, tmp_path)
     assert report.exists()
     assert ET.parse(tmp_path/'operator_breakdown.svg').getroot().tag.endswith('svg')
+    assert ET.parse(tmp_path/'step_activity.svg').getroot().tag.endswith('svg')
     combined = json.loads((tmp_path/'timeline.json').read_text(encoding='utf8'))
     assert combined['displayTimeUnit'] == 'ms'
     by_pid, threads = defaultdict(list), defaultdict(list)
@@ -116,6 +166,8 @@ def test_trace_import_schema_combined_and_individual_outputs(matrix, tmp_path):
             assert a['ts'] + a['dur'] <= b['ts']
             # Chromium converts both values to milliseconds before adding.
             assert a['ts']/1000 + a['dur']/1000 <= b['ts']/1000
+            # Perfetto rounds timestamp and duration separately to ns.
+            assert round(a['ts']*1000) + round(a['dur']*1000) <= round(b['ts']*1000)
     with (tmp_path/'cases.csv').open(encoding='utf-8-sig', newline='') as file:
         cases = list(csv.DictReader(file))
     for i, (row, c) in enumerate(zip(cases, matrix['cases'], strict=True), 1):
@@ -131,6 +183,19 @@ def test_trace_import_schema_combined_and_individual_outputs(matrix, tmp_path):
         assert step['ts'] == 0
         assert step['dur'] == pytest.approx(c['step_time_s']*1e6, abs=.001)
         assert max(e['ts']+e['dur'] for e in spans) == step['dur']
+        state_slices = [e for e in spans if e['cat'] == 'training.activity']
+        overlap = [e for e in spans if e['cat'] == 'training.overlap']
+        assert_coverage([(e['ts']/1e6, (e['ts']+e['dur'])/1e6) for e in state_slices], c['step_time_s'])
+        assert sum(round(e['dur']*1000) for e in state_slices) == round(step['dur']*1000)
+        assert sum(round(e['dur']*1000) for e in overlap) == sum(
+            round(e['dur']*1000) for e in state_slices if e['args']['state'] == 'overlap')
+        for key in ('compute_only', 'communication_only', 'overlap'):
+            seconds = fsum(e['dur'] for e in state_slices if e['args']['state'] == key)/1e6
+            assert seconds == pytest.approx(float(row[key+'_s']), abs=1e-8)
+            assert step['args'][key+'_pct'] == pytest.approx(float(row[key+'_pct']))
+        if c['level'] != 'L0':
+            assert all(e['args']['compute_operator'] in COMPUTE and
+                       e['args']['communication_operator'] in COMMUNICATION for e in overlap)
         assert {e['args']['operator'] for e in spans if e['cat'] == 'training.estimate'} >= {
             'attention.q', 'attention.k', 'attention.v', 'moe.routed.down', 'ep.dispatch', 'ep.combine'}
         if c['level'] != 'L0':
@@ -145,6 +210,11 @@ def test_trace_import_schema_combined_and_individual_outputs(matrix, tmp_path):
                 totals[r['case_id']] += float(r['share_pct'])
     assert len(totals) == 20
     assert all(value == pytest.approx(100) for value in totals.values())
+    with (tmp_path/'step_activity.csv').open(encoding='utf-8-sig', newline='') as file:
+        activity = defaultdict(float)
+        for row in csv.DictReader(file):
+            activity[row['case_id']] += float(row['share_pct'])
+    assert dict(activity) == pytest.approx(dict(totals))
 
 
 def test_single_rank_no_network_and_huge_shapes_keep_bounded_trace():
@@ -154,6 +224,8 @@ def test_single_rank_no_network_and_huge_shapes_keep_bounded_trace():
     for c in run_training_fidelity(data)['cases']:
         assert c['status'] == 'feasible'
         assert not any(s['lane'] in ('su', 'so', 'communication') for s in c['operator_trace']['segments'])
+        assert c['operator_trace']['activity']['share_pct'] == pytest.approx(
+            dict(compute_only=100., communication_only=0., overlap=0.))
     huge = one_case()
     huge['models']['10T']['layers'] = 10**8
     huge['hardware']['hbm_bytes'] = 1e26
@@ -182,6 +254,8 @@ def test_non_feasible_scope_and_safe_export(tmp_path):
     assert all(not c['operator_trace']['available'] and c['operator_trace']['reason'] == 'HBM capacity'
                for c in bad['cases'])
     assert json.loads((target/'timeline.json').read_text(encoding='utf8'))['traceEvents'] == []
+    with (target/'step_activity.csv').open(encoding='utf-8-sig', newline='') as file:
+        assert not list(csv.DictReader(file))
     assert not list((target/'traces').glob('*.json'))
 
 

@@ -249,6 +249,12 @@ def write_fidelity_report(result, output):
         lines += ['[汇总 Chrome Trace](timeline.json) 将每个可行场景放在独立进程，起点均为 0。'
                   '在 `chrome://tracing` 中选择 Load，或用 Perfetto 打开 JSON。'
                   '下表可单独下载每个场景。', '',
+                  '### 计算、通信与 Overlap', '',
+                  '仅计算 + 仅通信 + 重叠 = 单步时长。总计算与总通信都含重叠，不能直接相加。'
+                  'L0 的三项为理想分解，没有算子配对。L1–L4 的 Overlap 轨道展示同时执行的算子。'
+                  '[下载区间与配对 CSV](step_activity.csv)', '',
+                  '![单步时间构成](step_activity.svg)', '',
+                  '### 算子归因', '',
                   '![一步训练算子占比](operator_breakdown.svg)', '',
                   '| 模型 | 卡数 | 级别 | 最大贡献项 | 占比 | Chrome Trace |',
                   '|---|---:|---|---|---:|---|']
@@ -270,14 +276,19 @@ def write_fidelity_report(result, output):
               'projected_packets', 'projected_wire_bytes', 'l2_hit_fraction', 'bank_conflict_cycles',
               'peak_buffer_bytes', 'pfc_pauses', 'ecn_marks', 'upstream_holds', 'row_hit_fraction',
               'remote_fraction', 'credit_returns', 'board_power_w', 'cluster_power_w', 'joules_per_token',
-              'trace_file', 'trace_basis',
+              'trace_file', 'trace_basis', 'activity_basis', 'compute_only_s', 'communication_only_s',
+              'overlap_s', 'compute_only_pct', 'communication_only_pct', 'overlap_pct',
               *result['cases'][0]['expansion']]
     with (directory / 'cases.csv').open('w', encoding='utf-8-sig', newline='') as file:
         writer = csv.DictWriter(file, fieldnames=fields, extrasaction='ignore')
         writer.writeheader()
         for c, trace_file in zip(result['cases'], trace_files):
+            activity = c['operator_trace'].get('activity', {})
             writer.writerow({**c, **c['inventory'], **c['workload'], **c['expansion'],
                              **c.get('sample_metrics', {}), **c.get('energy', {}),
+                             'activity_basis': activity.get('basis'),
+                             **{k+'_s': v for k, v in activity.get('totals_s', {}).items()},
+                             **{k+'_pct': v for k, v in activity.get('share_pct', {}).items()},
                              'trace_file': trace_file, 'trace_basis': c['operator_trace'].get('basis')})
             scores = (f"{c['step_time_s']*1e3:.3f} | {c['tokens_per_s']:,.0f} | {c['mfu']:.2%}"
                       if c['status'] == 'feasible' else '— | — | —')

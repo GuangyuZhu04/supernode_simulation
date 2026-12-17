@@ -8,7 +8,7 @@ from pathlib import Path
 import re
 from xml.etree import ElementTree as ET
 
-from .fidelity_trace import COMPUTE, GATHER, LABELS, SCATTER, trace_lanes
+from .fidelity_trace import ACTIVITY, COMPUTE, GATHER, LABELS, SCATTER, trace_lanes
 
 
 COLORS = {
@@ -19,6 +19,9 @@ COLORS = {
     'fsdp_rs_dense': '#be493f', 'fsdp_rs_expert': '#eb735e',
     'dp_gradient_ar': '#437dba',
 }
+ACTIVITY_COLORS = {'compute_only': '#05776d', 'communication_only': '#b95816', 'overlap': '#6450bf'}
+ACTIVITY_NAMES = {'compute_only': 'Compute · 仅计算', 'communication_only': 'Communication · 仅通信',
+                  'overlap': 'Overlap · 计算与通信'}
 
 
 def _json(data):
@@ -65,9 +68,16 @@ def chrome_events(case, index):
     if not trace['available']:
         return []
     step = trace['step_time_s']
-    # Aim for ~0.95 ns. For very long steps reserve enough significant
-    # bits that tick * 1000 still fits in an exact JavaScript Number.
-    ticks = ldexp(1., min(20, 52 - frexp(step*1e6)[1]))
+    # Perfetto rounds ts and dur separately to ns. Catapult adds them as
+    # floating-point ms. Snap shared endpoints to ns, then to a binary
+    # grid finer than half a ns so both importers recover the same joins.
+    # For very long steps use a grid exact in both units (2**6 divides
+    # 1,000,000), reserving enough bits for the conversion to microseconds.
+    bits = 52 - frexp(step*1e6)[1]
+    ticks = ldexp(1., min(24 if bits >= 21 else 6, bits))
+
+    def endpoint(seconds):
+        return round(round(seconds*1e9) * ticks / 1e6)
     bound = trace['limiting_resource']
     rows = {row['operator']: row for row in trace['operators']}
     parts = {p['operator']: p for row in rows.values() for p in row['parts']}
@@ -87,31 +97,35 @@ def chrome_events(case, index):
 
     def span(tid, name, category, start, end, args):
         # Catapult adds timestamp and duration again in milliseconds.
-        left, right = round(start*1000*ticks), round(end*1000*ticks)
+        left, right = endpoint(start), endpoint(end)
         events.append(dict(name=name, cat=category, ph='X', pid=pid, tid=tid,
                            ts=left*1000/ticks, dur=(right-left)*1000/ticks, args=args))
 
     metadata('process_name', 0, name=title)
     metadata('process_sort_index', 0, sort_index=index)
+    activity = trace['activity']
     info = dict(**common, step_ms=step*1000, tokens=case['workload']['effective_tokens'],
-                mfu_pct=case['mfu']*100)
+                mfu_pct=case['mfu']*100, activity_basis=activity['basis'],
+                compute_total_ms=activity['compute_total_s']*1000,
+                communication_total_ms=activity['communication_total_s']*1000)
+    for key, value in activity['totals_s'].items():
+        info[key+'_ms'] = 1000*value
+        info[key+'_pct'] = activity['share_pct'][key]
+    summary = '  /  '.join(f"{name} {_percent(activity['share_pct'][key])}"
+                           for key, name in ACTIVITY.items())
     if bound:
-        info.update(limiting_resource=bound, scope='各资源从零独立堆叠，位置不代表实际发生顺序')
+        summary = '理想下界 · ' + summary
+        info.update(limiting_resource=bound, scope='完全重叠假设。各资源从零独立堆叠，位置不代表实际发生顺序')
     else:
         info.update(compute_ms=1000*case['compute_service_s'], exposed_ms=1000*case['comm_exposed_s'],
-                    overlap_ms=1000*sum(case['overlap_s'].values()),
                     scope='代表卡全步等价阶段，跨轨道时间不可累加')
-    span(track(0, '训练步下界' if bound else '代表训练步'), title, 'training.step', 0, step, info)
+    span(track(0, '训练步下界' if bound else '代表训练步'), summary, 'training.step', 0, step, info)
     number = 0
     for lane, name, segments in trace_lanes(trace):
         if not segments:
             continue
         lanes = []
         for s in segments:
-            key = s['operator']
-            parent = s.get('parent', key)
-            row = parts[key] if 'parent' in s else rows[key]
-            label = row['label']
             start, end = s['start_s'], s['end_s']
             # Catapult tests nesting at microsecond precision. A very short
             # sibling immediately after another slice can be displayed as
@@ -125,6 +139,27 @@ def chrome_events(case, index):
             else:
                 tid = lanes[slot][0]
                 lanes[slot] = tid, end
+            if lane in ('activity', 'overlap'):
+                state = s['state']
+                args = dict(track=lane, state=state, basis=activity['basis'],
+                            slice_pct_of_step=100*(end-start)/step,
+                            state_total_ms=activity['totals_s'][state]*1000,
+                            state_share_pct=activity['share_pct'][state])
+                label = ACTIVITY_NAMES[state]
+                if lane == 'overlap':
+                    args['slice_pct_of_overlap'] = 100*(end-start)/activity['totals_s']['overlap']
+                    if not bound:
+                        comp, comm = s['compute_operator'], s['communication_operator']
+                        label = f"Overlap · {LABELS[comp]} × {LABELS[comm]}"
+                        args.update(compute_operator=comp, communication_operator=comm)
+                if bound:
+                    label = '理想 · ' + label
+                span(tid, label, 'training.'+lane, start, end, args)
+                continue
+            key = s['operator']
+            parent = s.get('parent', key)
+            row = parts[key] if 'parent' in s else rows[key]
+            label = row['label']
             args = dict(operator=key, stage=s['stage'], basis=trace['basis'], track=lane,
                         slice_pct_of_step=100*(end-start)/step, operator_share_pct=row['share_pct'],
                         operator_attributed_ms=row['attributed_s']*1000, operator_service_ms=row['service_s']*1000)
@@ -171,12 +206,14 @@ def _csv_rows(index, case, path):
             yield {**common, **item}
 
 
-def _overview(views):
+def _overview(views, *, activity=False):
     """Markdown-friendly overview with one 100% bar per modeled step."""
-    height = 255 + len(views)*36
+    header = 140 if activity else 188
+    height = header + 67 + len(views)*36
+    title = '单步时间构成 · 仅计算、仅通信与重叠' if activity else '一步训练中的算子占比'
     svg = ET.Element('svg', xmlns='http://www.w3.org/2000/svg', width='1160',
                      height=str(height), viewBox=f'0 0 1160 {height}', role='img')
-    ET.SubElement(svg, 'title').text = '不同级别的训练步算子占比'
+    ET.SubElement(svg, 'title').text = title
     group = ET.SubElement(svg, 'g', {'font-family': 'Segoe UI, Microsoft YaHei, sans-serif'})
 
     def text(x, y, value, size=14, color='#213447', align='start', weight=400):
@@ -188,16 +225,23 @@ def _overview(views):
                              height=str(height), fill=fill)
 
     rect(0, 0, 1160, height, '#ffffff')
-    text(32, 42, '一步训练中的算子占比', 25, weight=700)
-    text(32, 69, 'L0 按限制资源分摊下界。L1–L4 计算优先，通信仅计入未掩盖时间。每行合计 100%。', color='#55667a')
-    for i, (op, label) in enumerate(LABELS.items()):
+    text(32, 42, title, 25, weight=700)
+    note = ('三项互斥，合计为整步时长。L0 按完全重叠假设分解下界，L1–L4 取代表卡时间区间的交集。'
+            if activity else 'L0 按限制资源分摊下界。L1–L4 计算优先，通信仅计入未掩盖时间。每行合计 100%。')
+    text(32, 69, note, color='#55667a')
+    labels, colors = (ACTIVITY, ACTIVITY_COLORS) if activity else (LABELS, COLORS)
+    for i, (op, label) in enumerate(labels.items()):
         x, y = 32+(i%4)*278, 100+(i//4)*24
-        rect(x, y-11, 12, 12, COLORS[op])
+        rect(x, y-11, 12, 12, colors[op])
         text(x+20, y, label, 13)
-    for x, title in [(32, '模型'), (144, '卡数'), (225, '级别'), (296, '算子对整步的贡献'), (1038, '步时 (ms)')]:
-        text(x, 188, title, 13, '#55667a', weight=600)
+    for x, title in [(32, '模型'), (144, '卡数'), (225, '级别'),
+                     (296, '时间占比' if activity else '算子对整步的贡献'), (1038, '步时 (ms)')]:
+        text(x, header, title, 13, '#55667a', weight=600)
+    if activity:
+        for i, label in enumerate(('仅计算', '仅通信', 'Overlap')):
+            text(827+i*90, header, label, 13, '#55667a', 'end', 600)
     for i, view in enumerate(views):
-        y = 204 + 36*i
+        y = header + 16 + 36*i
         trace = view['trace']
         if i % 2 == 0:
             rect(16, y-4, 1128, 35, '#f5f8fa')
@@ -210,20 +254,40 @@ def _overview(views):
             text(296, y+18, '容量不可行 · '+trace['reason'], color='#92603d')
             continue
         left = 296.
-        for row in trace['operators']:
-            pct = row['share_pct']
+        entries = (trace['activity']['share_pct'] if activity else
+                   {r['operator']: r['share_pct'] for r in trace['operators']})
+        for column, (key, pct) in enumerate(entries.items()):
+            if activity:
+                text(827+column*90, y+18, _percent(pct), 13, colors[key], 'end', 600)
             if pct <= 0:
                 continue
-            width = 7.12*pct
-            mark = rect(left, y+1, width, 24, COLORS[row['operator']])
-            ET.SubElement(mark, 'title').text = f"{model} · {row['label']} · {pct:.3f}%"
-            if width >= 55:
-                color = '#311c19' if row['operator'] in ('fsdp_ag_expert', 'fsdp_rs_expert') else '#ffffff'
+            width = (4.3 if activity else 7.12)*pct
+            mark = rect(left, y+1, width, 24, colors[key])
+            ET.SubElement(mark, 'title').text = f"{model} · {labels[key]} · {pct:.3f}%"
+            if width >= 55 and not activity:
+                color = '#311c19' if key in ('fsdp_ag_expert', 'fsdp_rs_expert') else '#ffffff'
                 text(left+width/2, y+18, f'{pct:.1f}%', 13, color, 'middle', 600)
             left += width
         text(1126, y+18, f"{trace['step_time_s']*1000:,.2f}", 13, align='end')
     text(32, height-17, '详细时间线、单算子明细和 Chrome Trace 文件见 operator_trace.html。', 13, '#55667a')
     return ET.tostring(svg, encoding='unicode')
+
+
+def _write_activity_csv(result, directory):
+    fields = ['case_id', 'model', 'cards', 'level', 'basis', 'state', 'start_s', 'end_s',
+              'duration_s', 'share_pct', 'compute_operator', 'communication_operator']
+    with (directory/'step_activity.csv').open('w', encoding='utf-8-sig', newline='') as file:
+        writer = csv.DictWriter(file, fieldnames=fields)
+        writer.writeheader()
+        for i, case in enumerate(result['cases'], 1):
+            trace = case['operator_trace']
+            if not trace['available']:
+                continue
+            for s in trace['activity']['intervals']:
+                duration = s['end_s'] - s['start_s']
+                writer.writerow(dict(s, case_id=i, model=case['model'], cards=case['cards'], level=case['level'],
+                                     basis=trace['activity']['basis'], duration_s=duration,
+                                     share_pct=100*duration/trace['step_time_s']))
 
 
 def export_traces(result, directory: Path):
@@ -259,7 +323,10 @@ def export_traces(result, directory: Path):
     template = (Path(__file__).parent/'templates'/'operator_trace.html').read_text(encoding='utf-8')
     # Keep the document self-contained and protect the script end tag even
     # for externally supplied model labels such as "</script>".
-    data = _json(dict(cases=views, colors=COLORS)).replace('<', '\\u003c').replace('&', '\\u0026')
+    data = _json(dict(cases=views, colors=COLORS, activityColors=ACTIVITY_COLORS, activityLabels=ACTIVITY))
+    data = data.replace('<', '\\u003c').replace('&', '\\u0026')
     (directory/'operator_trace.html').write_text(template.replace('@@CASES@@', data), encoding='utf-8')
     (directory/'operator_breakdown.svg').write_text(_overview(views), encoding='utf-8')
+    (directory/'step_activity.svg').write_text(_overview(views, activity=True), encoding='utf-8')
+    _write_activity_csv(result, directory)
     return [v['filename'] for v in views]

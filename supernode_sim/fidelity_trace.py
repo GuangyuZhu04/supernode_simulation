@@ -6,7 +6,7 @@ L0 only supplies resource bounds, never observations of operator order.
 """
 from __future__ import annotations
 
-from math import fsum, isclose
+from math import fsum, isclose, ulp
 
 
 COMPUTE = {
@@ -40,6 +40,7 @@ PARTS = {
 RESOURCES = {'compute': '计算', 'hbm': 'HBM', 'su': 'SU', 'so': 'SO'}
 GATHER = ('fsdp_ag_dense', 'fsdp_ag_expert')
 SCATTER = ('fsdp_rs_dense', 'fsdp_rs_expert')
+ACTIVITY = {'compute_only': '仅计算', 'communication_only': '仅通信', 'overlap': '计算与通信重叠'}
 
 
 def _detail_weights(case):
@@ -99,6 +100,67 @@ def _scheduled_segments(case):
                        stage=stage, start_s=left, end_s=right, overlap=hidden)
 
 
+def _activity(case, segments):
+    """Partition the step by lane intersection, independently of cost attribution.
+
+    Each lane is serial in the bounded phase graph. A pair of half-open
+    intervals meeting at a common boundary has zero overlap.
+    """
+    step = case['step_time_s']
+    bound = case['level'] == 'L0'
+    if bound:
+        # L0 assumes perfect concurrency. Its independent budget bars have
+        # no temporal ordering and cannot identify a pair of operators.
+        limits = case['resource_bounds_s']
+        compute = max(limits['compute'], limits['hbm'])
+        communication = max(limits['su'], limits['so'])
+        expected = min(compute, communication)
+        segments = [dict(start_s=0., end_s=duration, lane=lane, operator=None)
+                    for lane, duration in [('compute', compute), ('communication', communication)]]
+    else:
+        compute = case['compute_service_s']
+        communication = case['comm_service_s']
+        expected = fsum(case['overlap_s'].values())
+
+    # Close before opening a new range on the same lane. Coalesce numerical
+    # roundoff from the two separately accumulated prefetch/compute clocks.
+    boundaries = []
+    for s in segments:
+        if s['end_s'] > s['start_s']:
+            boundaries.append((s['start_s'], True, s['lane'], s['operator']))
+            boundaries.append((s['end_s'], False, s['lane'], s['operator']))
+    active = {}
+    intervals = []
+    start = 0.
+    tolerance = 8 * ulp(step)
+    for time, opening, lane, op in sorted(boundaries):
+        if time - start > tolerance:
+            if not active:
+                raise ValueError('Training schedule contains an unaccounted gap')
+            state = 'overlap' if len(active) == 2 else next(iter(active)) + '_only'
+            intervals.append(dict(start_s=start, end_s=time, state=state,
+                                  compute_operator=active.get('compute'),
+                                  communication_operator=active.get('communication')))
+            start = time
+        if opening:
+            active[lane] = op
+        elif active.get(lane) == op:
+            del active[lane]
+    if not intervals or abs(intervals[-1]['end_s']-step) > tolerance:
+        raise ValueError('Training schedule does not span the step')
+    intervals[-1]['end_s'] = step
+    totals = {state: fsum(i['end_s'] - i['start_s'] for i in intervals if i['state'] == state)
+              for state in ACTIVITY}
+    overlap = totals['overlap']
+    for actual, target in [(totals['compute_only']+overlap, compute),
+                           (totals['communication_only']+overlap, communication), (overlap, expected)]:
+        if not isclose(actual, target, rel_tol=1e-10, abs_tol=64*ulp(step)):
+            raise ValueError('Activity intervals disagree with training service budgets')
+    return dict(basis='ideal_full_overlap' if bound else 'schedule_intersection',
+                totals_s=totals, share_pct={key: 100*t/step for key, t in totals.items()},
+                compute_total_s=compute, communication_total_s=communication, intervals=intervals)
+
+
 def step_trace(case):
     if case['status'] != 'feasible':
         return dict(available=False, reason=case.get('reason', 'step_unavailable'),
@@ -141,20 +203,33 @@ def step_trace(case):
         raise ValueError('Operator attribution does not cover the modeled step')
     return dict(available=True, step_time_s=step, limiting_resource=limiting,
                 basis='resource_lower_bound' if bound else 'representative_schedule',
-                operators=rows, segments=segments)
+                operators=rows, segments=segments, activity=_activity(case, segments))
 
 
 def trace_lanes(trace):
     """One definition of visible tracks for both the browser and Trace Event JSON."""
     bound = trace['limiting_resource']
+    # Merge adjacent identical states for a legible overview. The separate
+    # Overlap track retains every intersecting operator pair.
+    runs, pairs = [], []
+    for interval in trace['activity']['intervals']:
+        if runs and runs[-1]['state'] == interval['state']:
+            runs[-1]['end_s'] = interval['end_s']
+        else:
+            runs.append({k: interval[k] for k in ('start_s', 'end_s', 'state')})
+        if interval['state'] == 'overlap':
+            pairs.append(interval)
+    yield 'activity', '理想构成 · 100%' if bound else '时间构成 · 100%', runs
     if bound:
         for key, name in RESOURCES.items():
             yield key, name + ' 需求' + (' · 限制资源' if key == bound else ''), [
                 s for s in trace['segments'] if s['lane'] == key]
     else:
-        yield 'attribution', '步时归因 · 100%', [s for s in trace['segments'] if s['attributed']]
-        for key, name in [('compute', '计算'), ('communication', '通信 · 含重叠')]:
+        for key, name in [('compute', '计算 · Compute'), ('communication', '通信 · Communication')]:
             yield key, name, [s for s in trace['segments'] if s['lane'] == key]
+    yield 'overlap', 'Overlap · 理想重叠' if bound else 'Overlap · 重叠配对', pairs
+    if not bound:
+        yield 'attribution', '步时归因 · 100%', [s for s in trace['segments'] if s['attributed']]
     # Keep proportional estimates off the modeled service tracks.
     parents = {row['operator']: row for row in trace['operators']}
     detail_lanes = RESOURCES if bound else {'compute': '计算', 'communication': '通信'}

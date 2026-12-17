@@ -20,6 +20,8 @@ python -m supernode_sim training-fidelity examples/training_fidelity.yaml -o out
 
 | 视图 | 怎样解读 |
 |---|---|
+| 时间构成 · 100% | 仅计算、仅通信和 Overlap 按时间顺序互斥分段。三项均以单步时长为分母。只计算这条轨道就能还原整步。 |
+| Overlap · 重叠配对 | L1–L4 从代表卡的计算与通信服务区间取交集。点击切片，查看 `compute_operator`、`communication_operator`、`slice_pct_of_step` 和 `slice_pct_of_overlap`。配对取自等价阶段及 FSDP 比例拆分。L0 只有理想重叠，没有算子配对。 |
 | L0 资源下界 | 计算、HBM、SU 和 SO 各自从零堆叠。每条轨道上的百分比以本资源总需求为分母。最长轨道决定步时下界，并列按计算、HBM、SU、SO 顺序择一。其他资源上的算子仍有工作量。没有可推断的实际执行顺序。 |
 | L1–L4 步时归因 | 在“步时归因”轨道按计算优先归因，通信只计未被计算掩盖的部分，合计 100%。FSDP 的稠密和专家 AllGather 按各自服务时间比例分摊暴露区间和预取区间。ReduceScatter 同样按服务时间分拆。 |
 | 计算、通信 | 采用 `phase_graph` 聚合的代表卡全步时间，合并重复层。通信服务含预取和 CP/EP 重叠时间，斜纹表示被掩盖部分。禁止跨轨道累加或把 `operator_share_pct` 按事件重复求和。 |
@@ -28,6 +30,31 @@ python -m supernode_sim training-fidelity examples/training_fidelity.yaml -o out
 `operator_breakdown.svg` 总览每个场景的算子构成。`operator_breakdown.csv` 的 `granularity=group` 行可按场景汇总，`estimated_part` 行只能替换对应父项。用 `attributed_s / step_time_s × 100` 核对 `share_pct`，`service_s` 表示服务需求（L0 为单算子各资源需求最大值），`overlap_s` 在 L0 留空。程序读取 `result.json` 的 `cases[].operator_trace`。失败场景保留原因，不生成时间切片。合并图只依赖固定的算子和阶段类别，规模增加时不展开所有层、卡或报文。
 
 原生 `simulate` 用户仍可导入该命令输出的 `timeline.json` 查看实际调度的仿真事件。需要大图的所有原始事件时用 `--full-detail`，不要把原生逐事件输出与上述分级估算混用。
+
+### 计算、通信与重叠
+
+打开交互视图的“Overlap 配对”，按交集时间排列同时执行的算子，选中一行可联动高亮并定位。计算和通信服务轨道都含重叠。查看单步占比时用下列口径。
+
+```text
+计算总时长 = 仅计算 + Overlap
+通信总时长 = 仅通信 + Overlap
+单步时长   = 仅计算 + 仅通信 + Overlap
+```
+
+L0 将本地服务取为计算与 HBM 两项下界的最大值，网络服务取为 SU 和 SO 下界的最大值，假定二者同时开始。较小值是理想重叠，不能推断实际调度。L1–L4 在每个算子起止点划分半开区间。首尾恰好相接的两段没有重叠。没有重叠时显示 0，不生成虚构的配对事件。
+
+- `step_activity.svg` 和 `cases.csv` 的 `compute_only_pct`、`communication_only_pct`、`overlap_pct` 展示三项整步占比。对应的 `_s` 字段为秒。通信掩盖率另用 Overlap 除以总通信时长。
+- `step_activity.csv` 与 `cases[].operator_trace.activity.intervals` 逐区间记录状态、起止和参与算子。Trace 中的 `training.activity` 合并相邻同状态区间，`training.overlap` 按配对保留明细。不能将两个轨道再次相加。
+- 在 Perfetto 的 SQL 查询页可按进程核对三项时间。Perfetto 的 `dur` 单位为纳秒，下面转换为毫秒。
+
+```sql
+SELECT p.pid, p.name AS scenario, extract_arg(s.arg_set_id, 'args.state') AS state,
+       round(sum(s.dur) / 1e6, 3) AS duration_ms
+FROM slice s JOIN thread_track tt ON s.track_id = tt.id
+JOIN thread t USING (utid) JOIN process p USING (upid)
+WHERE s.category = 'training.activity'
+GROUP BY p.pid, p.name, state ORDER BY p.pid, state;
+```
 
 ## 适用范围
 
