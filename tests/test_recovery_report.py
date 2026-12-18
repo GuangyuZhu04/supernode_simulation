@@ -68,6 +68,30 @@ def test_control_detail_uses_original_indices_and_planned_durations_even_when_re
     assert '| 2 | 0.001 | 0 | 2e-06 | — | 1.25e-06 | — | 5e-06 | 2,048 | 0 | 3 |' in md
 
 
+def test_hccl_report_separates_plans_from_observed_stage_completions():
+    result = recovery_result()
+    case, = result['training_reliability']['cases']
+    events = case['first_trial_incidents'] = [dict(at_s=i, fault='loss') for i in range(11)]
+    plan = dict(path='rank_table_snapshot', world_size=2048, recovering_ranks=2048, subcomm_count=3,
+                transport_pairs=4096, max_subcomms=2, max_peers=4, transport_batches=8, stages=[
+        dict(name='snapshot_parse', duration_s=2e-6, completed_at_s=1.000006),
+        dict(name='wait_ready', duration_s=3e-6, completed_at_s=None)])
+    events[10]['control_detail'] = dict(hccl=plan)
+    assert 'HCCL 通信域重建' not in markdown_report(result)
+    events[1]['control_detail'] = dict(hccl=plan, rebuild_s=5e-6)
+    events[2]['control_detail'] = dict(hccl=dict(path='subcomm', world_size=0, subcomm_count=1, transport_pairs=1,
+        stages=[dict(name='subcomm_init', duration_s=0, completed_at_s=2)]), rebuild_s=0)
+    md = markdown_report(result)
+    assert '| 2 | 从快照恢复 | 2,048 | 2,048 | 3 | 4,096 | 2 | 4 | 8 |' in md
+    assert '| 2 | 解析快照 | 2 | 6 |' in md
+    assert '| 2 | 等待通信域就绪 | 3 | 未观测 |' in md
+    assert '| 3 | 复用全局域切分子域 | 0 | — | 1 | 1 | — | — |' in md
+    assert '| 3 | 重建子域 | 0 | 0 |' in md
+    assert '| 11 |' not in md
+    del case['operator_recovery']
+    assert '| 2 | 解析快照 | 2e-06 | 6e-06 |' in markdown_report(result)
+
+
 def test_first_trial_phase_counts_survive_event_limit_and_end_of_window():
     result = recovery_result()
     md = markdown_report(result)

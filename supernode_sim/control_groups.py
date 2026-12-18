@@ -17,28 +17,42 @@ class CommunicationGroups:
         self._members = []
         self._by_slot = defaultdict(list)
         self._families = Counter()
+        self._peers = None
 
     @classmethod
-    def from_graph(cls, graph: Graph, active: int) -> CommunicationGroups:
+    def from_graph(cls, graph: Graph, active: int, *, track_transports: bool = False) -> CommunicationGroups:
         """Repeated sends, layers and steps reuse the same ordered communicator."""
         index = cls(active, 'graph')
-        seen = set()
+        if track_transports:
+            index._peers = defaultdict(set)
+        seen = {}
         for event in graph.events:
-            ranks = tuple(event.metadata.get('communicator') or ())
-            if len(ranks) <= 1 or ranks in seen:
+            meta = event.metadata
+            ranks = tuple(meta.get('communicator') or ())
+            if len(ranks) <= 1:
                 continue
-            seen.add(ranks)
-            if any(not isinstance(rank, str) or not rank.startswith('npu') or not rank[3:].isdigit()
-                   for rank in ranks):
-                raise ValueError('Expected physical npu indices in communicator')
-            members = tuple(int(rank[3:]) for rank in ranks)
-            if max(members) >= active or len(set(members)) != len(members):
-                raise ValueError('Communicator must contain distinct active slots')
-            group = len(index._members)
-            for slot in members:
-                index._by_slot[slot].append(group)
-            index._members.append(members)
-            index._counts[len(members)] += 1
+            group = seen.get(ranks)
+            if group is None:
+                if any(not isinstance(rank, str) or not rank.startswith('npu') or not rank[3:].isdigit()
+                       for rank in ranks):
+                    raise ValueError('Expected physical npu indices in communicator')
+                members = tuple(int(rank[3:]) for rank in ranks)
+                if max(members) >= active or len(set(members)) != len(members):
+                    raise ValueError('Communicator must contain distinct active slots')
+                group = seen[ranks] = len(index._members)
+                for slot in members:
+                    index._by_slot[slot].append(group)
+                index._members.append(members)
+                index._counts[len(members)] += 1
+            if track_transports:
+                src, dst = meta.get('src'), meta.get('dst')
+                if src is None or dst is None or src == dst or meta.get('payload_bytes') == 0:
+                    continue
+                if src not in ranks or dst not in ranks:
+                    raise ValueError('Transport endpoints must belong to the communicator')
+                a, b = int(src[3:]), int(dst[3:])
+                index._peers[a].add((group, b))
+                index._peers[b].add((group, a))
         return index
 
     @classmethod
@@ -61,6 +75,51 @@ class CommunicationGroups:
 
     def _groups(self, slots):
         return {group for slot in slots for group in self._by_slot.get(slot, ())}
+
+    def hccl_scope(self, slots: Iterable[int] | None = None) -> dict[str, int]:
+        """Count affected domains and undirected per-domain transports on active slots.
+
+        One full-size group represents the world. In its absence the world is
+        implicit and has no additional transports. Maxima are per recovering rank.
+        """
+        selected = None if slots is None else self._slots(slots)
+        recovering = self._active if selected is None else len(selected)
+        world = int(recovering > 0 and self._active in self._counts)
+        if self.source == 'graph':
+            if self._peers is None:
+                raise ValueError('HCCL scope requires from_graph(..., track_transports=True)')
+            if selected is None:
+                groups = len(self._members)
+                largest = max(map(len, self._by_slot.values()), default=0)
+                degree = max(map(len, self._peers.values()), default=0)
+                pairs = sum(map(len, self._peers.values())) // 2
+            else:
+                groups = len(self._groups(selected))
+                largest = max((len(self._by_slot.get(i, ())) for i in selected), default=0)
+                degree = max((len(self._peers.get(i, ())) for i in selected), default=0)
+                pairs = sum(1 for i in selected for _, peer in self._peers.get(i, ())
+                            if peer not in selected or i < peer)
+        else:
+            histogram = self.histogram(selected)
+            groups = sum(histogram.values())
+            largest = sum(self._families.values()) if recovering else 0
+            degree = pairs = 0
+            for size, count in histogram.items():
+                copies = self._families[size]
+                if size == 2:
+                    degree += copies
+                    pairs += count
+                else:
+                    degree += 2 * copies
+                    if selected is None:
+                        pairs += count * size
+                    else:
+                        # Each selected ring slot contributes two edges. Subtract
+                        # one for every edge whose successor is also recovering.
+                        internal = sum((i - i % size + (i + 1) % size) in selected for i in selected)
+                        pairs += copies * (2 * recovering - internal)
+        return dict(world_size=self._active, subcomm_count=groups - world, max_subcomms=largest - world,
+                    transport_pairs=pairs, max_peers=degree, recovering_ranks=recovering)
 
     def histogram(self, slots: Iterable[int] | None = None) -> dict[int, int]:
         """Count distinct groups, optionally restricted to those touching selected slots."""

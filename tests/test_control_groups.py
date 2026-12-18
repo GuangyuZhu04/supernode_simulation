@@ -9,10 +9,11 @@ from supernode_sim.control_groups import CommunicationGroups
 from supernode_sim.core import Event, Graph
 
 
-def native(name):
+def native(name, *, track_transports=False):
     path = Path(__file__).parents[1] / 'examples' / f'training_reliability_{name}.yaml'
     config = load_config(path)
-    return CommunicationGroups.from_graph(compile_graph(config), config.hardware.npu_count)
+    return CommunicationGroups.from_graph(compile_graph(config), config.hardware.npu_count,
+                                          track_transports=track_transports)
 
 
 def test_graph_uses_physical_rank_order_and_counts_each_group_once():
@@ -25,6 +26,53 @@ def test_graph_uses_physical_rank_order_and_counts_each_group_once():
     assert groups.histogram([0, 3]) == {2: 4}
     assert groups.participants([2]) == 3
     assert groups.participants([0, 2]) == 4
+
+
+def test_hccl_tracks_only_affected_physical_links_in_the_training_graph():
+    groups = native('operators', track_transports=True)
+    assert groups.hccl_scope() == dict(world_size=4, subcomm_count=4, max_subcomms=2,
+                                       transport_pairs=4, max_peers=2, recovering_ranks=4)
+    assert groups.hccl_scope(iter([0, 2, 0])) == dict(world_size=4, subcomm_count=3, max_subcomms=2,
+                                                      transport_pairs=3, max_peers=2, recovering_ranks=2)
+    with pytest.raises(ValueError, match='track_transports'):
+        native('operators').hccl_scope()
+
+
+def test_hccl_deduplicates_reversed_transfers_within_each_ordered_domain():
+    world = ['npu0', 'npu1', 'npu2', 'npu3']
+    second = world[::-1]
+    events = [Event(str(i), metadata=dict(communicator=group, src=world[src], dst=world[dst]))
+              for i, (group, src, dst) in enumerate([
+                  (world, 0, 1), (world, 1, 0), (world, 0, 1), (world, 2, 1),
+                  (second, 0, 1), (world[:2], 0, 1), (world, 3, 3)])]
+    events += [Event('empty', metadata=dict(communicator=world, src='npu0', dst='npu3', payload_bytes=0)),
+               Event('join', metadata=dict(communicator=world)),
+               Event('p2p', metadata=dict(src='npu0', dst='npu3'))]
+    groups = CommunicationGroups.from_graph(Graph(events=events), 4, track_transports=True)
+    assert groups.hccl_scope() == dict(world_size=4, subcomm_count=2, max_subcomms=2,
+                                       transport_pairs=4, max_peers=4, recovering_ranks=4)
+    assert groups.hccl_scope([0, 3]) == dict(world_size=4, subcomm_count=2, max_subcomms=2,
+                                             transport_pairs=3, max_peers=3, recovering_ranks=2)
+    assert groups.hccl_scope([3]) == dict(world_size=4, subcomm_count=1, max_subcomms=1,
+                                          transport_pairs=0, max_peers=0, recovering_ranks=1)
+    assert groups.hccl_scope([]) == dict(world_size=4, subcomm_count=0, max_subcomms=0,
+                                         transport_pairs=0, max_peers=0, recovering_ranks=0)
+
+
+def test_hccl_contiguous_rings_share_recovering_edges_but_not_domains():
+    groups = CommunicationGroups.from_sizes([2, 4, 4, 8], 8)
+    assert groups.hccl_scope() == groups.hccl_scope(range(8)) == dict(
+        world_size=8, subcomm_count=8, max_subcomms=3, transport_pairs=28, max_peers=7, recovering_ranks=8)
+    # 0 and 3 are neighbors only in the repeated four-slot rings.
+    assert groups.hccl_scope([0, 3]) == dict(world_size=8, subcomm_count=4, max_subcomms=3,
+                                             transport_pairs=12, max_peers=7, recovering_ranks=2)
+    assert groups.hccl_scope([3, 4])['transport_pairs'] == 13
+    assert groups.hccl_scope([])['max_peers'] == 0
+    assert CommunicationGroups.from_sizes([], 1).hccl_scope() == dict(
+        world_size=1, subcomm_count=0, max_subcomms=0, transport_pairs=0, max_peers=0, recovering_ranks=1)
+    world = CommunicationGroups.from_sizes([], 10**9)
+    assert world.hccl_scope()['transport_pairs'] == 10**9
+    assert world.hccl_scope([0, 10**9 - 1])['transport_pairs'] == 3
 
 
 def test_hsdp_and_expert_meshes_preserve_different_orders_of_the_same_peers():
@@ -89,3 +137,5 @@ def test_group_queries_require_active_slots(slot):
         groups.histogram([slot])
     with pytest.raises(ValueError):
         groups.participants([slot])
+    with pytest.raises(ValueError):
+        groups.hccl_scope([slot])

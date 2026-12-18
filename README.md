@@ -125,6 +125,8 @@ python -m pytest -q
 
 **控制面分阶段仿真**可用[四卡告警排队](examples/training_reliability_control.yaml)在 Web 或原生 `simulate` 查看检测、调度、屏障等待、成员确认与建链。运行 `python -m supernode_sim training-reliability examples/training_reliability_control_scaling.yaml -o outputs/control-plane/scaling`，在同一条掉卡轨迹上比较 16,384、98,304 和 196,608 卡的启动并发、建组并发和局部重启。[模型公式与校准方法](skills/supernode-modeling/references/control-plane.md)
 
+**Ascend 950 通信域重建**可用[算子级示例](examples/training_reliability_hccl950.yaml)查看全局域、子域、传输通道和就绪等待。运行 `python -m docs.examples.compare_hccl_recovery`，在同一条轨迹上对照通用建组、Rank Table 冷建和快照恢复。示例时延为合成假设。[HCCL 与 HCOMM 源码、仿真差距及校准方法](docs/ascend950-hccl-recovery.md)
+
 按故障类型比较 Step 重跑、进程热替换或热备重建链、全局检修重启，可运行 `python -m supernode_sim training-reliability examples/training_reliability_tiered.yaml -o outputs/reliability/tiered`。报告分列进程启动、通信建链、Host 内存检查点读写和首次提交时刻。[分级恢复算例](examples/training_reliability_tiered.yaml)
 
 **算子级故障恢复**可运行 `python -m supernode_sim simulate examples/training_reliability_operators.yaml -o outputs/operator-recovery`。在 `report.md` 对比含周期保存的基准工期、首次提交和额外工作量，在 `training_recovery_events.csv` 查看故障时每条在途通信的已传字节、读回分片与重放算子。原生预训练用 `reliability.operator_recovery: {}` 开启，省略该字段沿用按步估时。[配置和计量边界](skills/supernode-modeling/references/training-reliability.md#算子级故障恢复) · [业界工作与原型对照](docs/training-recovery-survey.md)

@@ -35,6 +35,13 @@ _BUCKET_FIELDS = ('gradient_bucket', 'bucket_stage', 'bucket_generation', 'bucke
 _REPLICA_FIELDS = ('replica_stage', 'rank', 'donor', 'state_family', 'layer', 'weight_bytes',
                    'optimizer_bytes', 'expert_input_bytes', 'expert_partition', 'expert_count', 'execution_rank')
 _REPLICA_ACTIONS = {'replica_restart': '副本迁移', 'expert_replay': '专家补算', 'process_restart': 'Host 读回'}
+_HCCL_PATHS = {'rank_table_snapshot': '从快照恢复', 'rank_table_init': '按 Rank Table 初始化', 'subcomm': '复用全局域切分子域'}
+_HCCL_FALLBACKS = {'unverified_spare_mapping': '换备映射未核验', 'multiple_spare_swaps': '多卡同时换备'}
+_HCCL_STAGES = {
+    'snapshot_parse': '解析快照', 'rank_table_update': '更新 Rank Table', 'rank_table_load': '加载 Rank Table',
+    'world_init': '重建全局域', 'subcomm_init': '重建子域', 'transport': '恢复传输通道',
+    'ccu_restore': '恢复 CCU 状态', 'wait_ready': '等待通信域就绪',
+}
 
 
 def write_recovery_events(result: dict, directory: Path) -> None:
@@ -164,6 +171,32 @@ def _network_markdown(network: dict) -> list[str]:
     return lines
 
 
+def _hccl_markdown(incidents: list[dict], unit: str, scale: float) -> list[str]:
+    plans = [(i, event['at_s'], event['control_detail']['hccl']) for i, event in enumerate(incidents[:10], 1)
+             if (event.get('control_detail') or {}).get('hccl')]
+    if not plans:
+        return []
+    lines = ['', '#### Ascend 950 HCCL 通信域重建', '',
+             '各阶段为仿真估时，已计入控制面的“建链”一项。完成时间从故障发生时算起，超出观测窗口记为“未观测”。', '',
+             '| 故障序号 | 重建方式 | 全局域重建规模 | 恢复 rank 数 | 子域数 | 无向邻接对数 | 单卡最多子域数 | 单卡最多邻接对数 | 建链批数 |',
+             '|---:|---|---:|---:|---:|---:|---:|---:|---:|']
+    for index, _, plan in plans:
+        method = _HCCL_PATHS[plan['path']]
+        if reason := _HCCL_FALLBACKS.get(plan.get('fallback_reason')):
+            method += f'（{reason}）'
+        counts = ['—' if plan.get(key) is None else f'{plan[key]:,}' for key in
+                  ('world_size', 'recovering_ranks', 'subcomm_count', 'transport_pairs',
+                   'max_subcomms', 'max_peers', 'transport_batches')]
+        lines.append(f"| {index} | {method} | {' | '.join(counts)} |")
+    lines += ['', f'| 故障序号 | 阶段 | 计划耗时 / {unit} | 故障至阶段完成 / {unit} |', '|---:|---|---:|---:|']
+    for index, start, plan in plans:
+        for stage in plan['stages']:
+            end = stage['completed_at_s']
+            elapsed = '未观测' if end is None else f'{(end - start) * scale:,.9g}'
+            lines.append(f"| {index} | {_HCCL_STAGES[stage['name']]} | {stage['duration_s'] * scale:,.9g} | {elapsed} |")
+    return lines
+
+
 def _latency_markdown(incidents: list[dict], trial: dict, *, operators: bool) -> list[str]:
     if not incidents:
         return []
@@ -206,6 +239,7 @@ def _latency_markdown(incidents: list[dict], trial: dict, *, operators: bool) ->
             lines.append(f"| {index} | {' | '.join(times + counts)} |")
         lines += ['', '部分控制阶段可与设备维修重叠，不能直接累加估算停顿。'
                   '请查看上方恢复时延表的“恢复总时延”列，确认是否在观测窗口内完成恢复。']
+        lines += _hccl_markdown(incidents, unit, scale)
     return lines
 
 

@@ -5,8 +5,9 @@ from dataclasses import replace
 from heapq import heapreplace
 from math import ceil, ulp
 
-from .config import CommunicatorSetup, ControlPlane, MembershipProtocol
+from .config import CommunicatorSetup, ControlPlane, Hccl950Setup, MembershipProtocol
 from .control_groups import CommunicationGroups
+from .hccl_recovery import hccl_cost, snapshot_fallback
 
 
 def schedule_alarms(events, faults, layout, scheduler, scale):
@@ -81,6 +82,8 @@ class ControlTiming:
 
     def __init__(self, spec: ControlPlane | None, groups: CommunicationGroups | None, scale: float):
         self.spec, self.groups, self.scale = spec, groups, scale
+        setup = spec and spec.communicator
+        self.snapshot_setup = setup if isinstance(setup, Hccl950Setup) and setup.snapshot else None
 
     def plan(self, record, start, slots, fixed_rebuild, *, bucket_size=None, job_membership=False):
         """Return membership completion and unscaled setup cost for the selected action.
@@ -112,13 +115,34 @@ class ControlTiming:
             start += cost['membership_s']
             record['membership_ready_due_s'] = start
         rebuild = fixed_rebuild or 0.
-        if self.spec.communicator and fixed_rebuild is not None:
-            cost = communicator_cost(self.spec.communicator, histogram)
+        setup = self.spec.communicator
+        if isinstance(setup, Hccl950Setup) and fixed_rebuild is not None:
+            rebuild, detail['hccl'] = hccl_cost(setup, self.groups, slots, self.scale, bucket_size=bucket_size)
+        elif setup and fixed_rebuild is not None:
+            cost = communicator_cost(setup, histogram)
             rebuild = cost['rebuild_s']
             detail.update(cost)
         if fixed_rebuild is not None:
             detail['rebuild_s'] = rebuild * self.scale
         return start, rebuild
+
+    def swap_delta_s(self, swapped):
+        """Compare cold and snapshot preparation before reserving any spare."""
+        setup = self.snapshot_setup
+        if not setup or not snapshot_fallback(setup.snapshot, swapped):
+            return 0.
+        snapshot = setup.snapshot
+        return (setup.rank_table_load_s - snapshot.parse_s - snapshot.rank_table_update_s
+                - snapshot.ccu_restore_s) * self.scale
+
+    def after_swaps(self, record, slots, swapped, rebuild):
+        """Recheck snapshot eligibility once the scheduler knows which spares actually took over."""
+        setup = self.snapshot_setup
+        if setup and (reason := snapshot_fallback(setup.snapshot, swapped)):
+            detail = record['control_detail']
+            rebuild, detail['hccl'] = hccl_cost(setup, self.groups, slots, self.scale, fallback=reason)
+            detail['rebuild_s'] = rebuild * self.scale
+        return rebuild
 
     def launch(self, record, ranks, wave_s):
         waves = int(ranks > 0)

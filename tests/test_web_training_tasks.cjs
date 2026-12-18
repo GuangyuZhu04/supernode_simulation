@@ -63,6 +63,26 @@ test('planned control details preserve fault numbers, missing phases, zeroes and
   assert.doesNotMatch(host.textContent, /控制面阶段明细/);
 });
 
+test('HCCL projection shows planned times and observed stage completions relative to the fault', () => {
+  const h = harness(fixture()), host = h.node('training-accounting-tables');
+  const hccl = {path:'rank_table_snapshot', world_size:2048, recovering_ranks:1, subcomm_count:3,
+    transport_pairs:6, max_subcomms:3, max_peers:6, transport_batches:3, stages:[
+      {name:'snapshot_parse', duration_s:2e-6, completed_at_s:3.000006},
+      {name:'wait_ready', duration_s:3e-6, completed_at_s:null}]};
+  const projection = {recovery_incidents:[{at_s:1, fault:'slow'},
+    {at_s:3, fault:'loss', control_detail:{rebuild_s:5e-6, hccl}}]};
+  const result = {metrics:{training_accounting:{status:'complete'},
+    training_task:{kind:'pretrain',budget_projection:projection}}};
+  h.call('renderTrainingAccounting', result);
+  const [,, plans, stages] = host.querySelectorAll('table');
+  const rows = table => table.querySelector('tbody').children.map(tr => tr.children.map(td => td.textContent));
+  assert.deepEqual(rows(plans), [['2','从快照恢复','2,048','1','3','6','3','6','3']]);
+  assert.deepEqual(rows(stages), [['2','解析快照','2 μs','6 μs'],['2','等待通信域就绪','3 μs','未观测']]);
+  delete projection.recovery_incidents[1].control_detail.hccl;
+  h.call('renderTrainingAccounting', result);
+  assert.doesNotMatch(host.textContent, /HCCL 通信域重建/);
+});
+
 test('operator recovery uses first-trial counters and sub-second times, then clears them for a legacy run', () => {
   const h = harness(fixture());
   const work = {npu_flops:4300800, hbm_bytes:1028374.0501, host_dram_bytes:719488,

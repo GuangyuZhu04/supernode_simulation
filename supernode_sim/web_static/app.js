@@ -2005,7 +2005,35 @@ function renderRecoveryLatency(host, incidents) {
       details, '控制面阶段明细（计划耗时）');
     inputNote(host, '部分控制阶段可与设备维修重叠，不能直接累加估算停顿。' +
       '请查看上方恢复时延表的“恢复总时延”列，确认是否在观测窗口内完成恢复。');
+    renderHcclRecovery(host, incidents);
   }
+}
+
+function renderHcclRecovery(host, incidents) {
+  const paths = {rank_table_snapshot: '从快照恢复', rank_table_init: '按 Rank Table 初始化', subcomm: '复用全局域切分子域'};
+  const fallbacks = {unverified_spare_mapping: '换备映射未核验', multiple_spare_swaps: '多卡同时换备'};
+  const labels = {
+    snapshot_parse: '解析快照', rank_table_update: '更新 Rank Table', rank_table_load: '加载 Rank Table',
+    world_init: '重建全局域', subcomm_init: '重建子域', transport: '恢复传输通道',
+    ccu_restore: '恢复 CCU 状态', wait_ready: '等待通信域就绪'
+  };
+  const plans = [], stages = [];
+  incidents.slice(0, 10).forEach((event, index) => {
+    const plan = event.control_detail?.hccl;
+    if (!plan) return;
+    const counts = ['world_size', 'recovering_ranks', 'subcomm_count', 'transport_pairs', 'max_subcomms', 'max_peers', 'transport_batches'];
+    const reason = fallbacks[plan.fallback_reason];
+    plans.push([index + 1, paths[plan.path] + (reason ? `（${reason}）` : ''), ...counts.map(key => number(plan[key], 0))]);
+    for (const stage of plan.stages) {
+      const elapsed = stage.completed_at_s == null ? '未观测' : servingTime(stage.completed_at_s - event.at_s);
+      stages.push([index + 1, labels[stage.name], servingTime(stage.duration_s), elapsed]);
+    }
+  });
+  if (!plans.length) return;
+  resultTable(host, ['故障序号', '重建方式', '全局域重建规模', '恢复 rank 数', '子域数', '无向邻接对数', '单卡最多子域数',
+    '单卡最多邻接对数', '建链批数'], plans, 'Ascend 950 HCCL 通信域重建');
+  resultTable(host, ['故障序号', '阶段', '计划耗时', '故障至阶段完成'], stages);
+  inputNote(host, '各阶段为仿真估时，已计入控制面的“建链”一项。完成时间从故障发生时算起，超出观测窗口记为“未观测”。');
 }
 
 function renderNetworkRecovery(host, network) {

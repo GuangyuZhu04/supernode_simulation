@@ -60,7 +60,7 @@ latency_s + max((min(n, f) − 1) × m / bandwidth_Bps,
 - 进程启动时间为 `ceil(实际需启动的 rank 数 / launch_parallelism) × restart_s`。省略并发数时按一批启动。启用分批启动后，整机热备选择会同时比较同 SU 健康备卡数量、维修、切换、剩余冷启动批次和建链时间。全部使用预启动进程时，可用 `standby_rebuild_s` 覆盖常规建链时间。
 - 原生模式对训练图中有序 `communicator` 成员去重，保留物理 rank 布局。故障后备卡接管原有逻辑槽位。全局重建所有组，局部重建命中受影响槽位的组。未标明通信组的点对点传输不自动构成一组。
 - 独立研究的 `clusters.<名称>.communication_group_sizes: [8, 1024, 8192]` 表示三套连续等分的组，每个大小都应整除扣除备卡后的在役卡数。重复大小表示独立的组族，省略时按一个全员组。单成员组无建链开销。此近似不反映任意交错的并行组。
-- 启用 `communicator` 时将动作中的 `rebuild_s` 设为 0。对 G 人组，用递归倍增的近似轮数和每名成员接收其余成员元数据的字节量估时。
+- 启用 `communicator` 时将动作中的 `rebuild_s` 设为 0。[Ascend 950 模型](../../../docs/ascend950-hccl-recovery.md)指定 `kind: hccl_950`，按全局域、子域和实际邻接对分阶段估算，详见[配置示例](../../../examples/training_reliability_hccl950.yaml)。省略 `kind` 时使用下方通用模型。对 G 人组，用递归倍增的近似轮数和每名成员接收其余成员元数据的字节量估时。
 
 ```text
 T组 = setup_s + ceil(log2(G)) × round_trip_s

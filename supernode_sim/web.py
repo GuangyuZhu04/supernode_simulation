@@ -511,6 +511,7 @@ class WebHandler(BaseHTTPRequestHandler):
                          training_reliability_atlas950='预训练故障 · Atlas 950 保护端口降速与掉卡',
                          training_reliability_operators='预训练故障 · 算子级掉卡恢复与短时链路降速',
                          training_reliability_control='预训练故障 · 心跳检测、告警排队与通信组重建',
+                         training_reliability_hccl950='预训练故障 · Ascend 950 HCCL 通信域重建',
                          training_reliability_reroute='预训练故障 · 集合通信分块重传与备路切换',
                          training_reliability_buckets='预训练故障 · DP 梯度桶局部恢复与反向计算重叠',
                          training_reliability_hsdp_peer='预训练故障 · HSDP 同代副本迁移',

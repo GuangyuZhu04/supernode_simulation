@@ -17,12 +17,13 @@
 | 同 SU 换备、HSDP 域隔离、静默损坏、最后一份 Host 快照丢失 | 支持 | 不支持 | 支持 |
 | 链路分块续传、梯度桶重试、同代副本迁移、专家补算 | 不支持 | 支持，见下方前提 | 不支持 |
 | 心跳检测、告警排队、成员确认和建组 | 支持，通信组来自训练图 | 支持，局部恢复按命中的通信组 | 支持，可指定通信组规模，默认全员组 |
+| [Ascend 950 通信域重建](ascend950-hccl-recovery.md) | 支持冷建、快照及换备回退 | 按训练图统计邻接对，命中在途桶时可复用全局域 | 按连续分组的环估算邻接对 |
 
 [网页“离散事件仿真”](web-interface.md#预训练故障与故障恢复)支持两种原生模式。`estimate` 只做估算。单独的 [`training-weak-study`](../skills/supernode-modeling/references/training-weak-study.md) 用自身的 MTTR 和降级步时假设比较有效 MFU。推理或请求服务可用[硬件带宽时间表](../README.md#按仿真时间调整带宽)模拟带宽变化，不执行这里的训练回滚。
 
 ## 跑通示例
 
-按[安装说明](../README.md#安装与快速运行)准备环境后，从仓库根目录执行。先校验并运行两张卡先后掉线的原生场景，再比较全组重启和副本隔离。独立清单由对应子命令直接校验。[全部 14 份示例的运行命令](../skills/supernode-modeling/references/training-reliability.md#运行入口)
+按[安装说明](../README.md#安装与快速运行)准备环境后，从仓库根目录执行。先校验并运行两张卡先后掉线的原生场景，再比较全组重启和副本隔离。独立清单由对应子命令直接校验。[所有示例的运行命令](../skills/supernode-modeling/references/training-reliability.md#运行入口)
 
 ```powershell
 python -m supernode_sim validate examples/training_reliability_control.yaml
@@ -97,6 +98,7 @@ trace:
 | 需要回答的问题 | 从哪里读数 |
 |---|---|
 | 检测、调度还是通信组重建慢？ | `training_reliability.json` → `cases[].first_trial_incidents[].control_detail` 是计划分项。可启用 `faults.<名称>.heartbeat` 及 `policy.control_plane`，分别观察排队、屏障等待、成员确认、启动批数和建链。[多规模控制面对照](../examples/training_reliability_control_scaling.yaml) · [公式与校准](../skills/supernode-modeling/references/control-plane.md) |
+| 950 的通信域在哪一阶段就绪？ | [四卡示例](../examples/training_reliability_hccl950.yaml)使用 `policy.control_plane.communicator.kind: hccl_950`。在 `control_detail.hccl.stages` 核对计划时长与各阶段实际观测到的完成时刻，再查 Host 状态读回或同代副本迁移的起点。 |
 | 从故障到恢复、首次提交、满吞吐分别要多久？ | 逐故障看 `control_plane_s`、`data_plane_s`、`recovery_overlap_s`、`recovery_total_s`。可运行、首次提交和首个满编健康步开始分别看 `training_runnable_at_s`、`first_commit_at_s`、`full_throughput_at_s`，减 `at_s` 得故障后经过时间。[各动作的完成条件](../skills/supernode-modeling/references/recovery-latency.md) |
 | 作业真正停了多久，损失多少工作？ | `cases[].trials[]` 的 `global_stall_s` 按停顿区间并集计算。另看 `degraded_window_s`、已提交后回退的 `rollback_tokens`、未完成步的 `discarded_partial_token_equivalent`。重叠故障的停顿不可直接相加 |
 | 重传、迁移和重算了多少？ | 原生算子级用 [掉卡与重放算例](../examples/training_reliability_operators.yaml)核对 `training_recovery_events.csv`。首条试验的明细受 `max_trace_events` 限制，完整统计看每次试验的 `operator_recovery`。常规 `events.csv` 只对应基准训练图 |

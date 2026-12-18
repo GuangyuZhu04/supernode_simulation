@@ -12,6 +12,7 @@ from .config import (FaultCampaign, GlobalMaintenance, GradientBucketRetry, Proc
                      ReplicaRestart, StepRetry, TrainingRecovery)
 from .control_groups import CommunicationGroups
 from .control_plane import ControlTiming, schedule_alarms
+from .hccl_recovery import observe_hccl_stages
 from .heartbeat import heartbeat_delay
 from .recovery_latency import record_plane_latency
 
@@ -345,14 +346,14 @@ class Recovery:
                     for card in self.layout.members(fault.scope, event.target):
                         self.physical_down[card] = max(self.physical_down.get(card, 0), repaired)
 
-    def _standby_batch(self, members, now, control, repaired, cold_s, link_saving):
+    def _spare_batch(self, members, now, control, repaired, cold_s, link_saving, standby_override):
         """Minimize the last worker's readiness including the remaining launch waves."""
         available = {}
         for card in members:
             if self._slot(card) is not None:
                 available[card] = max(control, repaired, self.physical_down.get(card, 0))
         prepare = cold_s + max(0., link_saving)
-        slots = self.policy.control_plane.launch_parallelism
+        slots = self.policy.control_plane.launch_parallelism or len(available)
         switch = control + self.policy.swap_s * self.control_scale
         # For any given number of swaps, replace the slowest eligible workers first.
         pools = {}
@@ -372,8 +373,9 @@ class Recovery:
         def finish(swaps):
             last = available[candidates[swaps][0]] if swaps < len(candidates) else control
             cold = len(available) - swaps
-            launch = ceil(cold / slots) * cold_s if cold else -link_saving
-            return max(fixed, last, switch if swaps else control) + launch
+            launch = ceil(cold / slots) * cold_s if cold else 0.
+            delta = -link_saving if not cold and standby_override else self.timing.swap_delta_s(swaps)
+            return max(fixed, last, switch if swaps else control) + launch + delta
 
         count = min(range(len(candidates) + 1), key=finish)
         return dict(candidates[:count])
@@ -385,9 +387,10 @@ class Recovery:
                        if standby and standby.standby_rebuild_s is not None else 0.0)
         prepare_s = cold_s + max(0.0, link_saving)
         batch = None
-        if (standby and self.policy.control_plane and self.policy.control_plane.launch_parallelism
-                and len(members) > 1):
-            batch = self._standby_batch(members, now, control, repaired, cold_s, link_saving)
+        if use_spares and self.policy.control_plane and (self.timing.snapshot_setup or
+                (standby and self.policy.control_plane.launch_parallelism and len(members) > 1)):
+            batch = self._spare_batch(members, now, control, repaired, cold_s, link_saving,
+                                      standby is not None and standby.standby_rebuild_s is not None)
         workers = []
         for card in members:
             slot = self._slot(card)
@@ -501,6 +504,9 @@ class Recovery:
                     detail.update(rebuild_s=rebuild_s * self.control_scale, standby_override=True)
                     detail.pop('rebuild_bytes', None)
                     detail.pop('rebuild_waves', None)
+                    detail.pop('hccl', None)
+            elif n_swapped:
+                rebuild_s = self.timing.after_swaps(record, slots, n_swapped, rebuild_s)
         # Surviving ranks can keep their state only if it matches the completed host generation.
         if (conflicting or record.get('fallback_reason') == 'optimizer_update_in_progress'
                 or (readers and progress.steps != progress.saved_steps)):
@@ -674,6 +680,8 @@ class Recovery:
         ready = {}
         for worker in workers:
             ready[worker.unit] = max(ready.get(worker.unit, 0), worker.available)
+        if self.policy.mode == 'local_spare':
+            rebuild = self.timing.after_swaps(record, None, sum(w.swapped for w in workers), rebuild)
         rebuild_s = rebuild * self.control_scale
         restore_s = self.policy.restore_s
         if global_restart and self.operators is not None:
@@ -873,6 +881,7 @@ def simulate_trial(campaign, policy, layout, target, step_time, events, *, recov
             if due in incident:
                 cutoff = now if observed in ('detected_at_s', 'physical_repaired_at_s') else recovery_cutoff
                 incident[observed] = incident[due] if incident[due] <= cutoff else None
+        observe_hccl_stages(incident, recovery_cutoff)
         record_plane_latency(incident)
     trusted = recovery.contaminations[0]['trusted_checkpoint_tokens'] if recovery.contaminations else None
     retained_tokens = work.tokens if trusted is None else trusted

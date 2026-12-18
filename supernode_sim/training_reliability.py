@@ -11,7 +11,7 @@ from pathlib import Path
 
 from pydantic import Field, StrictInt, model_validator
 
-from .config import FaultCampaign, Source, Spec, TrainingRecovery, read_data
+from .config import FaultCampaign, Hccl950Setup, Source, Spec, TrainingRecovery, read_data
 from .control_groups import CommunicationGroups
 from .engine import simulate as simulate_graph
 from .recovery_latency import PLANE_DURATIONS
@@ -120,6 +120,11 @@ def _case(campaign, policy, layout, target, step_time, variant, operator_model=N
                         value = detail[key] if record.get(end) is not None else None
                         control_stages[key].append(value)
                         recovery_times[record['fault']]['control_' + key].append(value)
+                for stage in detail.get('hccl', {}).get('stages', ()):
+                    key = 'hccl_' + stage['name'] + '_s'
+                    value = stage['duration_s'] if stage['completed_at_s'] is not None else None
+                    control_stages.setdefault(key, []).append(value)
+                    recovery_times[record['fault']]['control_' + key].append(value)
             for key in ('detected_at_s', 'workers_available_at_s', 'process_ready_at_s', 'communication_ready_at_s',
                         'dispatched_at_s', 'membership_ready_at_s',
                         'state_loaded_at_s', 'training_runnable_at_s', 'interruption_stall_s', 'first_commit_at_s',
@@ -289,7 +294,9 @@ def native_reliability(config, graph, metrics):
         timings.append({'faults': list(degradations), 'resource_capacity_fractions': limits, 'step_time_s': mean_s})
         return mean_s
 
-    groups = CommunicationGroups.from_graph(graph, len(layout.unit_of_slot)) if campaign.policy.control_plane else None
+    control = campaign.policy.control_plane
+    groups = (CommunicationGroups.from_graph(graph, len(layout.unit_of_slot),
+              track_transports=isinstance(control.communicator, Hccl950Setup)) if control else None)
     case = _case(campaign, campaign.policy, layout, pretrain.dataset_tokens * pretrain.epochs,
                  step_time, Sensitivity(), operator_model, groups)
     case.update(cluster=config.hardware.name, policy_name=campaign.policy.mode, variant='baseline',

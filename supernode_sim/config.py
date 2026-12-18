@@ -991,12 +991,36 @@ class CommunicatorSetup(Spec):
     bandwidth_Bps: float = Field(gt=0, description='Effective exchange bandwidth per rank per concurrent group.')
 
 
+class Hccl950Snapshot(Spec):
+    """A compatible Rank Table communication snapshot is available to each recovering process."""
+    parse_s: float = Field(ge=0, description='Read, validate and deserialize the saved communication context.')
+    rank_table_update_s: float = Field(ge=0, description='Apply changedInfo and validate the resulting rank table.')
+    ccu_restore_s: float = Field(default=0, ge=0, description='Restore saved CCU usage state once per process.')
+    verified_spare_mapping: StrictBool = Field(default=False,
+        description='The deployment has validated the replacement against R0, local ID and backup constraints.')
+
+
+class Hccl950Setup(Spec):
+    """Exposed control service for a fixed logical rank layout, in seconds."""
+    kind: Literal['hccl_950']
+    rank_table_load_s: float = Field(ge=0, description='Cold initialization when no usable snapshot is available.')
+    world_init_s: float = Field(ge=0, description='Fixed world graph and local resource setup per process.')
+    world_per_rank_s: float = Field(default=0, ge=0, description='Additional graph cost per entry in the world.')
+    subcomm_init_s: float = Field(ge=0, description='Local subgraph and resource setup per subcommunicator.')
+    parallel_peers: StrictInt = Field(gt=0, description='Concurrent transport setups per recovering rank.')
+    aggregate_parallel_pairs: StrictInt | None = Field(default=None, gt=0,
+        description='Optional shared limit on simultaneous undirected transport pairs per recovery.')
+    transport_batch_s: float = Field(ge=0, description='Exposed transport setup time per batch.')
+    wait_ready_s: float = Field(ge=0, description='Residual wait after setup, excluding work already charged.')
+    snapshot: Hccl950Snapshot | None = None
+
+
 class ControlPlane(Spec):
     scheduler: AlarmScheduler | None = None
     membership: MembershipProtocol | None = None
     launch_parallelism: StrictInt | None = Field(default=None, gt=0,
         description='Ranks launched concurrently. restart_s is the duration of one wave.')
-    communicator: CommunicatorSetup | None = None
+    communicator: CommunicatorSetup | Hccl950Setup | None = None
 
 
 class TrainingRecovery(Spec):

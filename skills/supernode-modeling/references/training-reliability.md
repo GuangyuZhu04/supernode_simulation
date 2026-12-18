@@ -13,6 +13,7 @@ python -m supernode_sim validate examples/training_reliability_atlas950.yaml
 python -m supernode_sim simulate examples/training_reliability_atlas950.yaml -o outputs/reliability/atlas950
 python -m supernode_sim simulate examples/training_reliability_operators.yaml -o outputs/operator-recovery
 python -m supernode_sim simulate examples/training_reliability_control.yaml -o outputs/control-plane/native
+python -m supernode_sim simulate examples/training_reliability_hccl950.yaml -o outputs/hccl950/rank_table_snapshot
 python -m supernode_sim simulate examples/training_reliability_reroute.yaml -o outputs/reroute
 python -m supernode_sim training-reliability examples/training_reliability_control_scaling.yaml -o outputs/control-plane/scaling
 python -m supernode_sim simulate examples/training_reliability_buckets.yaml -o outputs/buckets

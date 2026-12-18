@@ -1,0 +1,72 @@
+# 与 training_reliability_control.yaml 相同的训练图与故障日历。所有时间均为合成秒数。
+model:
+  name: synthetic-hccl950-recovery
+  layers: 1
+  hidden_dim: 64
+  num_heads: 4
+  kv_heads: 2
+  head_dim: 16
+  architecture:
+    vocab_size: 512
+    attention_by_layer: [GQA]
+    ffn_by_layer: [Dense]
+    dense_intermediate_dim: 128
+hardware:
+  name: synthetic-four-card-control
+  npu_count: 4
+  su_size: 2
+  npus_per_host: 2
+  scale_out: {bandwidth_Bps: 200000000, host_injection_Bps: 100000000, efficiency: 1}
+execution:
+  dp: 2
+  tp: 2
+  rank_order: [0, 2, 1, 3]
+workload:
+  scenario: training
+  batch_size: 1
+  sequence_length: 64
+  training_steps: 1
+  training:
+    kind: pretrain
+    pretrain:
+      dataset_tokens: 256
+      reliability:
+        horizon_s: 0.01
+        operator_recovery: {}
+        policy:
+          mode: tiered
+          actions:
+            loss: {kind: process_restart, restart_s: 0.000020, rebuild_s: 0}
+          control_plane:
+            scheduler: {workers: 1, base_s: 0.000004}
+            membership: {fanout: 2, latency_s: 0.000001, message_bytes: 100, bandwidth_Bps: 100000000}
+            launch_parallelism: 1
+            communicator:
+              kind: hccl_950
+              rank_table_load_s: 0.000012
+              world_init_s: 0.000001
+              world_per_rank_s: 0.00000025
+              subcomm_init_s: 0.000001
+              parallel_peers: 2
+              transport_batch_s: 0.000002
+              wait_ready_s: 0.000001
+              # 删去 snapshot 段即可对照从 Rank Table 冷建。假定每个新进程有匹配的通信快照。
+              snapshot:
+                parse_s: 0.000002
+                rank_table_update_s: 0.000001
+                ccu_restore_s: 0.0000005
+        faults:
+          loss:
+            scope: card
+            heartbeat: {interval_s: 0.000010, missed: 2}
+            repair_s: 0.000005
+        trace:
+          - {at_s: 0.000025, fault: loss, target: 2}
+          - {at_s: 0.000028, fault: loss, target: 1}
+sources:
+  '*': {status: assumed, description: '四卡时序示例。仅用于检查重建和状态读回的依赖，时延与带宽均非实测。'}
+  communication_recovery:
+    status: public
+    description: 'HCOMM Ascend 950 的通信快照恢复顺序，仅作为流程依据。'
+    revision: b912712b6a3e45335e3af6518e3f674deb0cb249
+    uri: https://gitcode.com/cann/hcomm/blob/b912712b6a3e45335e3af6518e3f674deb0cb249/src/legacy/ascend950/framework/entrance/op_base/op_base_v2.cc#L3093
