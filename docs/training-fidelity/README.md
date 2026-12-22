@@ -1,5 +1,7 @@
 # L0–L4 分级训练仿真实现方案
 
+[多流竞争拟合复核](contention-study.md) · [8 卡与 256 卡真机测试计划](contention-test-plan.md) · [单卡单步 Trace 评分与资源重放](../../skills/supernode-modeling/references/training-fit.md)
+
 [示例清单](../../examples/training_fidelity.yaml) · [五级结果报告](../examples/training-fidelity/report.md) · [离线时间线](../examples/training-fidelity/operator_trace.html) · [整体架构](../simulation-architecture.md)
 
 `training-fidelity` 估算混合专家模型（MoE）在布局规则、负载均衡的集群上完成一个无故障训练步所需的时间。五级共用一份模型、负载、并行布局和显存准入规则。**L0 给出资源下界，L1 建立代表卡调度，L2–L4 用局部仿真得到的服务时间重新计算这份调度。** 任意一级都能单独运行。

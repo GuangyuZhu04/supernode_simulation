@@ -1,0 +1,44 @@
+{
+  "source": "256-card training, one representative rank and one step, L4 calibrated to run 8 with effective HBM clamp",
+  "activity_ms": {
+    "device": 6848.591011,
+    "compute": 5676.305212,
+    "communication": 3839.203086,
+    "overlap": 2666.917287,
+    "exposed": 1172.285799,
+    "multi": 1704.298759,
+    "multi_exposed": 212.628696
+  },
+  "pairs": [
+    {
+      "a": "专家 RS",
+      "b": "专家 AG",
+      "overlap_ms": 685.631941
+    },
+    {
+      "a": "稠密 RS",
+      "b": "稠密 AG",
+      "overlap_ms": 281.409288
+    },
+    {
+      "a": "专家 AG",
+      "b": "CP 全局 A2A",
+      "overlap_ms": 300.154144
+    },
+    {
+      "a": "专家 RS",
+      "b": "CP 全局 A2A",
+      "overlap_ms": 201.328063
+    },
+    {
+      "a": "专家 RS",
+      "b": "稠密 RS",
+      "overlap_ms": 76.734691
+    },
+    {
+      "a": "稠密 RS",
+      "b": "稠密副本 AR",
+      "overlap_ms": 63.581639
+    }
+  ]
+}

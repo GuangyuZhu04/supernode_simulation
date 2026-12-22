@@ -1,0 +1,18 @@
+{
+  "source": "Synthetic single-rank training window. Decimal B/s and seconds, not device measurements.",
+  "capacities": {"local": 100000000000, "remote": 50000000000, "HBM": 300000000000},
+  "network_resources": ["local", "remote"],
+  "events": [
+    {"id": 0, "kind": "compute", "name": "dgrad", "stream": "core", "deps": [], "startup_s": 0,
+     "legs": [{"duration_s": 0.004, "work": {"HBM": 600000000}}]},
+    {"id": 1, "kind": "hccl", "name": "expert_rs", "stream": "rs", "deps": [], "startup_s": 0,
+     "legs": [{"duration_s": 0.001, "work": {"local": 100000000, "HBM": 200000000}},
+              {"duration_s": 0.004, "work": {"remote": 200000000, "HBM": 400000000}}]},
+    {"id": 2, "kind": "hccl", "name": "expert_ag", "stream": "ag", "deps": [], "startup_s": 0.001,
+     "legs": [{"duration_s": 0.002, "work": {"remote": 100000000, "HBM": 200000000}}]},
+    {"id": 3, "kind": "hccl", "name": "cp_a2a", "stream": "cp", "deps": [], "startup_s": 0.002,
+     "legs": [{"duration_s": 0.0005, "work": {"local": 50000000, "HBM": 100000000}}]},
+    {"id": 4, "kind": "compute", "name": "update", "stream": "core", "deps": [0, 1, 2, 3], "startup_s": 0,
+     "legs": [{"duration_s": 0.001, "work": {"HBM": 200000000}}]}
+  ]
+}

@@ -1,0 +1,44 @@
+{
+  "source": "256-card training, one representative rank and one step, observed run 9 (comparison)",
+  "activity_ms": {
+    "device": 7290.765375,
+    "compute": 5703.328524,
+    "communication": 4271.47721,
+    "overlap": 2684.040359,
+    "exposed": 1587.436851,
+    "multi": 1735.04074,
+    "multi_exposed": 285.531108
+  },
+  "pairs": [
+    {
+      "a": "专家 RS",
+      "b": "专家 AG",
+      "overlap_ms": 724.148011
+    },
+    {
+      "a": "稠密 RS",
+      "b": "稠密 AG",
+      "overlap_ms": 269.93555
+    },
+    {
+      "a": "专家 AG",
+      "b": "CP 全局 A2A",
+      "overlap_ms": 250.623659
+    },
+    {
+      "a": "专家 RS",
+      "b": "CP 全局 A2A",
+      "overlap_ms": 171.768638
+    },
+    {
+      "a": "专家 RS",
+      "b": "稠密 RS",
+      "overlap_ms": 136.463626
+    },
+    {
+      "a": "稠密 RS",
+      "b": "稠密副本 AR",
+      "overlap_ms": 156.498117
+    }
+  ]
+}

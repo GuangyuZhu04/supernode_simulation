@@ -1,0 +1,44 @@
+{
+  "source": "256-card training, one representative rank and one step, L4 frozen calibration with original HBM work",
+  "activity_ms": {
+    "device": 8066.89685,
+    "compute": 6999.014731,
+    "communication": 4012.410819,
+    "overlap": 2944.5287,
+    "exposed": 1067.882119,
+    "multi": 1569.658508,
+    "multi_exposed": 165.69077
+  },
+  "pairs": [
+    {
+      "a": "专家 RS",
+      "b": "专家 AG",
+      "overlap_ms": 634.915195
+    },
+    {
+      "a": "稠密 RS",
+      "b": "稠密 AG",
+      "overlap_ms": 280.845149
+    },
+    {
+      "a": "专家 AG",
+      "b": "CP 全局 A2A",
+      "overlap_ms": 291.636186
+    },
+    {
+      "a": "专家 RS",
+      "b": "CP 全局 A2A",
+      "overlap_ms": 170.90938
+    },
+    {
+      "a": "专家 RS",
+      "b": "稠密 RS",
+      "overlap_ms": 76.734688
+    },
+    {
+      "a": "稠密 RS",
+      "b": "稠密副本 AR",
+      "overlap_ms": 63.395766
+    }
+  ]
+}

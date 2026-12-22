@@ -1,4 +1,4 @@
 interface:
   display_name: "超节点资源与通信建模"
-  short_description: "仿真超节点训练与推理，分析包级通信、昇腾芯片流水、NPUSim 报告、规模扩展及故障恢复"
+  short_description: "仿真超节点训练与推理，对照实测 Trace，分析多流争用、包级通信、昇腾流水、NPUSim、规模扩展及故障恢复"
   default_prompt: "使用 $supernode-modeling，根据我的模型、硬件和拓扑选择仿真粒度，按需细化逐包通信和算子流水，解释资源瓶颈、端到端时延和校准范围。"

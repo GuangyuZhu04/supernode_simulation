@@ -1,0 +1,44 @@
+{
+  "source": "256-card training, one representative rank and one step, L4 shared resources and updated schedule",
+  "activity_ms": {
+    "device": 8150.168791,
+    "compute": 7987.909237,
+    "communication": 2340.649128,
+    "overlap": 2178.389575,
+    "exposed": 162.259553,
+    "multi": 578.240381,
+    "multi_exposed": 77.03563
+  },
+  "pairs": [
+    {
+      "a": "专家 RS",
+      "b": "专家 AG",
+      "overlap_ms": 6.068857
+    },
+    {
+      "a": "稠密 RS",
+      "b": "稠密 AG",
+      "overlap_ms": 322.534096
+    },
+    {
+      "a": "专家 AG",
+      "b": "CP 全局 A2A",
+      "overlap_ms": 20.25523
+    },
+    {
+      "a": "专家 RS",
+      "b": "CP 全局 A2A",
+      "overlap_ms": 0
+    },
+    {
+      "a": "专家 RS",
+      "b": "稠密 RS",
+      "overlap_ms": 158.240324
+    },
+    {
+      "a": "稠密 RS",
+      "b": "稠密副本 AR",
+      "overlap_ms": 7.863768
+    }
+  ]
+}

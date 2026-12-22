@@ -1,5 +1,7 @@
 # 超节点通信与资源需求建模
 
+[训练多流竞争与通信长尾](docs/training-fidelity/contention-study.md) 汇总 256 卡训练的实测与仿真偏差，提供 8 卡合成环通信的 [90 组结果](docs/examples/training-contention/sweep.csv) 和 [Perfetto Trace](docs/examples/training-contention/ring.trace.json)。[下一轮真机测试计划](docs/training-fidelity/contention-test-plan.md) 按优先级列出如何区分跨卡到达偏差、共享端口排队和 HBM 争用。
+
 [分级训练仿真](skills/supernode-modeling/references/training-fidelity.md) 可用 `python -m supernode_sim training-fidelity examples/training_fidelity.yaml -o outputs/levels` 比较 10T/20T MoE 在 10 万、20 万卡上的步时、MFU 和 HBM。该入口使用均衡代表卡与重复层数量，避免按全机器和全部参数展开执行图。
 
 **[下载 Chrome Trace 示例](docs/examples/training-fidelity/timeline.json)**，在 `chrome://tracing` 选择 **Load** 导入。汇总文件按模型、卡数和级别划分为 20 个独立进程。运行上面的命令后，也可以打开 `outputs/levels/operator_trace.html` 离线查看算子排行、放大时间线并下载单场景 JSON。[离线 HTML 示例](docs/examples/training-fidelity/operator_trace.html) · [算子占比图](docs/examples/training-fidelity/operator_breakdown.svg) · [Trace 轨道与分母说明](skills/supernode-modeling/references/training-fidelity.md#单步算子-trace)
