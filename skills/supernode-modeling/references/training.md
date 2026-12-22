@@ -1,5 +1,7 @@
 # 训练任务、FSDP2 与 optimizer offload
 
+若要检查多卡集合通信的分块到达、SL 竞争和端口信用，见 [L4 多卡离散事件窗口](l4-replay.md)。在 `training-fidelity` 中通过 `--l4-replay` 单独启用。
+
 先区分预训练、SFT、DPO、后训练 RL（PPO/GRPO）。任务参数、特定要求、feature 矩阵、算子校准和完整示例见 [training-tasks.md](training-tasks.md)。使用 `workload.training.kind` 或 `features.training_task` 激活任务路径，要求 `model.architecture`。省略该字段保留原训练模型，不能据此称已模拟 SFT 监督掩码或 RL 生成/奖励/更新闭环。
 
 从 `examples/demo_training.yaml` 开始做小规模完整仿真；`examples/training_10t_fp8.yaml` 与 `examples/training_10t_fp16.yaml` 是 10T 合成容量场景，不是公开真实模型。更改配置后重新 `validate`。

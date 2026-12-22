@@ -1,5 +1,7 @@
 # 超节点通信与资源需求建模
 
+[L4 多卡通信离散事件仿真](skills/supernode-modeling/references/l4-replay.md) 可用 `python -m supernode_sim training-fidelity examples/training_fidelity_multirank.yaml --levels L4 --l4-replay examples/l4_replay.yaml -o outputs/l4-demo` 运行。打开 `outputs/l4-demo/l4_replay/replay.html` 查看逐卡依赖、端口排队和信用阻塞。[8 卡单因素对照](docs/examples/l4-replay/report.md) 比较环序、参与者到达、SL、信用和 HBM。未指定回放窗口时，原整步预测路径保持不变。
+
 [分级训练仿真](skills/supernode-modeling/references/training-fidelity.md) 可用 `python -m supernode_sim training-fidelity examples/training_fidelity.yaml -o outputs/levels` 比较 10T/20T MoE 在 10 万、20 万卡上的步时、MFU 和 HBM。该入口使用均衡代表卡与重复层数量，避免按全机器和全部参数展开执行图。
 
 **[下载 Chrome Trace 示例](docs/examples/training-fidelity/timeline.json)**，在 `chrome://tracing` 选择 **Load** 导入。汇总文件按模型、卡数和级别划分为 20 个独立进程。运行上面的命令后，也可以打开 `outputs/levels/operator_trace.html` 离线查看算子排行、放大时间线并下载单场景 JSON。[离线 HTML 示例](docs/examples/training-fidelity/operator_trace.html) · [算子占比图](docs/examples/training-fidelity/operator_breakdown.svg) · [Trace 轨道与分母说明](skills/supernode-modeling/references/training-fidelity.md#单步算子-trace)

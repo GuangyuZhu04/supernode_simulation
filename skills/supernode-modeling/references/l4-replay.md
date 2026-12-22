@@ -1,0 +1,86 @@
+# L4 多卡通信离散事件仿真
+
+需要回答“哪张卡迟到、哪条通信在等信用、推迟归约能否让消费者更早启动”时，为 [training-fidelity](training-fidelity.md) 增加 `--l4-replay`。保留原有整步估算，再按显式输入展开一个多卡窗口。未指定选项时不编译逐卡图，也不改变原始结果。
+
+## 第一次运行
+
+在仓库根目录使用 Python 3.11+ 和项目依赖。分别传入[基准清单](../../../examples/training_fidelity_multirank.yaml)和[逐卡窗口](../../../examples/l4_replay.yaml)。
+
+```powershell
+python -m supernode_sim training-fidelity examples/training_fidelity_multirank.yaml --levels L4 --l4-replay examples/l4_replay.yaml -o outputs/l4-demo
+python scripts/compare_l4_replay.py -o outputs/l4-compare
+```
+
+1. 打开 `outputs/l4-demo/l4_replay/replay.html`，筛选 Rank 0，观察独立计算完成、两次 AllGather（AG）结束和 consumer 开始的时刻。再点端口查看不同服务等级（SL）的排队时间。
+2. 将 `l4_replay/timeline.json` 导入 Perfetto。每卡有独立的执行与等待轨道，端口轨道按有向链路显示串行发送。上层目录的 `timeline.json` 仍为分级整步视图。
+3. 查看 `outputs/l4-compare/report.md` 中的单因素对照。示例的 AG 和 ReduceScatter（RS）分片缩小至参考大小的 1/128，单步模型和调度均为合成假设。它只验证机制。
+
+对应的 Python 接口接受路径或字典。只为选中的一个可行 L4 场景重放。清单包含多模型或多个卡数时，在窗口内用 `model` 与 `cards` 唯一定位，`cards` 是基准集群总卡数。省略 `--levels` 可以同时保留 L0–L4。仅列出 NPUSim 采集目标时不能附加窗口。
+
+```python
+from supernode_sim.training_fidelity import run_training_fidelity, write_fidelity_report
+
+result = run_training_fidelity("examples/training_fidelity_multirank.yaml",
+                               levels=["L4"], l4_replay="examples/l4_replay.yaml")
+print(result["l4_replay"]["summary"])
+write_fidelity_report(result, "outputs/l4-demo")
+```
+
+## 从训练过程构造输入
+
+在 `source` 记录输入来源和假设。按依赖顺序列出 `operations`，每项对应一条集合通信或一段本地计算。仅实例化列出的 rank。若目标是原训练中的一个分片组，请保留组内真实顺序和各 rank 的域归属。不同组可以相交，不需要为无关卡补充事件。
+
+| 字段 | 含义 |
+|---|---|
+| `name`、`kind`、`ranks`、`stream` | 名称唯一。逻辑 rank 为从零开始的编号。同卡同流按清单顺序执行，跨卡同名流不自动同步 |
+| `after` | 本卡需要完成的前序操作名列表。每个前序必须包含当前操作的全部 rank。若仅某些 rank 需要额外前驱，将本地计算拆成不同名称的操作，并使用同卡同流顺序衔接 |
+| `ready_us` | 各卡最早释放时间，相对窗口零点的微秒数，如 `{2: 40}`。它与其他前驱取较晚值，不能把 40 解读为在前序完成后再等 40 μs |
+| `compute` | 用 `duration_us` 给独占下界，可用 `hbm_bytes` 指定读写总量。或用 `family` 和 `fraction` 同比例引用 L4 的算子服务时间和 HBM 字节。可用族为 dense_and_shared、causal_attention、routed_experts、adam。比例在 (0, 1] 内 |
+| `allgather`、`reducescatter`、`allreduce` | `shard_bytes` 为每卡分片字节。前者为本地贡献，RS 为本地结果，AllReduce 为整张量除以参与卡数。按 ranks 顺序构建单环，分别运行 N−1、N−1、2(N−1) 轮。每卡每轮发送一份分片 |
+| `alltoallv` | 按 ranks 顺序提供方阵 `matrix_bytes`。行是源，列是目标。对角线与零字节项不发包。单个非零项可表示单向传输 |
+| `sl`、`arbitration` | 通信操作给非负 SL。窗口级 fifo 按到达先后服务，strict_priority 按较小 SL 优先，同级 FIFO。已开始发送的包束不抢占，同一时间的同级到达按确定性入队次序处理 |
+
+每条消息按 `chunk_bytes` 分块。第一轮等发送方和接收方本地就绪。后续轮次中，发送方等待相同分块的上一轮收发完成，不等待整个组。不同分块可以流水。每个 rank 在自己的收发都完成后释放后续操作。示例中 producer → AG → consumer → AllToAllV → finish 构成闭环时序，RS 另走一条流。RS 的归约算术、计算核内的隐式搬运和真实库开销需另用计算操作或独立测量描述。
+
+## 路径、流控与 HBM
+
+**自动路径。** 按 `rank // su_size` 划分 SU。组内与跨组使用清单的 SU、SO 带宽乘效率，单向传播时延各取 RTT 的一半。每个方向的 `access_Bps` 默认取两域有效带宽之和。四跳模板为源接入、源叶上联、目标叶下联和目标接入。首尾接入在 SU、SO 间共享，其余端口按域分离。端口按方向独立，`leaf_size` 张连续卡共享叶端口，容量为该域每卡速率乘叶大小。叶大小须整除 SU 大小。一步一跳用有向直连，两跳用上联与下联，三跳及五跳以上增加叶间中间端口。路径模板无法推断真实 Clos 端口、ECMP 或集合通信通道。
+
+**显式路径。** 有端口图时同时提供 `ports` 和 `routes`，逐个有向卡对指定按发送顺序经过的端口。相同端口名称表示同一条队列和预留池。相反方向应使用不同名称。可为某个操作指定 `op` 覆盖默认路径。必须覆盖所有实际发送对。下例可直接作为上述 8 卡基准的另一份窗口文件。
+
+```yaml
+source: {status: assumed, description: 两条单向传输竞争一个有向出口}
+ports:
+  shared: {domain: SO, rate_Bps: 1.0e+11, latency_us: 0.5, credit_flits: 64}
+routes:
+  - {src: 0, dst: 2, path: [shared]}
+  - {src: 1, dst: 3, path: [shared]}
+arbitration: strict_priority
+operations:
+  - {name: foreground, kind: alltoallv, ranks: [0, 2], stream: dispatch, sl: 1, matrix_bytes: [[0, 8192], [0, 0]]}
+  - {name: background, kind: alltoallv, ranks: [1, 3], stream: prefetch, sl: 2, matrix_bytes: [[0, 8192], [0, 0]]}
+```
+
+端口独占速率以 B/s 给出，已包含效率。域取 `SU`、`SO`、`access`。缓存和信用参数默认继承基准清单的 `network`，可按端口用 `buffer_bytes`、`credit_flits`、`credit_return_us` 覆盖。任一域启用信用时共享接入也默认启用，显式设 `credit_flits: 0` 则只按缓存限流。
+
+- 分块内按 `payload_bytes` 分包，每包加入 `header_bytes`。信用端口每包独立补齐到 `flit_bytes`。逐包或按包束存储转发，未把单消息探针的总服务时间再叠加到链路上。
+- 开始发送时预留下游空间。信用端口的有效上限为缓存与信用字节数的较小值。下一跳发完，或最后一跳交付后，再等配置的信用归还延迟释放空间。未使用信用的端口在上述节点直接释放缓存。共享状态跨消息、跨操作保留，窗口结束以最后一次操作完成为准。端口不跳过放不下的队首包束。循环依赖无进展会报错。
+- 一个方向同一时刻只串行化一个包束。付费资源包括每卡发送、接收、计算和 HBM。源端读一次有效载荷，目标端写一次，中间跳只计链路字节。计算独占时间与 HBM 下界同时约束，发生并发时按现有最大最小公平分配重新计算速率，保持输入工作量。
+- 此窗口采用有限缓存及可选的信用反压。未启用信用的域不重放 L3 的 PFC/ECN 闭环。没有模拟丢包、重传、SL 私有缓存、实际厂商仲裁或逐 Flit 交换。硬件时钟与板卡实测仍需单独验证。
+
+## 预算和结果
+
+| 配置 | 默认值 | 作用 |
+|---|---:|---|
+| `chunk_bytes` | 1048576 | 集合通信每个分片的依赖粒度，改变这个值也可能改变尾包数 |
+| `packets_per_event` | 1 | 同一分块内合并调度的包数。保留每包头和尾包补齐，整束需能放入经过的最小窗口 |
+| `max_nodes` | 100000 | 编译前限制依赖图规模 |
+| `max_hop_events` | 200000 | 调度前限制所有包束经过的总跳数，超限直接报错 |
+| `trace_limit` | 10000 | 只限制导出的逐跳记录，设 0 保留全部汇总和逐卡操作 |
+
+`l4_replay/result.json` 保存窗口配置与结果，`report.md` 给出汇总。全部 CSV 时长为秒，Trace 采用微秒。
+
+- `operations.csv` 的 `local_ready_s` 为同流前序与输入释放的较晚值。到 `start_s` 的差是额外依赖等待。通信操作开始并不代表两端都已就绪。观察消费者时要确认其他前驱已完成。
+- `messages.csv` 每条分块消息列出允许入队、首跳开始和最后交付时刻。`hops.csv` 展示逐跳等待、发送和交付，可按操作、源、目标、轮次、分块、包号和跳号关联。以 `trace_truncated` 判断是否完整。
+- `ports.csv` 为各有向端口的忙时、最大积压、预留和阻塞。`port_sl.csv` 为每个端口的各 SL 工作量和等待。端口空闲、队首因缺信用无法发送的区间计入信用阻塞。它与排队时间重叠，不应加到步时。核对有效载荷守恒、端口预留不超过窗口和逐跳字节总量。
+- 全量逐卡成本随操作、rank、分块、包数和同时活跃资源增加。大规模训练先选关键窗口，保留相关通信组及背景流量，逐包与合并调度交叉检查。窗口之外的队列和信用初态按空闲处理。

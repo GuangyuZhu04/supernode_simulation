@@ -281,7 +281,7 @@ def run_case(study: FidelityStudy, name: str, cards: int, level: str) -> dict:
     return result
 
 
-def run_training_fidelity(manifest, levels=None, *, ascend_profile=None):
+def run_training_fidelity(manifest, levels=None, *, ascend_profile=None, l4_replay=None):
     study = load_fidelity_study(manifest, ascend_profile=ascend_profile)
     levels = list(LEVELS) if levels is None else list(levels)
     if not levels or len(set(levels)) != len(levels) or set(levels) - LEVELS.keys():
@@ -293,6 +293,9 @@ def run_training_fidelity(manifest, levels=None, *, ascend_profile=None):
                   levels={k: LEVELS[k] for k in levels}, config=study.model_dump(), cases=cases)
     if study._captures:
         result['npusim_captures'] = deepcopy(study._captures)
+    if l4_replay is not None:
+        from .fidelity_replay import run_l4_replay
+        result['l4_replay'] = run_l4_replay(study, cases, l4_replay)
     return result
 
 
@@ -361,6 +364,17 @@ def write_fidelity_report(result, output):
              '均衡代表卡，TP=PP=1，FP8 权重、BF16 梯度、Adam 和整层重算。按形状计算参数，'
              '卡数为实际参训数。L0 吞吐与 MFU 仅为乐观上界。', '']
     lines += [f'- **{k}** {v}' for k, v in result['levels'].items()]
+    if 'l4_replay' in result:
+        from .fidelity_replay_export import write_replay_report
+        window = result['l4_replay']
+        write_replay_report(window, directory / 'l4_replay')
+        summary = window['summary']
+        lines += ['', '## L4 多卡通信离散事件窗口', '',
+                  f"{window['model']} · {summary['ranks']} 张参与卡 · "
+                  f"窗口 {summary['window_s']*1e6:,.3f} μs，{summary['packets']:,} 包。"
+                  '独立窗口保留逐卡依赖，未加到整步预测中。', '',
+                  '[交互回放](l4_replay/replay.html) · [窗口报告](l4_replay/report.md) · '
+                  '[Chrome Trace](l4_replay/timeline.json)']
     if cfg.get('ascend'):
         lines += _ascend_report(result, directory)
     lines += ['', '## 一步训练的算子 Trace', '',

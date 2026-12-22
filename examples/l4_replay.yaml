@@ -1,0 +1,89 @@
+# 独立观察窗口，未替换 tiny-moe 的整步估算。元素大小和重叠关系是合成假设。
+model: tiny-moe
+cards: 8
+source:
+  status: assumed
+  description: 8 卡 4 框合成预取窗口，AG 分片按 24.5、12.25 MiB 的 1/128 缩放，RS 各为其两倍。无真机校准。
+leaf_size: 1
+access_Bps: 8.0e+11
+arbitration: fifo
+packets_per_event: 1
+chunk_bytes: 65536
+max_nodes: 5000
+max_hop_events: 100000
+trace_limit: 50000
+operations:
+  # 先取基准 L4 稠密服务的 1%。同流依赖按列表顺序，各 rank 独立推进。
+  - name: producer
+    kind: compute
+    ranks: &group [0, 1, 2, 3, 4, 5, 6, 7]
+    stream: core
+    family: dense_and_shared
+    fraction: 0.01
+
+  # 同一 8 卡组的梯度 RS 和下一层权重 AG 各用独立流，竞争同向端口。
+  - name: rs_large
+    kind: reducescatter
+    ranks: *group
+    stream: grad
+    after: [producer]
+    shard_bytes: 401408
+    sl: 2
+  - name: rs_small
+    kind: reducescatter
+    ranks: *group
+    stream: grad
+    shard_bytes: 200704
+    sl: 2
+  - name: ag_large
+    kind: allgather
+    ranks: *group
+    stream: prefetch
+    after: [producer]
+    shard_bytes: 200704
+    sl: 1
+  - name: ag_small
+    kind: allgather
+    ranks: *group
+    stream: prefetch
+    shard_bytes: 100352
+    sl: 1
+
+  # 可重叠的本地工作。consumer 还要等待本卡预取完成。
+  - name: independent
+    kind: compute
+    ranks: *group
+    stream: core
+    duration_us: 22
+    hbm_bytes: 26000000
+  - name: consumer
+    kind: compute
+    ranks: *group
+    stream: core
+    after: [ag_small]
+    family: routed_experts
+    fraction: 0.001
+
+  # 合成 A2Av：每卡向近邻和远端发送不等量的数据，矩阵按 ranks 顺序排列。
+  - name: exchange
+    kind: alltoallv
+    ranks: *group
+    stream: dispatch
+    after: [consumer]
+    sl: 0
+    matrix_bytes:
+      - [0, 8192, 0, 0, 12288, 0, 0, 0]
+      - [4096, 0, 0, 0, 0, 8192, 0, 0]
+      - [0, 0, 0, 4096, 0, 0, 12288, 0]
+      - [0, 0, 8192, 0, 0, 0, 0, 4096]
+      - [8192, 0, 0, 0, 0, 4096, 0, 0]
+      - [0, 12288, 0, 0, 8192, 0, 0, 0]
+      - [0, 0, 4096, 0, 0, 0, 0, 8192]
+      - [0, 0, 0, 12288, 0, 0, 4096, 0]
+  - name: finish
+    kind: compute
+    ranks: *group
+    stream: core
+    after: [exchange]
+    duration_us: 1
+    hbm_bytes: 131072

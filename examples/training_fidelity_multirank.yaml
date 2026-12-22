@@ -1,0 +1,55 @@
+# 合成单步模型。用 --l4-replay examples/l4_replay.yaml 另算一个局部窗口。
+cards: [8]
+su_size: 2
+fsdp: 8
+ep: 1
+sequence_length: 256
+local_sequence_length: 256
+models:
+  tiny-moe:
+    layers: 2
+    hidden: 1024
+    experts: 8
+    shared: 1
+    top_k: 2
+    intermediate: 512
+    vocab: 16384
+    head_dim: 128
+    reported_total: 70276096
+    reported_active: 34625536
+ascend: {profile: npusim_v100}
+hardware:
+  fp8_flops: 1.0e+15
+  hbm_bytes: 144000000000
+  hbm_Bps: 4.0e+12
+  su_Bps: 5.0e+11
+  so_Bps: 5.0e+11
+  su_rtt_us: {2: 4.2}
+compute: {dies: 2, inter_die_Bps: 4.0e+12, sample_k_slices: 16}
+network:
+  su_hops: 4
+  so_hops: 4
+  payload_bytes: 4096
+  header_bytes: 64
+  sample_packets: 128
+  l4_credit_domains: [SU, SO]
+  credit_flits: 512
+  flit_bytes: 256
+  buffer_bytes: 131072
+  credit_return_s: 5.0e-8
+schedule: {prefetch_layers: 1, attention_tiles: 4, moe_chunks: 4, overlap_efficiency: 0.75}
+assumptions:
+  compute_efficiency: 0.5
+  hbm_efficiency: 0.8
+  su_efficiency: 0.8
+  so_efficiency: 0.8
+  so_rtt_us: 4.2
+  hbm_limit: 0.9
+  runtime_bytes: 8.0e+9
+  ddr_bytes_per_card: 1.28e+11
+  ddr_Bps_per_card: 8.0e+9
+  fp32_to_fp8_peak: 0.05
+  source: {status: assumed, description: 框内 SU 与跨框 SO 每路按 500 GB/s 乘 80% 计。有效 HBM 受 v100 OUT 假设限制。}
+source:
+  status: assumed
+  description: 8 卡、4 个双卡框的合成尺度示例，仅供验证 L4 多卡通信机制。
