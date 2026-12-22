@@ -1,0 +1,308 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ascend 950 · 训练步分析</title>
+<style>
+:root{--ink:#172833;--hint:#506373;--line:#d9e2e8;--compute:#007a71;--comm:#c75a19;--tint:#e6f5f3}
+*{box-sizing:border-box}
+body{margin:0;background:#f4f7f8;color:var(--ink);font:15px/1.6 "Segoe UI","Microsoft YaHei",sans-serif;font-variant-numeric:tabular-nums}
+main{max-width:1180px;margin:auto;padding:24px 24px 56px}
+header{background:#123541;color:white}
+header>div{max-width:1180px;margin:auto;padding:32px 24px}
+h1,h2,h3,p{margin:0}
+h1{font-size:clamp(22px,4vw,32px);letter-spacing:.025em;font-weight:650}
+h2{font-size:19px;line-height:1.6} h3{font-size:15px;margin:10px 0}
+header p{color:#c5dedf;margin-top:5px}
+header b{color:#a0eee4;font-size:12px;letter-spacing:.16em}
+#synthetic{background:#ffd28a;color:#542700;font-size:14px;padding:4px 10px;border-radius:4px}
+section,details{padding:22px;background:white;border:1px solid var(--line);border-radius:10px;margin-bottom:18px}
+.row{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
+.note,small{color:var(--hint);font-size:13px}
+.note{margin-top:10px} .scroll{overflow:auto}
+select,button{font:inherit;color:inherit;background:white;border:1px solid #a2b4bb;border-radius:5px;padding:5px 10px;cursor:pointer}
+button{min-width:56px;font-size:13px}
+button:hover,button.current{background:var(--tint);color:#00564c;border-color:var(--compute)}
+table{border-collapse:collapse;width:100%;font-size:14px}
+td,th{text-align:right;white-space:nowrap;padding:9px 10px;border-bottom:1px solid var(--line)}
+td:first-child,th:first-child{text-align:left;padding-left:0}
+th{color:var(--hint);font-weight:500;font-size:13px}
+tr:last-child td{border-bottom:none}
+.metric-grid{display:grid;grid-template-columns:repeat(5,1fr);gap:16px;margin:18px 0}
+.metric-grid>div{border-top:2px solid var(--line);padding-top:8px}
+#curves{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:20px;margin:14px 0}
+#curves svg{display:block;width:100%;max-height:126px}
+#curves strong{font-size:21px}
+#train-table{max-height:295px}
+#train-table th{background:white;position:sticky;top:0}
+strong{font-size:clamp(18px,2.6vw,27px);line-height:1.5;display:block;font-weight:600}
+.lane{display:grid;grid-template-columns:110px minmax(70px,1fr) 100px;align-items:center;gap:8px;margin:4px 0;font-size:13px}
+.lane>span:last-child{text-align:right}
+.track{display:flex;height:22px;background:#eff3f5}
+.track span{flex:1}
+.axis{display:flex;justify-content:space-between;color:var(--hint)}
+.ops{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(380px,100%),1fr));gap:30px}
+.ops td:first-child{overflow-wrap:anywhere;white-space:normal}
+.compute{color:var(--compute)} .communication{color:var(--comm)}
+.picked{background:var(--tint)}
+summary{cursor:pointer;font-weight:600} pre{overflow:auto;font-size:13px}
+@media(max-width:650px){
+main{padding:12px}section,details{padding:14px}.metric-grid{grid-template-columns:repeat(2,1fr);gap:8px}
+.lane{grid-template-columns:78px minmax(50px,1fr) 74px;font-size:11px;gap:4px}.row{align-items:flex-start}
+select{max-width:165px}.track{height:18px}
+}
+</style>
+<header><div>
+  <div class="row"><b>ASCEND 950 / TORCHTITAN</b><span id="synthetic" hidden>合成样例 · 仅验证流程</span></div>
+  <h1>训练步分析</h1><p id="initialization" hidden></p><p id="context"></p>
+</div></header>
+<main>
+  <section id="training" hidden>
+    <div class="row"><h2>全卡训练记录</h2><div class="note" id="training-info"></div></div>
+    <div id="curves"></div>
+    <div class="scroll" id="train-table"><table id="train-rows"></table></div>
+    <p class="note">曲线标注末步值。全局 loss 与梯度范数取自 rank 0，仿真器不预测 loss。步时和峰值显存分别取各卡日志最大值。整机吞吐按每步全局 token 数除以最慢卡计时计算。下方 trace 分析只使用实际采集的 rank 和标记窗口，计时范围略有差异。</p>
+  </section>
+  <section>
+    <div class="row"><h2>单步时间线</h2>
+      <div class="row"><label>步号 <select id="step"></select></label>
+        <label>设备 <select id="rank"></select></label></div>
+    </div>
+    <div id="stats" class="metric-grid"></div>
+    <div id="lanes"></div>
+    <p class="note" id="cursor">悬停在时间线上查看区间占用率。每行按各自的整步时长归一化，颜色越深表示该时段占用率越高。</p>
+    <p class="note">同类事件先取并集，重叠取两类区间的交集。未归类时间可能包含主机调度、同步等待、拷贝和未识别事件。仿真聚合阶段与设备内核的先后顺序不能直接对应。</p>
+  </section>
+  <section id="validation">
+    <h2>仿真校准与留出验证</h2>
+    <p id="replay" hidden></p>
+    <p class="note" id="method"></p>
+    <div class="scroll"><table id="fit"></table></div>
+    <p class="note">按各指标在拟合步上的观测值与仿真值之比取中位数。各倍率独立使用，不能相加推算步时。MAPE 跳过观测值为零的项，横线表示无可用估计。留出验证仅覆盖同一负载内的后续步。</p>
+  </section>
+  <section>
+    <h2>采集范围内各步最慢设备</h2>
+    <div class="scroll"><table id="steps"></table></div>
+    <p class="note">同号各 rank 中以步时最长者作为该步代表。点击步号查看详情。跳过的步不参与拟合与验证。</p>
+  </section>
+  <section>
+    <h2>所选步的主要事件</h2>
+    <div id="operators" class="ops"></div>
+    <p class="note">按同名事件的区间并集排序，最多展示 20 项。不同名称的事件可能重叠，耗时不可直接相加。</p>
+  </section>
+  <details><summary>输入文件、步界标记、分类计数与未识别事件</summary><pre id="sources"></pre></details>
+  <div class="note">离线报告 · 同目录提供 steps.csv、calibration.json 与 report.json。</div>
+</main>
+<script type="application/json" id="data">__REPORT_DATA__</script>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const data = JSON.parse($("data").textContent);
+const sim = data.simulation;
+const observed = data.synthetic ? "样例" : "采集";
+const labels = {wall_ms:"步时", compute_ms:"计算", communication_ms:"通信", overlap_ms:"重叠", unclassified_ms:"未归类"};
+const splits = {skip:"跳过",train:"拟合",holdout:"留出",inspect:"查看"};
+const fmt = (v, suffix="") => v == null ? "—" : (v !== 0 && Math.abs(v) < .001 ? v.toExponential(2) : v.toFixed(3)) + suffix;
+const representatives = data.samples.filter(r=>r.representative).sort((a,b)=>a.step-b.step);
+const selected = () => data.samples.find(r=>r.step===Number($("step").value) && r.rank===$("rank").value);
+function add(parent, tag, text, cls) {
+  const el = document.createElement(tag);
+  if (text != null) el.textContent = text;
+  if (cls) el.className = cls;
+  parent.append(el);
+  return el;
+}
+function table(target, headers) {
+  const row = add(add(target,"thead"), "tr");
+  headers.forEach(h=>add(row,"th",h));
+  return add(target,"tbody");
+}
+function cells(row, values) {
+  values.forEach(v=>add(row,"td",v));
+}
+function curve(key, name, color) {
+  const box=add($("curves"),"div");
+  const values=data.training.map(r=>r[key]);
+  if(values[0]==null) {box.remove(); return;}
+  add(box,"small",name);
+  add(box,"strong",fmt(values[values.length-1]));
+  const low=values.reduce((a,b)=>Math.min(a,b)), high=values.reduce((a,b)=>Math.max(a,b));
+  const first=data.training[0].step, last=data.training[data.training.length-1].step;
+  const point=(v,i)=>[
+    first===last?105:6+198*(data.training[i].step-first)/(last-first),
+    high===low?40:73-66*(v-low)/(high-low)];
+  const svg=document.createElementNS("http://www.w3.org/2000/svg","svg");
+  svg.setAttribute("viewBox","0 0 210 80");
+  svg.setAttribute("aria-label",name);
+  box.append(svg);
+  function draw(tag,attrs) {
+    const el=document.createElementNS(svg.namespaceURI,tag);
+    for(const [k,v] of Object.entries(attrs)) el.setAttribute(k,v);
+    svg.append(el);
+    return el;
+  }
+  [7,40,73].forEach(y=>draw("line",{x1:6,x2:204,y1:y,y2:y,stroke:"#d9e2e8"}));
+  draw("polyline",{points:values.map(point).join(" "),stroke:color,fill:"none","stroke-width":2});
+  const marker=draw("circle",{r:4,fill:color});
+  const desc=add(box,"small");
+  function select(i) {
+    const [x,y]=point(values[i],i);
+    marker.setAttribute("cx",x);
+    marker.setAttribute("cy",y);
+    desc.textContent="第 "+data.training[i].step+" 步 · "+fmt(values[i]);
+  }
+  svg.onmousemove=e=>{
+    const x=svg.getScreenCTM().inverse().transformPoint({x:e.clientX,y:e.clientY}).x;
+    const target=first+(x-6)*(last-first)/198;
+    let best=0;
+    for(let i=1;i<values.length;i++)
+      if(Math.abs(data.training[i].step-target)<Math.abs(data.training[best].step-target)) best=i;
+    select(best);
+  };
+  svg.onmouseleave=()=>select(values.length-1);
+  select(values.length-1);
+}
+if(data.training.length) {
+  $("training").hidden=false;
+  const count=data.training[0].ranks;
+  $("training-info").textContent=count+" 个 rank　·　"+data.training.length+" 个训练步　·　"+
+    (data.tokens?data.tokens+" tokens / 步":"未提供全局 token 数，省略吞吐");
+  curve("loss","全局 loss","#08786c");
+  curve("grad_norm","全局梯度范数","#5362a8");
+  curve("wall_ms","最慢卡步时 / ms","#bc5b27");
+  curve("peak_gib","峰值显存 / GiB","#8b529a");
+  curve("tokens_per_s","整机吞吐 / tokens/s","#08786c");
+  const body=table($("train-rows"),["步号","loss","梯度范数","最慢 rank","步时 / ms","峰值 / GiB","tokens/s"]);
+  for(const row of data.training) {
+    cells(add(body,"tr"),[row.step,fmt(row.loss),fmt(row.grad_norm),row.slowest_rank,fmt(row.wall_ms),
+                         fmt(row.peak_gib),fmt(row.tokens_per_s)]);
+  }
+  if(sim && ((sim.cards && sim.cards!==count) || (sim.tokens && data.tokens!==sim.tokens))) {
+    const warning=add($("training"),"p","仿真卡数或 token 数与训练记录不一致。请核对负载后再解释校准结果。","note");
+    warning.style.color="#a03d12";
+  }
+}
+function lanes(row, source) {
+  for (const key of ["compute","communication"]) {
+    const lane = add($("lanes"), "div", null, "lane");
+    add(lane,"span",source+" · "+labels[key+"_ms"],key);
+    const track = add(lane,"div",null,"track");
+    const values = row[key+"_bins"];
+    values.forEach((pct,i)=>{
+      const cell = add(track,"span");
+      cell.style.background = key==="compute"?"var(--compute)":"var(--comm)";
+      cell.style.opacity = pct/100;
+      cell.onmouseenter=()=>{
+        const width = row.wall_ms / values.length;
+        $("cursor").textContent=source+" · "+labels[key+"_ms"]+"　"+fmt(i*width)+" – "+fmt((i+1)*width)+" ms　占用率 "+pct+"%";
+      };
+    });
+    add(lane,"span",fmt(row[key+"_ms"]," ms"));
+  }
+}
+function ops(row,title) {
+  const block = add($("operators"),"div",null,"scroll");
+  add(block,"h3",title);
+  const body = table(add(block,"table"),["名称","类型","次数","耗时 / ms"]);
+  row.top.forEach(op=>{
+    const tr = add(body,"tr");
+    add(tr,"td",op.name);
+    add(tr,"td",labels[op.lane+"_ms"],op.lane);
+    cells(tr,[op.calls,fmt(op.union_ms)]);
+  });
+}
+function display() {
+  const row = selected();
+  ["stats","lanes","operators"].forEach(id=>$(id).replaceChildren());
+  for (const [key,title] of Object.entries(labels)) {
+    const box=add($("stats"),"div");
+    add(box,"small",title+" / ms");
+    add(box,"strong",fmt(row[key]),key.split("_")[0]);
+  }
+  const axis=add($("lanes"),"div",null,"lane");
+  add(axis,"span","步内进度");
+  const scale=add(axis,"div",null,"axis");
+  [0,25,50,75,100].forEach(x=>add(scale,"span",x+"%"));
+  add(axis,"span","区间并集");
+  lanes(row,observed);
+  ops(row,observed+" · "+row.rank);
+  if(sim) {
+    lanes(sim,"仿真");
+    if(data.projection) lanes(data.projection.prediction,"重排");
+    ops(sim,"仿真 · "+fmt(sim.wall_ms," ms"));
+  }
+  $("cursor").textContent="悬停可查看各时间段的占用率。每行按各自步时归一化，颜色越深表示该时段占用率越高。";
+  document.querySelectorAll("#steps button").forEach(b=>b.classList.toggle("current",b.value===$("step").value));
+}
+function changeStep() {
+  $("rank").replaceChildren();
+  data.samples.filter(r=>r.step===Number($("step").value)).forEach(r=>{
+    const opt=add($("rank"),"option",r.rank+(r.representative?" · 最慢":""));
+    opt.value=r.rank;
+    opt.selected=r.representative;
+  });
+  display();
+}
+$("synthetic").hidden=!data.synthetic;
+if(data.initialization || data.workload) {
+  const modes={
+    "random":"随机初始化，仅用于性能测试，未加载预训练权重",
+    "local-quantized":"本地量化权重，反量化后加载",
+    "local-bf16":"本地 BF16 权重",
+    "prepared-bf16":"准备阶段生成的 BF16 权重",
+    "demo":"合成样例，未加载模型权重"
+  };
+  const w=data.workload || {};
+  const details=[modes[data.initialization]||"未记录权重来源",w.layers&&w.layers+" 层",
+    w.cards&&w.cards+" 张训练卡",w.seq_len&&"序列长度 "+w.seq_len];
+  $("initialization").hidden=false;
+  $("initialization").textContent=details.filter(Boolean).join("　·　");
+  if(data.initialization==="random") $("initialization").style.color="#ffd28a";
+}
+const context=[new Set(data.samples.map(r=>r.rank)).size+" 个 rank",representatives.length+" 个步"];
+if(sim) context.push(sim.model || sim.basis,sim.level,sim.cards?sim.cards+" 卡仿真":"",fmt(sim.wall_ms, " ms / 仿真步"));
+$("context").textContent=context.filter(Boolean).join("　·　");
+$("sources").textContent=JSON.stringify({unit:data.real_unit, mapping:data.mapping, sources:data.sources,simulation:sim?.path,training:data.metrics_dir},null,2);
+$("validation").hidden=!sim;
+if(sim) {
+  if(data.projection) {
+    const p=data.projection;
+    const source=p.reference?"独立运行的固定系数（"+p.reference+"）":"本次拟合步";
+    $("replay").hidden=false;
+    $("replay").textContent="按"+source+"重新调度，预测步时 "+fmt(p.prediction.wall_ms," ms")+
+      "，验证步 "+(p.eval_steps||[]).join(", ")+" 的步时 MAPE 从 "+fmt(p.before_mape_pct,"%")+" 变为 "+
+      fmt(p.after_mape_pct,"%")+"。未归类时间合并在步尾，重叠受可预取窗口限制。下表为本次运行各指标的独立拟合。";
+  }
+  $("method").textContent="拟合步 "+(data.train_steps.join(", ")||"无")+"　·　留出步 "+(data.holdout_steps.join(", ")||"无");
+  const missing=[...new Set(Object.values(data.metrics).flatMap(m=>m.missing_lanes))].map(k=>labels[k]);
+  if(missing.length) {
+    const note=add($("validation"),"p","拟合步中未发现"+missing.join("、")+"事件。相关倍率不可用，请核对采集级别和 --mapping 分类规则。","note");
+    note.style.color="#a03d12";
+  }
+  const body=table($("fit"),["指标","仿真 / ms","倍率","校准 / ms","留出 MAE 前 / ms","留出 MAE 后 / ms","MAPE 前","MAPE 后"]);
+  for(const [key,m] of Object.entries(data.metrics)) {
+    const a=m.holdout?.before, b=m.holdout?.after;
+    cells(add(body,"tr"),[labels[key],fmt(m.sim_ms),fmt(m.scale,"×"),fmt(m.calibrated_ms),
+      fmt(a?.mae_ms),fmt(b?.mae_ms),fmt(a?.mape_pct,"%"),fmt(b?.mape_pct,"%")]);
+  }
+}
+const stepBody=table($("steps"),["步号","分组","rank","步时 / ms","计算 / ms","通信 / ms","重叠 / ms","未归类 / ms"]);
+representatives.forEach(r=>{
+  const opt=add($("step"),"option","#"+r.step+" · "+splits[r.split]);
+  opt.value=r.step;
+  const tr=add(stepBody,"tr",null,r.split==="holdout"?"picked":"");
+  const button=add(add(tr,"td"),"button","#"+r.step);
+  button.value=r.step;
+  button.onclick=()=>{
+    $("step").value=r.step;
+    changeStep();
+    $("step").scrollIntoView({block:"center"});
+  };
+  cells(tr,[splits[r.split],r.rank,...Object.keys(labels).map(k=>fmt(r[k]))]);
+});
+$("step").value=representatives.find(r=>r.split!=="skip").step;
+$("step").onchange=changeStep;
+$("rank").onchange=display;
+changeStep();
+</script>
+</html>

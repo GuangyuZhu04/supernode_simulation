@@ -2,15 +2,18 @@
 from __future__ import annotations
 
 import csv
+from copy import deepcopy
 import json
 from pathlib import Path
 from typing import Literal
 
-from pydantic import Field, model_validator
+from pydantic import Field, PrivateAttr, model_validator
 
 from .case_studies.weak_scaling.inputs import Assumptions, Bucket, Count, Hardware, Model, Schedule
 from .case_studies.weak_scaling.performance import healthy
 from .config import Source, Spec, read_data
+from .fidelity_ascend import (COMPUTE_DEFAULTS, AscendSpec, apply_captures, fidelity_target,
+                              load_captures, representative_shapes, resolve_rates)
 from .fidelity_compute import ComputeSpec, compute_probe
 from .fidelity_energy import EnergySpec, project_energy
 from .fidelity_network import NetworkSpec, network_probe
@@ -42,6 +45,23 @@ class FidelityStudy(Spec):
     compute: ComputeSpec = Field(default_factory=ComputeSpec)
     network: NetworkSpec = Field(default_factory=NetworkSpec)
     energy: EnergySpec | None = None
+    ascend: AscendSpec | None = None
+    _captures: list[dict] = PrivateAttr(default_factory=list)
+    _capture_scope: dict | None = PrivateAttr(default=None)
+
+    def capture_scope(self):
+        # Physical fleet size does not change the local, balanced GEMM.
+        return self.model_dump(include={'models', 'compute', 'ascend', 'hardware', 'ep',
+                                        'local_sequence_length', 'sequence_length', 'schedule'})
+
+    @model_validator(mode='before')
+    @classmethod
+    def chip_defaults(cls, data):
+        if isinstance(data, dict) and data.get('ascend') is not None:
+            compute = data.get('compute', {})
+            if isinstance(compute, dict):
+                return {**data, 'compute': {**COMPUTE_DEFAULTS, **compute}}
+        return data
 
     @model_validator(mode='after')
     def layout(self):
@@ -55,34 +75,60 @@ class FidelityStudy(Spec):
         if len(set(self.cards)) != len(self.cards) or any(
                 n % self.su_size or n % self.fsdp or n % cp for n in self.cards):
             raise ValueError('cards must be distinct exact multiples of su_size, fsdp and CP')
+        if self.ascend and self.compute.active_cores > 32:
+            raise ValueError('npusim_v100 models up to 32 participating AICs per chip')
         return self
+
+
+def load_fidelity_study(manifest, *, ascend_profile=None, targets_only=False):
+    """Resolve external captures once, relative to the study rather than the CLI cwd."""
+    if isinstance(manifest, FidelityStudy):
+        if ascend_profile is not None:
+            raise ValueError('Apply --ascend-profile before resolving the study')
+        return manifest
+    base = Path.cwd()
+    if isinstance(manifest, (Path, str)):
+        base = Path(manifest).resolve().parent
+        manifest = read_data(manifest)
+    if ascend_profile is not None:
+        if manifest.get('ascend') is not None:
+            raise ValueError('Use either inline ascend or --ascend-profile, not both')
+        base = Path(ascend_profile).resolve().parent
+        manifest = {**manifest, 'ascend': read_data(ascend_profile)}
+    study = FidelityStudy.model_validate(manifest)
+    if study.ascend and study.ascend.kernels and not targets_only:
+        study._captures = load_captures(study, base)
+        study._capture_scope = study.capture_scope()
+    return study
+
+
+def list_npusim_targets(manifest, *, ascend_profile=None):
+    study = load_fidelity_study(manifest, ascend_profile=ascend_profile, targets_only=True)
+    if not study.ascend or not study.ascend.kernels:
+        raise ValueError('Declare ascend.kernels with the expected GEMM implementations first')
+    return [fidelity_target(study, k) for k in study.ascend.kernels]
 
 
 class _Probes:
     """Replace services before applying the same overlap schedule as L1."""
 
-    def __init__(self, study, model, level):
-        self.study, self.model, self.level = study, model, level
+    def __init__(self, study, name, level):
+        self.study, self.name, self.level = study, name, level
         self.kernels, self.paths = {}, {}
+        self.calibration = None
 
     def operators(self, work, baseline, peak, bandwidth):
         # Rate proxies for projection GEMMs, QK panels, and one expert. The
         # number of identical launches is implicit in each family's FLOPs.
-        model, local = self.model, self.study.local_sequence_length
-        panels = min(local, self.study.schedule.attention_tiles)
-        # One local expert sees routed tokens from every EP sender. Each
-        # dispatch chunk launches its own GEMM, including its own tail.
-        expert_batches = (model.experts//self.study.ep)*min(local, self.study.schedule.moe_chunks)
-        tokens_per_expert = (local*model.top_k + expert_batches-1)//expert_batches
-        shapes = {
-            'dense_and_shared': (local, model.hidden, model.hidden),
-            'causal_attention': ((local+panels-1)//panels, self.study.sequence_length, model.head_dim),
-            'routed_experts': (tokens_per_expert, model.intermediate, model.hidden),
-        }
+        shapes = representative_shapes(self.study, self.study.models[self.name]) if self.level >= 2 else {}
         services = dict(baseline)
+
+        def probe_for_shape(m, n, k):
+            return compute_probe(self.study.compute, level=self.level, m=m, n=n, k=k,
+                                  peak_flops=peak, hbm_Bps=bandwidth, ascend=self.study.ascend)
+
         for key, (m, n, k) in shapes.items():
-            probe = compute_probe(self.study.compute, level=self.level, m=m, n=n, k=k,
-                                  peak_flops=peak, hbm_Bps=bandwidth)
+            probe = probe_for_shape(m, n, k)
             scale = work[key]['flops']/probe['logical_flops']
             probe['equivalent_calls'] = scale
             self.kernels[key] = probe
@@ -91,9 +137,15 @@ class _Probes:
             work[key]['baseline_hbm_bytes'] = work[key]['hbm_bytes']
             work[key]['hbm_bytes'] = max(probe['hbm_bytes']*scale, work[key]['hbm_bytes'])
             services[key] = max(probe['service_s']*scale, work[key]['hbm_bytes']/bandwidth)
+        if self.study.ascend:
+            self.calibration = apply_captures(self.study, self.name, work, services, baseline,
+                                              self.kernels, bandwidth, probe_for_shape)
         return services
 
     def transfers(self, traffic, su_rate, so_rate, su_rtt_us, so_rtt_us):
+        if self.level == 1:
+            return {key: t['startup_s'] + t['su_bytes']/su_rate + t['so_bytes']/so_rate
+                    for key, t in traffic.items()}
         services = {}
         for key, t in traffic.items():
             rounds = t['calls']*t['phases']*t['rounds']
@@ -138,6 +190,10 @@ class _Probes:
                 remote_fraction=sum(c['remote_fills'] for c in controllers)/fills,
                 outstanding_wait_cycles=sum(p['vector']['outstanding_wait_cycles'] for p in kernels),
                 credit_returns=sum(p['credit_returns'] for p in self.paths.values()))
+            if self.study.ascend:
+                report['sample_metrics'].update({
+                    key: sum(p[key] for p in kernels) for key in
+                    ('issue_wait_cycles', 'slot_wait_cycles', 'sync_cycles', 'tail_cycles')})
         return report
 
 
@@ -182,12 +238,17 @@ def phase_graph(perf):
 def run_case(study: FidelityStudy, name: str, cards: int, level: str) -> dict:
     if level not in LEVELS or cards not in study.cards or name not in study.models:
         raise ValueError('Choose a supported level and a model/card count in the manifest')
-    model, hw = study.models[name], study.hardware
+    if study._captures and study._capture_scope != study.capture_scope():
+        raise ValueError('Ascend capture scope changed. Reload and verify the study')
+    model = study.models[name]
+    hw, rates, chip = resolve_rates(study)
     inv = model.inventory(include_operator_weights=True)
     bucket = Bucket(name='fixed', sequence_length=study.sequence_length)
     work = bucket.workload(study.local_sequence_length, cards)
-    rates = study.assumptions.model_copy(update=hw.calibrated_efficiencies)
-    probes = _Probes(study, model, int(level[1:])) if level not in ('L0', 'L1') else None
+    if study.ascend and len(study._captures) != len(study.ascend.kernels):
+        raise ValueError('Use load_fidelity_study to verify Ascend capture files before running cases')
+    probe_level = int(level[1:])
+    probes = _Probes(study, name, probe_level) if probe_level >= 2 or (probe_level == 1 and chip) else None
     perf, _ = healthy(model, inv, hw, rates, study.schedule, work, cards=cards, su=study.su_size,
                       rtt_us=hw.su_rtt_us[study.su_size], ep=study.ep, fsdp=study.fsdp,
                       mapping=study.mapping, aggregate_only=level == 'L0', describe_templates=True,
@@ -196,10 +257,16 @@ def run_case(study: FidelityStudy, name: str, cards: int, level: str) -> dict:
         if level != 'L0':
             perf['phase_graph'] = phase_graph(perf)
             perf['hbm_access_bytes'] = sum(d['hbm_bytes'] for d in perf['operator_work_per_rank'].values())
-        if probes is not None:
+        if probe_level >= 2:
             perf.update(probes.diagnostics())
         perf['tokens_per_s'] = work['effective_tokens']/perf['step_time_s']
+    if chip is not None:
+        perf['ascend'] = chip
+        if probes is not None and probes.calibration is not None:
+            chip.update(probes.calibration)
     samples = [*perf.get('compute_probes', {}).values(), *perf.get('network_probes', {}).values()]
+    samples.extend(r['diagnostic_expansion'] for r in perf.get('ascend', {}).get('comparisons', [])
+                   if 'diagnostic_expansion' in r)
     counters = {key: sum(p.get(key, 0) for p in samples) for key in
                 ('sampled_tiles', 'sampled_packets', 'sampled_events', 'sampled_flits',
                  'sampled_accesses', 'sampled_instructions')}
@@ -214,18 +281,69 @@ def run_case(study: FidelityStudy, name: str, cards: int, level: str) -> dict:
     return result
 
 
-def run_training_fidelity(manifest, levels=None):
-    if isinstance(manifest, (Path, str)):
-        manifest = read_data(manifest)
-    study = manifest if isinstance(manifest, FidelityStudy) else FidelityStudy.model_validate(manifest)
+def run_training_fidelity(manifest, levels=None, *, ascend_profile=None):
+    study = load_fidelity_study(manifest, ascend_profile=ascend_profile)
     levels = list(LEVELS) if levels is None else list(levels)
     if not levels or len(set(levels)) != len(levels) or set(levels) - LEVELS.keys():
         raise ValueError(f'Choose distinct levels from {list(LEVELS)}')
     cases = [run_case(study, name, n, level)
              for name in study.models for n in study.cards for level in levels]
     feasible = sum(c['status'] == 'feasible' for c in cases)
-    return dict(status='complete' if feasible == len(cases) else 'partial' if feasible else 'infeasible',
-                levels={k: LEVELS[k] for k in levels}, config=study.model_dump(), cases=cases)
+    result = dict(status='complete' if feasible == len(cases) else 'partial' if feasible else 'infeasible',
+                  levels={k: LEVELS[k] for k in levels}, config=study.model_dump(), cases=cases)
+    if study._captures:
+        result['npusim_captures'] = deepcopy(study._captures)
+    return result
+
+
+def _ascend_report(result, directory):
+    chip = result['cases'][0]['ascend']
+    lines = ['', '## Ascend 芯片约束与 NPUSim 对照', '',
+             f"{chip['hardware_name']}，参考 CANN npu-simulator `{chip['reference_revision'][:12]}`。"
+             f"参与 {chip['active_aic']} 个 AIC，时钟 {chip['clock_hz']/1e9:g} GHz。"
+             f"MFU 分母为每卡 {chip['mfu_peak_flops']/1e12:g} TOP/s。"
+             f"有效 FP8 {chip['effective_fp8_flops']/1e12:g} TOP/s，"
+             f"有效 HBM {chip['effective_hbm_Bps']/1e12:g} TB/s。",
+             '架构参考和流水调度属于模型假设。L0 只计算资源下界。L1–L4 在更新算子服务后重新计算通信重叠。']
+    comparisons = [(c, r) for c in result['cases'] for r in c['ascend'].get('comparisons', [])]
+    if comparisons:
+        lines += ['', '仅按声明的每卡调用数替换对应阶段的工作量，validate 只比较。'
+                  '偏差为校准前估算除以 CA 窗口再减 1。synthetic 表示人为构造，不能用于性能结论。',
+                  '', '| 模型 | 卡数 | 级别 | 算子族 / 阶段 | 证据 / 用途 | FLOPs 覆盖 | 估算 μs | CA μs | 偏差 |',
+                  '|---|---:|---|---|---|---:|---:|---:|---:|']
+        for c, r in comparisons:
+            lines.append(f"| {c['model']} | {c['cards']:,} | {c['level']} | {r['family']} / {r['phase']} | "
+                         f"{r['evidence_kind']} / {r['policy']} | {r['work_fraction']:.2%} | "
+                         f"{r['projected_s_per_call']*1e6:.3f} | {r['ca_s_per_call']*1e6:.3f} | "
+                         f"{r['relative_to_ca']:+.2%} |")
+    else:
+        lines += ['', '本次没有参与对照或校准的 CA 窗口。']
+    rows = []
+    for c in result['cases']:
+        for family, probe in c.get('compute_probes', {}).items():
+            diag = probe['stage_diagnostics']
+            util = diag['pipe_utilization']['pipeline_util_summary']
+            vec = probe['vector'] or {}
+            rows.append(dict(model=c['model'], cards=c['cards'], level=c['level'], family=family,
+                             **probe['shape'], waves=probe['waves'], modeled_aic_count=diag['modeled_aic_count'],
+                             pipeline_cycles=probe['pipeline_cycles'], expanded_k_slices=probe['expanded_k_slices'],
+                             cube_util=util['AIC_CUBE']['mean'], mte2_util=util['AIC_MTE2']['mean'],
+                             mte1_util=util['AIC_MTE1']['mean'],
+                             mte2_cube_overlap=diag['pipeline_overlap']['AIC_MTE2_vs_AIC_CUBE'],
+                             mte1_cube_overlap=diag['pipeline_overlap']['AIC_MTE1_vs_AIC_CUBE'],
+                             active_aivs=vec.get('active_aivs'), ub_bytes_per_aiv=vec.get('ub_required_bytes_per_aiv'),
+                             bank_conflict_cycles=vec.get('bank_conflict_cycles'), issue_wait_cycles=probe['issue_wait_cycles'],
+                             slot_wait_cycles=probe['slot_wait_cycles'], sync_cycles=probe['sync_cycles'],
+                             tail_cycles=probe['tail_cycles'], modeled_probe_s=probe['service_s'],
+                             applied_family_s=c['operator_service_s'][family]))
+    if rows:
+        with (directory/'ascend_pipelines.csv').open('w', newline='', encoding='utf-8-sig') as handle:
+            writer = csv.DictWriter(handle, fieldnames=list(rows[0]))
+            writer.writeheader()
+            writer.writerows(rows)
+        lines += ['', '[分算子流水、核数、UB 和等待周期](ascend_pipelines.csv) 来自校准前的代表 GEMM。'
+                  '末列为调度采用的整族服务时间。长 K 只展开有限片段，流水重叠和等待周期为近似值。']
+    return lines
 
 
 def write_fidelity_report(result, output):
@@ -243,6 +361,8 @@ def write_fidelity_report(result, output):
              '均衡代表卡，TP=PP=1，FP8 权重、BF16 梯度、Adam 和整层重算。按形状计算参数，'
              '卡数为实际参训数。L0 吞吐与 MFU 仅为乐观上界。', '']
     lines += [f'- **{k}** {v}' for k, v in result['levels'].items()]
+    if cfg.get('ascend'):
+        lines += _ascend_report(result, directory)
     lines += ['', '## 一步训练的算子 Trace', '',
               '[交互查看算子占比](operator_trace.html) · [算子明细 CSV](operator_breakdown.csv)', '']
     if any(trace_files):
@@ -279,13 +399,17 @@ def write_fidelity_report(result, output):
               'trace_file', 'trace_basis', 'activity_basis', 'compute_only_s', 'communication_only_s',
               'overlap_s', 'compute_only_pct', 'communication_only_pct', 'overlap_pct',
               *result['cases'][0]['expansion']]
+    if cfg.get('ascend'):
+        fields.extend(['profile', 'active_aic', 'mfu_peak_flops', 'effective_fp8_flops', 'effective_hbm_Bps',
+                       'ca_calibrations', 'ca_validations', 'ca_service_delta_s', 'issue_wait_cycles',
+                       'slot_wait_cycles', 'sync_cycles', 'tail_cycles'])
     with (directory / 'cases.csv').open('w', encoding='utf-8-sig', newline='') as file:
         writer = csv.DictWriter(file, fieldnames=fields, extrasaction='ignore')
         writer.writeheader()
         for c, trace_file in zip(result['cases'], trace_files):
             activity = c['operator_trace'].get('activity', {})
             writer.writerow({**c, **c['inventory'], **c['workload'], **c['expansion'],
-                             **c.get('sample_metrics', {}), **c.get('energy', {}),
+                             **c.get('sample_metrics', {}), **c.get('energy', {}), **c.get('ascend', {}),
                              'activity_basis': activity.get('basis'),
                              **{k+'_s': v for k, v in activity.get('totals_s', {}).items()},
                              **{k+'_pct': v for k, v in activity.get('share_pct', {}).items()},
@@ -333,7 +457,8 @@ def write_fidelity_report(result, output):
         domains = ', '.join(cfg['network']['l4_credit_domains']) or '无'
         lines += ['', '## L4 微操作与网络', '',
                   f'采用 Flit/Credit 的域为 {domains}。其余多跳路径保留 L3 的流控。'
-                  'HBM 行命中与跨 Die 比例的分母为样本未命中读取次数。指令计数只覆盖向量尾处理。',
+                  'HBM 行命中与跨 Die 比例的分母为样本未命中读取次数。' +
+                  ('指令计数含矩阵流水模板和向量尾处理。' if cfg.get('ascend') else '指令计数只覆盖向量尾处理。'),
                   '', '| 模型 | 卡数 | 微操作 | 在途限制等待周期 | 行命中 | 跨 Die | Flit | 信用返回 |',
                   '|---|---:|---:|---:|---:|---:|---:|---:|']
         for c in fine:

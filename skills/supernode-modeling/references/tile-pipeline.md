@@ -53,6 +53,12 @@ python -m supernode_sim simulate "$out/joint.json" -o "$out/joint"
 3. 各段周期向上取整。MTE2 和 FixPipe 取最忙单核搬运与全波共享 HBM/L2 耗时的最大值。默认没有跨 tile 缓存复用。核对 `accounting` 中的有效、执行、补齐 ops 和各层字节，查看 `stage_busy_cycles` 及按发射顺序保留的前 128 条 `timeline`。各段忙时有重叠。
 4. 合成示例为 BF16 的 8×32×16，tile 为 8×8×4。4 个输出 tile 分两波，每波 4 个 K 片。双缓冲需要 `2 × (32 + 16 + 4 × 128 + 32) = 1184` 周期，125 MHz 下为 9.472 μs。改成单缓冲为 1280 周期。两者均有 8192 有效 ops、2048 B HBM 读和 512 B 写。实际补齐与重读会随形状变化。
 
+## 与 NPUSim 的 AIC 流水对照
+
+回放结果的 `stage_diagnostics` 用 `AIC_MTE2`、`AIC_MTE1`、`AIC_CUBE` 和 `AIC_FIXP` 标注四段。`modeled_aic_count` 取分配核数与输出 tile 数的较小值。每波按实际参与核数加权，未参与尾波的核在该波记为空闲。`pipe_utilization.pipeline_util_summary.*.mean` 为累计核忙周期除以实际用过的不同 AIC 数与总周期的乘积。`stage_busy_cycles` 则按波累计，部分波时不能直接除以总周期取得平均利用率。
+
+`pipeline_overlap` 先在同一核上分别合并各流水的区间，再用各核交集长度之和除以各核并集长度之和。统计覆盖整个调度，`timeline` 截断不影响它。当前模型总在 Cube 完成后排空 FixPipe，因此两者重叠为 0。实际 CA 的正重叠可用来检查跨 tile 写回或预取假设。核对 [v100 单双缓冲算例](npusim-v100.md) 时保留模型标识 `lockstep_wave_estimate`，明确区分模型与仿真器指令统计。
+
 ## 绑定与校准边界
 
 生成器将有效 ops 写入 `flops`，仅 HBM 读写写入 `memory_bytes`，将补齐计算和各段归一化服务秒写入 `resource_demands`。独占流水周期除以时钟形成 `dependency_floor_s`。父算子原启动成本保留。服务需求、依赖和原计算/HBM 约束取最大值，外层争用由事件引擎处理。外部竞争不会逐周期回放到核内每个槽。

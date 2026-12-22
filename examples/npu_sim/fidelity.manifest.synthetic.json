@@ -1,0 +1,107 @@
+{
+  "schema_version": "1.0",
+  "mode": "ca",
+  "correctness": "passed",
+  "capture_scope": "all_active_cores",
+  "expected_active_cores": 32,
+  "hardware_name": "NPUSim-v100-reference-assumptions",
+  "simulator_version": "synthetic-1",
+  "simulator_revision": "synthetic-not-run",
+  "command": "Synthetic fixture only. No simulator process ran.",
+  "summary_sha256": "72568b0b5156b9b02a7481d2ae25b5f924c461a596b4cee0e8d7d3981d079808",
+  "calibration_context": {
+    "device_sku": "synthetic-v100",
+    "cann_version": "synthetic-cann",
+    "hccl_version": "not_called",
+    "driver_version": "not_installed",
+    "runtime": "synthetic-npusim",
+    "runtime_version": "synthetic-1",
+    "transport": "device_local",
+    "mode": "ca",
+    "timer_boundary": "device_only"
+  },
+  "target": {
+    "scope": "training_fidelity_gemm_v1",
+    "model": "10T",
+    "family": "dense_and_shared",
+    "phase": "forward",
+    "model_shape": {
+      "layers": 61,
+      "hidden": 7168,
+      "experts": 1792,
+      "shared": 1,
+      "top_k": 24,
+      "intermediate": 4096,
+      "vocab": 131072,
+      "head_dim": 128,
+      "kv_heads": null
+    },
+    "sequence_length": 8192,
+    "local_sequence_length": 2048,
+    "ep": 32,
+    "attention_tiles": 4,
+    "moe_chunks": 4,
+    "matmul": {
+      "m": 2048,
+      "n": 7168,
+      "k": 7168
+    },
+    "dtype": "fp8",
+    "flops": 210453397504,
+    "tile": {
+      "m": 128,
+      "n": 128,
+      "k": 64
+    },
+    "buffers": 2,
+    "vector": {
+      "path": "simd",
+      "access": "contiguous",
+      "aiv_per_core": 2,
+      "indexed_stride_bytes": null,
+      "ub_stride_bytes": 32
+    },
+    "active_aic": 32,
+    "clock_hz": 1650000000.0,
+    "implementation": {
+      "op_type": "MatMul",
+      "kernel_name": "synthetic_q_projection",
+      "tiling_key": "synthetic-128-128-64",
+      "binary_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "block_dim": 32,
+      "inputs": [
+        {
+          "shape": [
+            2048,
+            7168
+          ],
+          "dtype": "fp8",
+          "format": "ND"
+        },
+        {
+          "shape": [
+            7168,
+            7168
+          ],
+          "dtype": "fp8",
+          "format": "ND"
+        }
+      ],
+      "outputs": [
+        {
+          "shape": [
+            2048,
+            7168
+          ],
+          "dtype": "fp8",
+          "format": "ND"
+        }
+      ]
+    }
+  },
+  "evidence_kind": "synthetic",
+  "source": {
+    "status": "assumed",
+    "description": "Synthetic timing for one local FP8 forward GEMM. No simulator or device run."
+  }
+}

@@ -1,0 +1,7 @@
+.runtime/
+downloads/
+weights/
+outputs/
+*.safetensors
+*.part
+__pycache__/

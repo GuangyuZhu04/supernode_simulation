@@ -1,0 +1,13 @@
+# CANN npu-simulator 540f1ade BiProf reference. Assumed analytical inputs only.
+# The study still owns the board memory capacity and the SU/SO topology.
+profile: npusim_v100
+hardware_name: NPUSim-v100-reference-assumptions
+fp8_peak_flops: 8.64e+14
+fp32_peak_flops: 2.6e+13
+out_Bps: 1.6384e+12
+cube_ops_per_cycle: 16384
+vector: {path: simd, access: contiguous, aiv_per_core: 2, ub_bytes: 262144}
+# L4 sensitivity settings. No board or CA measurements.
+matrix_issue_interval_cycles: 1
+sync_cycles_per_wave: 40
+tail_fraction: 0.12

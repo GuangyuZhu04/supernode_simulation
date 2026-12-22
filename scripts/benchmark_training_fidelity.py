@@ -18,8 +18,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from supernode_sim.case_studies.weak_scaling.performance import local_peer_fraction
-from supernode_sim.config import read_data
-from supernode_sim.training_fidelity import FidelityStudy, LEVELS, run_case
+from supernode_sim.training_fidelity import LEVELS, load_fidelity_study, run_case
 
 
 SCOPE = (
@@ -114,6 +113,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('manifest', type=Path, nargs='?', default=ROOT / 'examples/training_fidelity.yaml')
     parser.add_argument('--levels', nargs='+', choices=tuple(LEVELS), default=list(LEVELS))
+    parser.add_argument('--ascend-profile', type=Path)
     parser.add_argument('--repeats', type=int, default=5)
     parser.add_argument('-o', '--output', type=Path, default=Path('outputs/training-fidelity-benchmark'))
     args = parser.parse_args()
@@ -122,7 +122,7 @@ def main():
     if tracemalloc.is_tracing():
         parser.error('Run without -X tracemalloc or PYTHONTRACEMALLOC to isolate timing')
     try:
-        study = FidelityStudy.model_validate(read_data(args.manifest))
+        study = load_fidelity_study(args.manifest, ascend_profile=args.ascend_profile)
         cases = [measure(study, name, cards, level, args.repeats)
                  for level in args.levels for name in study.models for cards in study.cards]
         environment = dict(python=f'{platform.python_implementation()} {platform.python_version()}',

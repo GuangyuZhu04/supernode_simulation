@@ -1,0 +1,66 @@
+{
+  "repo": "deepseek-ai/DeepSeek-V4.1-Flash",
+  "revision": "314113f8a7dadb388215396ba5fbee2c610a04d6",
+  "files": {
+    "LICENSE": {
+      "bytes": 1084,
+      "sha256": "f2c6c602815669d292889e5be8c802f2ed950653b77999b1584e8e6aed25d040"
+    },
+    "config.json": {
+      "bytes": 3311,
+      "sha256": "8be45ce0476004a3f529fd896115a4a2e800a129ad2d3ec05b16050f52e21879"
+    },
+    "model.safetensors.index.json": {
+      "bytes": 7470294,
+      "sha256": "74b0686a3d2891980d5e303251b075a3bccae2c2ff650747db2620a649b98fa8"
+    },
+    "tokenizer.json": {
+      "bytes": 6367257,
+      "sha256": "c90dfa01249db1be4245780a052ede752e1361c612ac6d08e2bdada7d599476b"
+    },
+    "tokenizer_config.json": {
+      "bytes": 801,
+      "sha256": "6ac8c8dc065ed118161d02dd532749ae3f52c243deac27872134fae2f50d8547"
+    },
+    "model-00002-of-00048.safetensors": {
+      "bytes": 1323858272,
+      "sha256": "4320066fc6958e5bc01d8c3feba79b7454b59f0f4b7299ab7145ed44bbf4ecec",
+      "output_tensor_bytes": 1323827200,
+      "output_tensors": 1
+    },
+    "model-00003-of-00048.safetensors": {
+      "bytes": 7389759032,
+      "sha256": "e1281f85d0ce4a3dfb63d41926fc4a47fa71f36ba20992e3597e702ead49d4c9",
+      "output_tensor_bytes": 27510990296,
+      "output_tensors": 1173,
+      "layer": 0
+    },
+    "model-00004-of-00048.safetensors": {
+      "bytes": 7389759032,
+      "sha256": "79456c9db0cda3b8115fe1c726fe3db1a34b434584a3991917088a0ab56a39de",
+      "output_tensor_bytes": 27510990296,
+      "output_tensors": 1173,
+      "layer": 1
+    },
+    "model-00005-of-00048.safetensors": {
+      "bytes": 7405953784,
+      "sha256": "4a42dc78698bee6b1a821aa01c9650749ef1f716143751f1cdb815c6400280a9",
+      "output_tensor_bytes": 27532421848,
+      "output_tensors": 1180,
+      "layer": 2
+    },
+    "model-00006-of-00048.safetensors": {
+      "bytes": 7389759032,
+      "sha256": "020a6df51a2853452561d91268a65481f7a7d7954ed47f8e6c9ce69a4a134f77",
+      "output_tensor_bytes": 27510990296,
+      "output_tensors": 1173,
+      "layer": 3
+    },
+    "model-00043-of-00048.safetensors": {
+      "bytes": 1323837624,
+      "sha256": "d762b688f138e00a24eac96f27b842715bb4b534ecc9ca39076bed2b8c33201e",
+      "output_tensor_bytes": 1323837440,
+      "output_tensors": 2
+    }
+  }
+}

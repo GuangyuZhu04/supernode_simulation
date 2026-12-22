@@ -1,0 +1,35 @@
+# Same analytical inputs as ascend-v100.yaml plus a synthetic forward projection.
+profile: npusim_v100
+hardware_name: NPUSim-v100-reference-assumptions
+sync_cycles_per_wave: 40
+tail_fraction: 0.12
+calibration_context:
+  device_sku: synthetic-v100
+  cann_version: synthetic-cann
+  hccl_version: not_called
+  driver_version: not_installed
+  runtime: synthetic-npusim
+  runtime_version: synthetic-1
+  transport: device_local
+  mode: ca
+  timer_boundary: device_only
+kernels:
+  - model: 10T
+    family: dense_and_shared
+    phase: forward
+    calls_per_rank: 61
+    policy: calibrate
+    implementation:
+      op_type: MatMul
+      kernel_name: synthetic_q_projection
+      tiling_key: synthetic-128-128-64
+      binary_sha256: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+      block_dim: 32
+      inputs:
+        - {shape: [2048, 7168], dtype: fp8, format: ND}
+        - {shape: [7168, 7168], dtype: fp8, format: ND}
+      outputs:
+        - {shape: [2048, 7168], dtype: fp8, format: ND}
+    capture:
+      summary: fidelity.summary.synthetic.json
+      manifest: fidelity.manifest.synthetic.json

@@ -3,3 +3,4 @@
 
 # The NPUSim example manifest hashes the exact report bytes.
 examples/npu_sim/summary.synthetic.json text eol=lf
+examples/npu_sim/fidelity.summary.synthetic.json text eol=lf

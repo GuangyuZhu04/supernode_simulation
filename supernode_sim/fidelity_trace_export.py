@@ -41,6 +41,15 @@ def trace_path(index, case):
 def _operator_args(case, key):
     if key in COMPUTE:
         args = dict(case['operator_work_per_rank'][key])
+        chip = case.get('ascend')
+        if chip:
+            args.update(ascend_profile=chip['profile'], active_aic=chip['active_aic'])
+            budget = chip.get('calibrated_families', {}).get(key)
+            if budget:
+                args.update(ca_work_fraction=budget['fraction'], ca_window_total_s=budget['ca_s'],
+                            ca_service_delta_s=budget['applied_s'] - budget['uncalibrated_s'],
+                            ca_evidence=','.join(r['evidence_kind'] for r in chip['comparisons']
+                                                 if r['family'] == key and r['policy'] == 'calibrate'))
         probe = case.get('compute_probes', {}).get(key)
         if probe:
             args.update(representative_mnk=' × '.join(str(probe['shape'][d]) for d in 'mnk'),
@@ -51,6 +60,12 @@ def _operator_args(case, key):
             if probe['controller']:
                 args.update(sample_row_opens=probe['controller']['row_opens'],
                             sample_outstanding_wait_cycles=probe['vector']['outstanding_wait_cycles'])
+            if chip:
+                stages = probe['stage_diagnostics']
+                args.update(cube_utilization=stages['pipe_utilization']['pipeline_util_summary']['AIC_CUBE']['mean'],
+                            mte2_cube_overlap=stages['pipeline_overlap']['AIC_MTE2_vs_AIC_CUBE'],
+                            modeled_pipeline_cycles=probe['pipeline_cycles'], sync_cycles=probe['sync_cycles'],
+                            tail_cycles=probe['tail_cycles'])
         return args
     args = {k: v for k, v in case.get('comm_by_collective', {}).get(key, {}).items()
             if k in ('group', 'calls', 'phases', 'rounds', 'su_bytes', 'so_bytes')}

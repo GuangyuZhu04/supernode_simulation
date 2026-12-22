@@ -1,8 +1,10 @@
 """NPUSim imports use one launch window and exact implemented-operator scope."""
 from copy import deepcopy
+from contextlib import closing
 import hashlib
 import json
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 
@@ -98,6 +100,9 @@ def test_invalid_summary_cannot_supply_timing(field, value):
 @pytest.mark.parametrize('change,error', [
     ({'mode': 'pv'}, 'mode'),
     ({'command': 'npusim --pv --config synthetic.json'}, 'PV'),
+    ({'command': 'npusim record ./op -s Ascend950 --sim_mode pv -n all'}, 'PV'),
+    ({'command': 'npusim record ./op --sim_mode="PV"'}, 'PV'),
+    ({'calibration_context': {**context(), 'mode': 'pv'}}, 'PV'),
     ({'correctness': 'failed'}, 'correctness'),
     ({'capture_scope': 'selected_cores'}, 'capture_scope'),
     ({'summary_sha256': '0' * 64}, 'summary_sha256'),
@@ -109,6 +114,98 @@ def test_manifest_refuses_invalid_or_mismatched_evidence(case, change, error):
     config, report_path, manifest, _ = case
     with pytest.raises(ValueError, match=error):
         build_calibration(config, report_path, {**manifest, **change})
+
+
+@pytest.fixture
+def biprof(case):
+    config, path, manifest, _ = case
+    doc = summary()
+    del doc['kernel_info']['frequency_ghz']
+    doc['kernel_info'].update(ai_core_active=3, kernel_instructions_executed=3)
+    doc['pipe_utilization']['pipeline_util_summary'] = {
+        'AIC_CUBE': {'mean': .25, 'min': 0, 'max': .5, 'per_core': [0, .5]},
+        'AIV1_SIMT': {'mean': .05, 'per_core': [.05]},
+    }
+    doc['bandwidth'] = {'AIC_MTE1_L1_TO_L0A': {'total_gbps': '1.5'},
+                        'AIV1_MTE3_UB_TO_OUT': {'total_gbps': 0}, 'AIC_MTE2_OUT_TO_L1': None}
+    path.write_text(json.dumps(doc), encoding='utf-8')
+    db_path = path.with_suffix('.db')
+    with closing(sqlite3.connect(db_path)) as db:
+        db.execute('CREATE TABLE KernelInfo(KernelInfoAttr TEXT PRIMARY KEY, KernelInfoVal)')
+        db.execute('CREATE TABLE ExecutedInstructions(ExecInstrCoreId, CoreTypeId, ExecInstrTickStart, ExecInstrTickEnd)')
+        db.executemany('INSERT INTO ExecutedInstructions VALUES (?, ?, ?, ?)',
+                       [(0, 2, 0, 500), (3, 1, 10, 10000010), (3, 3, 5, 1000005)])
+        db.executemany('INSERT INTO KernelInfo VALUES (?, ?)', dict(
+            arch='v100', contract_version=7, launch_id=2, name='synthetic_dense', frequency_ghz=2,
+            ai_core_active=3, exec_time_ticks=20000000, instrs_exec_num=3).items())
+        db.commit()
+    manifest.update(command='npusim record ./op -s Ascend950 --sim_mode ca -n all', expected_active_cores=3,
+                    summary_sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+                    kernel_db=dict(sha256=hashlib.sha256(db_path.read_bytes()).hexdigest(),
+                                   launch_id=2, expected_core_ids=[0, 3]))
+    return config, path, manifest, db_path
+
+
+def test_biprof_missing_frequency_allows_diagnosis_only(biprof):
+    config, path, manifest, db_path = biprof
+    report = analyze_summary(json.loads(path.read_text()))
+    assert report['duration_s'] is report['duration_us'] is report['frequency_ghz'] is None
+    assert report['chip_diagnostics']['pipeline_activity']['AIC_CUBE']['mean_busy_cycles_approx'] == 5000000
+    with pytest.raises(ValueError, match='manifest.kernel_db'):
+        build_calibration(config, path, manifest)
+    del manifest['kernel_db']
+    with pytest.raises(ValueError, match='frequency_ghz'):
+        build_calibration(config, path, manifest)
+    with pytest.raises(ValueError, match='manifest.kernel_db'):
+        build_calibration(config, path, manifest, kernel_db=db_path)
+
+
+def test_biprof_db_clock_and_diagnostics_keep_timing_scope(biprof):
+    config, path, manifest, db_path = biprof
+    built = build_calibration(config, path, manifest, kernel_db=db_path)
+    report = built['report']
+    assert report['duration_s'] == pytest.approx(.01)
+    assert report['frequency_source'] == 'kernel_db.KernelInfo.frequency_ghz'
+    assert report['kernel_db']['observed_core_count'] == 2
+    assert report['ai_core_active'] == report['kernel_db']['observed_subcore_count'] == 3
+    diag = report['chip_diagnostics']
+    assert diag['pipeline_activity']['AIV1_SIMT']['sample_count_differs_from_db']
+    assert diag['pipeline_activity']['AIC_CUBE']['utilization_range'] == .5
+    assert diag['path_Bps_per_observed_core'] == {
+        'AIC_MTE1_L1_TO_L0A': 1.5 * 2**30, 'AIV1_MTE3_UB_TO_OUT': 0}
+    assert report['diagnostics']['bandwidth']['AIC_MTE2_OUT_TO_L1'] is None
+    profile = built['calibration']['hardware']['kernel_profiles'][manifest['target']['kernel']][0]
+    assert profile['duration_s'] == report['duration_s']
+    assert profile['memory_bytes'] == manifest['target']['memory_bytes']
+    assert profile['provenance']['kernel_db']['sha256'] == manifest['kernel_db']['sha256']
+    assert 'cores' not in profile['provenance']['kernel_db']
+    cli = [sys.executable, str(SCRIPT), '--analyze', '--summary', str(path), '--kernel-db', str(db_path)]
+    result = subprocess.run(cli, check=True, capture_output=True, text=True)
+    assert json.loads(result.stdout)['kernel_db'] == report['kernel_db']
+    result = subprocess.run([*cli, '-o', str(db_path)], capture_output=True)
+    assert result.returncode == 2
+    assert hashlib.sha256(db_path.read_bytes()).hexdigest() == manifest['kernel_db']['sha256']
+
+
+@pytest.mark.parametrize('change,error', [
+    ({'sha256': 'a' * 64}, 'sha256'), ({'launch_id': 1}, 'launch_id'),
+    ({'expected_core_ids': [0, 1]}, 'expected_core_ids'), ({'expected_core_ids': [0, 3, 3]}, 'expected_core_ids'),
+])
+def test_biprof_db_must_match_manifest(biprof, change, error):
+    config, path, manifest, db_path = biprof
+    manifest['kernel_db'].update(change)
+    with pytest.raises(ValueError, match=error):
+        build_calibration(config, path, manifest, kernel_db=db_path)
+
+
+def test_biprof_db_kernel_must_match_target_even_with_matching_digest(biprof):
+    config, path, manifest, db_path = biprof
+    with closing(sqlite3.connect(db_path)) as db:
+        db.execute("UPDATE KernelInfo SET KernelInfoVal='other' WHERE KernelInfoAttr='name'")
+        db.commit()
+    manifest['kernel_db']['sha256'] = hashlib.sha256(db_path.read_bytes()).hexdigest()
+    with pytest.raises(ValueError, match='kernel_name'):
+        build_calibration(config, path, manifest, kernel_db=db_path)
 
 
 def test_import_binds_expanded_operator_keeps_startup_and_preserves_inputs(case):

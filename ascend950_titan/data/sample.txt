@@ -1,0 +1,6 @@
+训练任务从一段连续的词元开始。每个位置预测下一个词元，最后一个词元只作为标签。我们把同一篇短文交给不同的进程，让它们从不同的偏移量开始读取。这样既可以重复实验，也能在没有互联网的计算节点上运行。
+早上六点，观测员沿着山路走到气象站。雨已经停了，松树下还滴着水。他把温度计的读数记在本子上，发现谷底比山腰冷了三度。太阳升起来以后，薄雾从溪面缓缓散开。
+一台机器上的八个进程共同更新模型参数。每个进程先根据路由分数选择专家，再交换相应的词元。专家算完后把结果发回原处。比较计算与通信的起止时刻，可以找出两者同时进行的区间。
+A small reading group meets on Fridays. Each reader brings a paragraph and one question. After the meeting the group records which questions remain unanswered, so the next session can begin with a concrete example.
+When measuring a training step, keep a record of the model shape, the batch size and the sequence length. Warm up the device before collecting samples. Use a different set of steps to check the prediction and keep the original measurements.
+车站的钟指向八点一刻，列车准时驶入站台。工程师把计时器清零，又核对了一遍各路传感器的时钟。只有所有记录采用相同的时间单位，分析人员才能拼出准确的运行图。

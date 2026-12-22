@@ -6,7 +6,7 @@
 
 查看[仅计算、仅通信和 Overlap 的整步占比](docs/examples/training-fidelity/step_activity.svg)时，在 Perfetto 或 Chrome 中展开“时间构成”轨道。三项合计 100%。L1–L4 的“Overlap · 重叠配对”轨道列出同时执行的计算和通信算子，`step_activity.csv` 保存起止时间。L0 只展示完全重叠假设下的理论分解。
 
-通过 `--levels L0 L1 L2 L3 L4` 选择整步下界、算子与集合通信、分块与分包、缓存与拥塞控制、微操作与信用流控。高精度级别在固定窗口内模拟局部机制，按工作量推算全步。对照[五级训练结果](docs/examples/training-fidelity/report.md)和[仿真主机开销](docs/examples/training-fidelity/benchmark.md)。后者可用 `python scripts/benchmark_training_fidelity.py --repeats 11` 重跑。规模上限针对规则布局的 `training-fidelity`，原生 `simulate` 仍用于小规模完整事件追踪。
+通过 `--levels L0 L1 L2 L3 L4` 选择整步下界、算子与集合通信、分块与分包、缓存与拥塞控制、微操作与信用流控。L2–L4 在固定窗口内模拟局部机制，按工作量推算全步。详见 [L0–L4 仿真实现方案](docs/training-fidelity/README.md)、[五级训练结果](docs/examples/training-fidelity/report.md)和[仿真主机开销](docs/examples/training-fidelity/benchmark.md)。后者可用 `python scripts/benchmark_training_fidelity.py --repeats 11` 重跑。规模上限针对规则布局的 `training-fidelity`，原生 `simulate` 仍用于小规模完整事件追踪。
 
 训练仿真的 `report.md` 和 Web 结果页均展示百分比堆叠图。完整数值记录在 `training_summary.json`，包含峰值卡 HBM 构成、平均步关键路径、各卡空泡、计算算子及暴露通信算子占比。可在仓库根目录运行 `python -m supernode_sim simulate examples/training_overlap_qos.yaml -o outputs/training-overlap` 复现这组 8 卡合成示例。[示例图表](docs/examples/training-overlap-qos/training_breakdown.svg) · [结果记录](docs/examples/training-overlap-qos/training_summary.json)
 
@@ -42,6 +42,13 @@ python skills/supernode-modeling/scripts/evaluate_operator_traces.py --output ou
 python skills/supernode-modeling/scripts/evaluate_npu_sim.py --output outputs/npu-sim
 ```
 
+多机分级训练可选用 [Ascend v100 参考配置](examples/npu_sim/ascend-v100.yaml)。L0 约束整卡计算与 HBM，L1–L4 可接入同实现的 FP8 GEMM 时序，L2–L4 逐级加入矩阵流水、AIV/UB、指令发射、同步和尾波。查看 `report.md` 与 `ascend_pipelines.csv`，按[多机校准说明](skills/supernode-modeling/references/training-fidelity.md#ascend-多机训练)区分分析器假设、CA 和实测。第二条命令只演示合成校准。
+
+```powershell
+python -m supernode_sim training-fidelity examples/training_fidelity.yaml --ascend-profile examples/npu_sim/ascend-v100.yaml -o outputs/ascend-fidelity/model
+python -m supernode_sim training-fidelity examples/training_fidelity.yaml --ascend-profile examples/npu_sim/ascend-ca.synthetic.yaml -o outputs/ascend-fidelity/ca
+```
+
 按用户指定的 [msModeling/ServingCast](skills/supernode-modeling/references/msmodeling-servingcast.md) 与 [湛卢训练参考](skills/supernode-modeling/references/zhanlu-training.md) 继续细化：新增 `serve` 请求到达、FCFS 成批与隔离多实例调度；训练新增 `metrics.training_accounting`，分开模型 F+B、重算、optimizer、辅助工作和各精度峰值归一指标。来源已固定到具体 revision，未照搬 mock 硬件参数或论文误差。服务能力及局限见 [serving.md](skills/supernode-modeling/references/serving.md)。
 
 ```powershell
@@ -53,9 +60,17 @@ python skills/supernode-modeling/scripts/evaluate_reference_simulators.py --outp
 
 ## 仓库内容与本地产物
 
-`main` 保留仿真引擎与网页源码、`skills/` 中的 skill 代码和文档、运行/汇总脚本及 HTML 报告模板、示例配置、硬件配置、测试、架构说明和 `docs/sources/` 中的参考资料。
+| 目录 | 用途 |
+| --- | --- |
+| `supernode_sim/` | 仿真引擎、命令行入口和网页工作台 |
+| `ascend950_titan/` | Ascend 950 单机训练与 trace 校准工具，打包和容器脚本依赖它与 `supernode_sim/` 同级 |
+| `scripts/`、`skills/` | 运行与汇总脚本、HTML 报告模板、建模 skill 和使用说明 |
+| `examples/`、`profiles/` | 示例配置和硬件参数 |
+| `tests/` | 自动化测试和测试数据 |
+| `docs/` | [网络需求草稿](docs/supernode-network-requirements.md)、架构设计、使用指南和参考资料 |
+| `outputs/` | 本地仿真结果、报告、图表、检查点和日志，Git 忽略此目录 |
 
-仿真结果（JSON/CSV、报告、图表、检查点、日志及压缩包）统一写入 `outputs/`；PPT 文件、内容稿、预览和制作中间材料放在 `outputs/presentations/`。这些本地产物不提交到 Git。`.gitignore` 同时排除旧的根目录 UUID 演示工作目录、独立 PowerPoint 文件和 `docs/*-ppt-*.md` 内容稿，取消跟踪时保留本地文件。
+演示文稿和预览放在 `outputs/presentations/`，制作工作目录放在其下的 `workspaces/`。本地下载资料和构建产物分别归档到 `outputs/downloads/` 和 `outputs/build/`。pytest 默认将缓存写入 `outputs/pytest/cache/`。
 
 ## 网页仿真工作台
 

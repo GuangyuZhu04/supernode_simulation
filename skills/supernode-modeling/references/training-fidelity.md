@@ -8,6 +8,44 @@ python -m supernode_sim training-fidelity examples/training_fidelity.yaml --leve
 
 省略 `--levels` 可执行全部支持的级别。查看 `report.md`、`cases.csv` 和 `result.json`。在结果的 `config` 中核对所有输入，在 `cases[].expansion` 中核对实际展开量。各级共用一份逻辑工作量与容量账本。
 
+## Ascend 多机训练
+
+下列三组运行使用同一份多机清单。依次检查基线、[v100 分析器参考参数](../../../examples/npu_sim/ascend-v100.yaml)、[同参数加合成 CA 样例](../../../examples/npu_sim/ascend-ca.synthetic.yaml)。三组均可在没有 CANN 的环境运行。替换为真实数据前，只报告假设下的变化。
+
+~~~powershell
+$study = 'examples/training_fidelity.yaml'
+$chip = 'examples/npu_sim/ascend-v100.yaml'
+$ca = 'examples/npu_sim/ascend-ca.synthetic.yaml'
+python -m supernode_sim training-fidelity $study -o outputs/ascend-fidelity/baseline
+python -m supernode_sim training-fidelity $study --ascend-profile $chip -o outputs/ascend-fidelity/model
+python -m supernode_sim training-fidelity $study --ascend-profile $ca -o outputs/ascend-fidelity/ca
+python scripts/benchmark_training_fidelity.py $study --ascend-profile $chip --repeats 3 -o outputs/ascend-fidelity/benchmark
+~~~
+
+也可在清单顶层写 `ascend: {profile: npusim_v100}`，与 `--ascend-profile` 二选一。外部文件内直接写 profile 及其参数。原清单 `compute` 显式字段优先，未给字段使用[参考参数](npusim-v100.md#将公开分析器参数映射到仿真)。不带 Ascend 配置时保留通用模型。板卡 HBM 容量、SU/SO 拓扑、通信带宽、效率和多 Die 布局仍由清单提供，不能从 NPUSim 的 OUT 或单核峰值推定。
+
+| 级别 | 芯片参数怎样进入多机步时 | 检查位置 |
+| --- | --- | --- |
+| L0 | FP8 额定峰值取清单与参考整片上限的较小值，作为 MFU 分母。有效速率再受参与 AIC 数 × 时钟 × 单核 ops/cycle 和计算效率约束。Adam 另受 FP32 上限限制。HBM 带宽取清单与 OUT 约束的较小值后乘效率。保持四资源下界，不导入 CA 时间 | `ascend`、`resource_bounds_s`。SO 限速时计算下界变化可以不改变步时 |
+| L1 | 以有效计算和 HBM 速率估算算子服务。可替换已匹配的本地 GEMM 工作份额，再算 CP、EP、FSDP 重叠、通信暴露和步时 | `operator_service_s`、`ascend.calibrated_families`、`overlap_s`、`phase_graph` |
+| L2 | 对 FP8 输入和 FP32 累加检查 L1、L0A/B/C 容量。按满波、边界块和尾波调度 MTE2 → MTE1 → Cube → FixPipe。读写同时受单核路径与整片带宽限制 | `compute_probes.*.stage_diagnostics`、`required_buffer_bytes`、`pipeline_cycles` |
+| L3 | 样本 L2 命中折算整片读流量。按 L0C → UB → SIMD/SIMT → UB → MTE3 写出，检查每个 AIV 的 UB 容量、端口和冲突。双 AIV 取较慢一侧 | `cache`、`vector.aivs`、`ub_required_bytes_per_aiv`、`bank_conflict_cycles`。输出通道标为 `MODELED_MTE3_OUT` |
+| L4 | 加入矩阵流水的下发间隔、槽复用、向量寄存器依赖、在途限制、每波同步和末波核间拖尾。HBM 控制器、跨 Die、网络信用流控和能耗随实际调度计算 | `issue_wait_cycles`、`slot_wait_cycles`、`sync_cycles`、`tail_cycles`、`vector.outstanding_wait_cycles`。等待已进入调度，不再与步时相加 |
+
+`ascend.vector.path` 选 `simd` 或 `simt`，`aiv_per_core` 选 1 或 2。普通 SIMD 用 `compute.ub_banks/ub_bank_bytes/ub_stride_bytes/ub_read_ports`。仅 SIMT 局部访问或 `access: gather / scatter / gather_scatter` 的对应方向采用 8 B 块与 32 组映射，索引步长可设 `indexed_stride_bytes`。冲突转换为端口轮次是估算。`matrix_issue_interval_cycles` 控制矩阵指令下发，`compute.issue_interval_cycles` 控制向量下发。`sync_cycles_per_wave` 是每波排空后的不可掩盖同步，`tail_fraction` 只延长最后一波一次。内置两项默认均为 0，示例的 40 周期和 12% 用于敏感性分析。不要把 DB 的跨度极差直接加到所有波上。
+
+Ascend 模式每个 GEMM 至多生成五类波。每类回放至多 15 个完整 K 片和一个真实尾片，长 K 用预热后的六片一组外推。`expanded_k_slices` 统计实际递推，`pipeline_k_slices` 仅表示宽度类型上限。每波向量尾处理采用最大有效输出 tile 的代表值。流水等待和重叠为近似统计，不等同于完整指令轨迹。`ascend_pipelines.csv` 每行对应一个代表矩阵，区分流水估算与校准后整族时间。
+
+### 将真实 CA 报告绑定到分级训练
+
+1. 复制示例 profile 和[采集 manifest](../../../examples/npu_sim/fidelity.manifest.synthetic.json)。按[采集与数据库配对指南](npu-simulator.md)提供完整环境、真实 kernel 二进制哈希、tiling、布局、输入输出、正确性和全核证据。每条 `kernels` 记录指向一个模型、一个算子族和一个阶段。仅支持无 split-K 的本地 FP8 二输入、单输出 GEMM，不能把 BF16 报告、融合算子或多卡通信窗口套用到这里。
+2. `family` 取 `dense_and_shared`、`causal_attention` 或 `routed_experts`。按实现填写 `calls_per_rank`，它是**一次训练步中每卡的实际匹配次数**，不能乘集群卡数。`phase` 的 `forward/recompute` 使用代表矩阵 (M,N,K)，`dgrad` 使用 (M,K,N)，`wgrad` 使用 (K,N,M)。每个阶段最多占该族 1/4 FLOPs，同一模型、族、阶段只接受一份覆盖声明。
+3. 运行 `python -m supernode_sim training-fidelity $study --ascend-profile $ca --list-npusim-targets`。把对应数组项写入采集 manifest 的 `target`，不能套用原生事件的 target。配置 `capture.summary`、`capture.manifest` 和可选 `capture.kernel_db`，相对路径从声明它们的 profile 或清单目录解析。只绑定设备窗口，不能包含额外主机启动。不同卡数共享同一份本地证据的前提是本地形状、实现、并行切分和运行环境相同。
+4. `policy: validate` 保持步时并报告偏差。`calibrate` 把该族校准前服务乘未覆盖比例，再加各已覆盖阶段的 `CA 窗口 × 每卡次数`，保留有效算力和整族 HBM 下界。覆盖按 `2MNK × 次数 / 该族每卡整步 FLOPs` 计算。外层通信仍独立调度。校准不修改逻辑 FLOPs、HBM 字节或网络载荷。使用不同的独立数据验证误差。
+5. 在 `result.json` 查看 `npusim_captures` 的来源与时钟，`cases[].ascend.comparisons` 的证据类型、覆盖和相对偏差，以及 `calibrated_families` 的替换前后服务秒。L2–L4 对换轴的反向形状单独回放作比较，实际替换仍按原族服务占比分摊。流水均值和重叠率差值为模型减报告，样本数与 DB 核数不符时跳过对照。CSV 中 `ca_service_delta_s` 是通信重叠前的计算增量。核对 `step_activity.csv` 与 `step_time_s`，不能将该增量直接当成整步变化。
+
+Python 路径使用 `load_fidelity_study(manifest, ascend_profile=...)` 预先核验文件，随后调用 `run_case`，或直接调用 `run_training_fidelity`。基准脚本的计时不含报告导入。变更模型、实现或硬件范围后重新载入。
+
 ## 单步算子 Trace
 
 ```powershell
@@ -68,6 +106,8 @@ GROUP BY p.pid, p.name, state ORDER BY p.pid, state;
 
 `--levels L0 L1 L2` 用相同工作量对照。可在清单顶层提供 `compute` 和 `network`，默认值在输出 `config` 中展开。示例参数均为假设。
 
+以下为未指定 `ascend` 时的通用估算。单核速率按 `整片有效 FLOP/s ÷ clock_hz ÷ active_cores` 反推。减少参与 AIC 数而固定整片速率会抬高单核速率。Ascend 模式另受上述单核和整片约束，不把 `ai_core_active` 直接当作 AIC 数。
+
 ```yaml
 compute: {tile_m: 128, tile_n: 128, tile_k: 64, input_buffers: 2, active_cores: 32}
 network: {payload_bytes: 4096, header_bytes: 64, su_hops: 2, so_hops: 4, sample_packets: 128}
@@ -92,6 +132,29 @@ network: {payload_bytes: 4096, header_bytes: 64, su_hops: 2, so_hops: 4, sample_
 - 缓存面板按 K 维分层取样，避免短前缀始终落在少数 Bank。示例 `sample_k_slices=16`。可加倍到 32 比较 `controller.sampled_banks`、命中率、读带宽和步时。若结果随窗口明显变化，报告区间和不稳定原因。不要将两次相近的步时解释为硬件精度。
 - `network.l4_credit_domains` 指定信用流控域，示例仅启用 SU，SO 保留 L3 的缓存及反馈策略。包尾补齐到整 Flit。窗口为 `min(credit_flits, floor(buffer_bytes/flit_bytes))`，从注入到交换机发完并经过 `credit_return_s` 前占一个信用。长消息再核对信用窗口的吞吐上限。对比级别时标出协议变化。可设空列表以固定 L3 的网络模型，单独比较芯片侧细化。
 - 可选 `energy` 要求来源和明确系数。L4 按补齐执行量、Adam、算子 HBM、板级静态功耗、互联逐跳字节分别计费，按卡数推算集群能耗。可选 `thermal` 按单节点热阻热容和步平均功耗解析计算步末与稳态温度。外部互联不计入计算板温度。未模拟散热设施、自动降频和功耗对步时的反馈。
+
+## 多流通信与带宽竞争
+
+需要对照多条 HCCL 流、异步预取与梯度归约时，可在分级探针后使用 Python 接口 [fidelity_contention.replay](../../../supernode_sim/fidelity_contention.py)。原生 `training-fidelity` 聚合清单没有逐流下发依赖，默认行为不变。L0 仍用资源下界。L1–L4 需要从实际模型或调度 trace 构造代表卡依赖图。以下示例的 RS 先发，AG 晚 1 ms 开始传输，二者共享同一个方向的 100 GB/s。
+
+```python
+from supernode_sim.fidelity_contention import replay
+
+events = [
+    dict(id=1, stream="s45", deps=[], startup_s=0,
+         legs=[dict(duration_s=.004, work={"uplink": 400e6})]),
+    dict(id=2, stream="s47", deps=[], startup_s=.001,
+         legs=[dict(duration_s=.001, work={"uplink": 100e6})]),
+]
+intervals = []
+rs, ag = replay(events, {"uplink": 100e9}, on_interval=lambda *x: intervals.append(x))
+assert abs(rs["end_s"] - .005) < 1e-12 and abs(ag["end_s"] - .003) < 1e-12
+```
+
+1. 同一条流同时只能执行一个操作。已就绪的同流操作按整数 id 从小到大选择。需要程序顺序时显式写入 `deps`。一个操作可有多条同时启动的路径，独立完成，最后一条完成后才释放流并满足后继。零路径且启动时长为正表示纯等待。
+2. 每条路径的 `work` 以资源名映射到工作量，容量以相同单位每秒给出。私有下界 `duration_s` 与共享工作量同时生效。用包或 Flit 探针时，将已经计入的固定启动从传输服务中扣除。可按传输独占秒数建共享通道，容量为 1，另按字节计共享端点和 HBM。计算与通信的 HBM 需求须引用同一个资源名。不要把已测并发跨度全当作独占链路时长。
+3. `ready_s` 到 `start_s` 是同流排队，至 `active_s` 是独占流但未传输的启动阶段。各路径只在其后申请资源，竞争增时用 `end_s - start_s - solo_s`。回调参数是区间起止秒和各路径每秒工作进度，键为 `(id, 路径下标)`。进度乘该路径负载即分配速率。逐区间核对总速率不超过容量、每条路径进度积分为 1。
+4. 设备操作窗口重叠、同路径实际传输重叠、共享资源饱和分别报告。跨两个域的同一操作只计一次并发。融合 EP 若无法单独观测，在与原始记录比较时按整核合并。按独立运行对照单路、双路及以上时长、关键配对、暴露通信、端点字节和设备活动时长。注明拟合所用数据、未建模等待和计时口径，不能累加各流增时来估计单步损失。
 
 ## 检查主机开销
 

@@ -14,6 +14,8 @@ from typing import Annotated
 from pydantic import Field, StrictInt, model_validator
 
 from .config import Spec
+from .fidelity_pipeline import ascend_pipeline
+from .fidelity_vector import ascend_epilogue
 from .tile_pipeline import simulate_tile_pipeline
 
 
@@ -226,7 +228,7 @@ def _epilogue(spec, level, elements):
 
 
 def compute_probe(spec: ComputeSpec, *, level: int, m: int, n: int, k: int,
-                  peak_flops: float, hbm_Bps: float) -> dict:
+                  peak_flops: float, hbm_Bps: float, ascend=None) -> dict:
     """Project one launch-free FP8 GEMM. Supply *effective* whole-chip rates."""
     if type(level) is not int or level not in (2, 3, 4):
         raise ValueError('compute_probe supports levels 2, 3 and 4')
@@ -245,17 +247,43 @@ def compute_probe(spec: ComputeSpec, *, level: int, m: int, n: int, k: int,
     if level >= 3:
         cache, controller = _memory(spec, level, m, n, k, rows, cols, slices, hbm_Bps)
         hbm_reads = cache['projected_read_bytes']
-        vector = _epilogue(spec, level, min(m, tm) * min(n, tn))
+        elements = min(m, tm) * min(n, tn)
+        vector = (_epilogue(spec, level, elements) if ascend is None else
+                  ascend_epilogue(spec, level=level, elements=elements, vector=ascend.vector))
         if controller:
             read_rate = controller['effective_read_Bps']
             shared_rate = min(shared_rate, spec.noc_Bps)
 
-    # One busiest tile per wave. Spread exact valid chip bytes uniformly over
-    # waves, while retaining per-core padded compute and finite buffer stalls.
     clock = spec.clock_hz
-    wm, wn = min(m, tm), min(n, tn)
     transfer_s = max(reads / shared_rate, hbm_reads / read_rate)
     drain_s = writes / min(shared_rate, hbm_Bps)
+    executed = 2 * tiles * slices * tm * tn * tk
+    if ascend is not None:
+        # L3+ drains through MTE3 after the vector epilogue's L0C→UB fill.
+        output = spec if vector is None else spec.model_copy(update={
+            'fixpipe_bytes_per_cycle': vector['active_aivs'] * ascend.mte3_bytes_per_cycle})
+        pipeline = ascend_pipeline(
+            output, level=level, m=m, n=n, k=k,
+            cube_ops_per_cycle=min(ascend.cube_ops_per_cycle, peak_flops / clock / spec.active_cores),
+            read_Bps=reads / transfer_s, write_Bps=min(shared_rate, hbm_Bps),
+            epilogue_cycles=vector['cycles'] if vector else 0,
+            issue_cycles=ascend.matrix_issue_interval_cycles, sync_cycles=ascend.sync_cycles_per_wave,
+            tail_fraction=ascend.tail_fraction)
+        duration = max(pipeline['pipeline_cycles']/clock, executed/peak_flops, transfer_s + drain_s)
+        if not isfinite(duration) or duration <= 0:
+            raise ValueError('Invalid Ascend GEMM service')
+        pipeline['matrix_instructions_sampled'] = pipeline['sampled_instructions']
+        if vector:
+            pipeline['sampled_instructions'] += vector['instructions']
+            pipeline['sampled_tiles'] += cache['sampled_tiles']
+        return dict(**pipeline, level=level, shape=dict(m=m, n=n, k=k), service_s=duration,
+                    logical_flops=2*m*n*k, executed_flops=executed, hbm_bytes=hbm_reads+writes,
+                    l2_bytes=reads+writes, output_tiles=tiles, cache=cache, controller=controller,
+                    vector=vector, sampled_accesses=cache['sampled_accesses'] if cache else 0)
+
+    # One busiest tile per wave. Spread exact valid chip bytes uniformly over
+    # waves, while retaining per-core padded compute and finite buffer stalls.
+    wm, wn = min(m, tm), min(n, tn)
     load_rate = min(spec.mte2_bytes_per_cycle, (wm + wn) * k * waves / (clock * transfer_s))
     store_rate = min(spec.fixpipe_bytes_per_cycle, wm * wn * waves / (clock * drain_s))
     sample_k = k - max(0, slices - 2) * tk
@@ -275,7 +303,6 @@ def compute_probe(spec: ComputeSpec, *, level: int, m: int, n: int, k: int,
     load, copy, cube = [e['end_cycle'] - e['start_cycle'] for e in sample['timeline'][:3]]
     interval = max(load, copy, cube) if spec.input_buffers == 2 else copy + max(load, cube)
     wave_cycles = sample['pipeline_cycles'] + max(0, slices - 2) * interval
-    executed = 2 * tiles * slices * tm * tn * tk
     duration = max(waves * wave_cycles / clock, executed / peak_flops, transfer_s + drain_s)
     if not isfinite(duration) or duration <= 0:
         raise ValueError('Projected GEMM service must be finite and positive')

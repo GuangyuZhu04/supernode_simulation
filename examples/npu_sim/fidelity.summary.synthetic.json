@@ -1,0 +1,15 @@
+{
+  "kernel_info": {
+    "kernel_total_clocks": 2475000,
+    "frequency_ghz": 1.65,
+    "ai_core_active": 32,
+    "kernel_instructions_executed": 320000
+  },
+  "pipe_utilization": {
+    "pipeline_util_summary": {
+      "AIC_CUBE": {"mean": 0.29, "min": 0.23, "max": 0.32},
+      "AIC_MTE2": {"mean": 0.67, "min": 0.60, "max": 0.72}
+    }
+  },
+  "pipeline_overlap": {"AIC_MTE2_vs_AIC_CUBE": 0.19}
+}

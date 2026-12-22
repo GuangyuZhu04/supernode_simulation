@@ -62,6 +62,8 @@ def parser() -> argparse.ArgumentParser:
             p.add_argument('--engine', choices=['auto', 'simulate', 'streaming'], help='候选仿真引擎')
     p = sub.add_parser('training-fidelity', help='分级仿真均衡 MoE 训练，按代表卡和重复层推算整步')
     p.add_argument('manifest', type=Path)
+    p.add_argument('--ascend-profile', type=Path, help='启用 Ascend 芯片参数与可选 NPUSim CA 校准')
+    p.add_argument('--list-npusim-targets', action='store_true', help='列出 ascend.kernels 声明的本地 FP8 GEMM 校准目标，不执行仿真')
     p.add_argument('--levels', nargs='+', help='按指定顺序执行仿真级别，省略时运行全部级别')
     p.add_argument('-o', '--output', type=Path, default=Path('outputs') / 'training-fidelity')
     p = sub.add_parser('training-weak-study', help='按数据集与单卡长度派生负载，研究十万卡预训练的弱扩展与有效 MFU')
@@ -117,8 +119,12 @@ def _main(argv: list[str] | None = None) -> int:
                 print(data)
             return 0
         if args.command == 'training-fidelity':
-            from .training_fidelity import run_training_fidelity, write_fidelity_report
-            study = run_training_fidelity(args.manifest, args.levels)
+            from .training_fidelity import list_npusim_targets, run_training_fidelity, write_fidelity_report
+            if args.list_npusim_targets:
+                print(json.dumps(list_npusim_targets(args.manifest, ascend_profile=args.ascend_profile),
+                                 ensure_ascii=False, indent=2))
+                return 0
+            study = run_training_fidelity(args.manifest, args.levels, ascend_profile=args.ascend_profile)
             path = write_fidelity_report(study, args.output)
             print(json.dumps(dict(status=study['status'], output=str(path), cases=len(study['cases']),
                                   operator_trace=str(args.output/'operator_trace.html'),

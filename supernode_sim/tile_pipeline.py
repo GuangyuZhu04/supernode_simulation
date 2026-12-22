@@ -6,6 +6,7 @@ HBM/L2 paths, with the output drain completed before the next wave.
 """
 from __future__ import annotations
 
+from collections import deque
 import math
 from typing import Annotated, Literal
 
@@ -64,6 +65,80 @@ def _cycles(work: int, rate: float) -> int:
     return math.ceil(duration)
 
 
+def _schedule_wave(loads, *, buffers, copy_cycles, cube_cycles, epilogue_cycles,
+                   drain_cycles, issue_cycles=0, record=None):
+    """Replay one lockstep wave. A repeated load projects its last Cube increment.
+
+    Full replay always uses multiplicity one. The bounded training probe can
+    repeat a warmed-up full slice before replaying its distinct final slice.
+    """
+    l1_free = [0] * buffers
+    l0_free = [0] * buffers
+    # Load i waits for copy i-B, which waits for Cube i-2B.
+    cube_ends = deque(maxlen=2 * buffers - 1)
+    load = copy = cube = next_issue = issue_wait = slot_wait = projected = 0
+    busy = dict.fromkeys(('mte2', 'mte1', 'cube', 'epilogue', 'fixpipe'), 0)
+    overlap = {'mte2': 0, 'mte1': 0, 'fixpipe': 0}
+
+    def stage(name, ready, duration, index=None, repeat=1, slot_free=0):
+        nonlocal next_issue, issue_wait
+        start = ready
+        if issue_cycles and name != 'epilogue':
+            # The front end may queue consumers before their data arrives.
+            # Reusing an L1/L0 slot bounds the number of slices in flight.
+            issued = max(slot_free, next_issue)
+            start = max(ready, issued)
+            issue_wait += repeat * (start - ready)
+            next_issue = issued + issue_cycles
+        busy[name] += repeat * duration
+        if record is not None:
+            record(name, start, duration, index)
+        return start, start + duration
+
+    for index, (duration, repeat) in enumerate(loads):
+        slot = index % buffers
+        ready = max(load, l1_free[slot])
+        slot_wait += repeat * (ready - load)
+        load_start, load = stage('mte2', ready, duration, index, repeat, l1_free[slot])
+        for end in cube_ends:
+            if end > load_start and end - cube_cycles < load:
+                overlap['mte2'] += repeat * (min(load, end) - max(load_start, end - cube_cycles))
+        ready = max(load, copy, l0_free[slot])
+        slot_wait += repeat * (ready - max(load, copy))
+        copy_start, copy = stage('mte1', ready, copy_cycles, index, repeat, l0_free[slot])
+        # At most two slots, so copy cannot start before the previous Cube start.
+        if copy_start < cube:
+            overlap['mte1'] += repeat * (min(copy, cube) - copy_start)
+        l1_free[slot] = copy
+        previous = cube
+        _, cube = stage('cube', max(copy, cube), cube_cycles, index, repeat)
+        projected += (repeat - 1) * (cube - previous)
+        cube_ends.append(cube)
+        l0_free[slot] = cube
+    if epilogue_cycles:
+        _, cube = stage('epilogue', cube, epilogue_cycles)
+    _, end = stage('fixpipe', cube, drain_cycles)
+    return dict(cycles=end + projected, busy=busy, overlap=overlap, issue_tail=max(0, next_issue - end),
+                issue_wait_cycles=issue_wait, slot_wait_cycles=slot_wait)
+
+
+def _stage_diagnostics(core_busy, cube_overlap, used_cores, elapsed, drain_name='AIC_FIXP'):
+    # Each pipe is serial. Sum intersections and unions across cores
+    # before dividing, including partially occupied waves.
+    pipes = {'mte2': 'AIC_MTE2', 'mte1': 'AIC_MTE1', 'cube': 'AIC_CUBE', 'fixpipe': drain_name}
+    return {
+        'basis': 'lockstep_wave_estimate',
+        'modeled_aic_count': used_cores,
+        'pipe_utilization': {'pipeline_util_summary': {
+            name: {'mean': core_busy[key] / (used_cores * elapsed)} for key, name in pipes.items()
+        }},
+        'pipeline_overlap': {
+            f'{pipes[key]}_vs_AIC_CUBE': overlap / (core_busy[key] + core_busy['cube'] - overlap)
+            for key, overlap in cube_overlap.items()
+        },
+    }
+
+
 def simulate_tile_pipeline(document: dict) -> dict:
     """Return isolated device service and physical work, excluding launch."""
     spec = _Workload.model_validate(document)
@@ -97,14 +172,14 @@ def simulate_tile_pipeline(document: dict) -> dict:
         raise ValueError('Chip bandwidth per cycle must be finite and positive')
 
     busy = dict.fromkeys(('mte2', 'mte1', 'cube', 'epilogue', 'fixpipe'), 0)
+    core_busy = dict.fromkeys(busy, 0)
+    cube_overlap = {'mte2': 0, 'mte1': 0, 'fixpipe': 0}
     timeline = []
 
-    def stage(name, start, duration, k_slice=None):
-        busy[name] += duration
+    def record(name, start, duration, k_slice):
         if len(timeline) < _TIMELINE_LIMIT:
             timeline.append({'wave': wave, 'cores': cores, 'k_slice': k_slice,
-                             'stage': name, 'start_cycle': start, 'end_cycle': start + duration})
-        return start + duration
+                             'stage': name, 'start_cycle': now + start, 'end_cycle': now + start + duration})
 
     now = 0
     for wave in range(waves):
@@ -120,25 +195,20 @@ def simulate_tile_pipeline(document: dict) -> dict:
             write_sum += m * n * size
             write_max = max(write_max, m * n * size)
 
-        # L1 slot released by MTE1; L0A/B slot released by Cube. A single
-        # buffer can still overlap a new L1 fill with the current Cube.
-        l1_free = [now] * buffers
-        l0_free = [now] * buffers
-        load = copy = cube = now
-        for index in range(slices):
-            k = min(tile.k, shape.k - index * tile.k)
-            slot = index % buffers
-            load_cycles = max(_cycles(read_sum * k, chip_rate),
-                              _cycles(read_max * k, hw.mte2_bytes_per_cycle))
-            load = stage('mte2', max(load, l1_free[slot]), load_cycles, index)
-            copy = stage('mte1', max(load, copy, l0_free[slot]), copy_cycles, index)
-            l1_free[slot] = copy
-            cube = stage('cube', max(copy, cube), cube_cycles, index)
-            l0_free[slot] = cube
-        if spec.epilogue_cycles_per_tile:
-            cube = stage('epilogue', cube, spec.epilogue_cycles_per_tile)
-        now = stage('fixpipe', cube, max(_cycles(write_sum, chip_rate),
-                                        _cycles(write_max, hw.fixpipe_bytes_per_cycle)))
+        widths = (min(tile.k, shape.k - index * tile.k) for index in range(slices))
+        loads = ((max(_cycles(read_sum * k, chip_rate), _cycles(read_max * k, hw.mte2_bytes_per_cycle)), 1)
+                 for k in widths)
+        replay = _schedule_wave(
+            loads, buffers=buffers, copy_cycles=copy_cycles, cube_cycles=cube_cycles,
+            epilogue_cycles=spec.epilogue_cycles_per_tile,
+            drain_cycles=max(_cycles(write_sum, chip_rate), _cycles(write_max, hw.fixpipe_bytes_per_cycle)),
+            record=record if len(timeline) < _TIMELINE_LIMIT else None)
+        now += replay['cycles']
+        for name, cycles in replay['busy'].items():
+            busy[name] += cycles
+            core_busy[name] += cycles * cores
+        for name, cycles in replay['overlap'].items():
+            cube_overlap[name] += cycles * cores
 
     # Normalize actual work by the full assigned capacity. Rounding, tails,
     # buffer stalls and drain bubbles belong to the schedule, not work.
@@ -156,6 +226,7 @@ def simulate_tile_pipeline(document: dict) -> dict:
         services['epilogue'] = tiles * spec.epilogue_cycles_per_tile / core_rate
     if any(not math.isfinite(s) or s <= 0 for s in [now / clock, *services.values()]):
         raise ValueError('Service durations must be finite and positive')
+    diagnostics = _stage_diagnostics(core_busy, cube_overlap, min(tiles, hw.active_cores), now)
     return {
         'model_kind': 'synchronous_gemm_tile_pipeline',
         'workload': spec.model_dump(),
@@ -172,7 +243,7 @@ def simulate_tile_pipeline(document: dict) -> dict:
             for name, seconds in services.items()
         ],
         'pipeline_cycles': now, 'dependency_floor_s': now / clock,
-        'stage_busy_cycles': busy, 'timeline': timeline,
+        'stage_busy_cycles': busy, 'stage_diagnostics': diagnostics, 'timeline': timeline,
         'timeline_truncated': waves * (slices * 3 + 1 + bool(spec.epilogue_cycles_per_tile)) > len(timeline),
         'limitations': [
             'Synchronous row-major output waves, no split-K or prefetch across waves. Timeline groups stages by K slice.',

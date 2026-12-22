@@ -26,3 +26,4 @@ supernode_sim = ["web_static/*.html", "web_static/*.css", "web_static/*.js", "te
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]
+cache_dir = "outputs/pytest/cache"

@@ -1,0 +1,12 @@
+{
+  "source": "Assumed 8-device slice of profiles/hardware/ascend950dt_64.yaml. Rates, efficiencies and overlap are hypotheses, not measurements.",
+  "bf16_flops": 5e14,
+  "fp32_flops": 5e13,
+  "hbm_Bps": 4e12,
+  "su_Bps": 1e12,
+  "latency_us": 2.1,
+  "compute_efficiency": 0.5,
+  "hbm_efficiency": 0.8,
+  "su_efficiency": 0.8,
+  "prefetch_fraction": 0.5
+}

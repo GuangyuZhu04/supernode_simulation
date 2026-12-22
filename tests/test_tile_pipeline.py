@@ -21,6 +21,20 @@ def workload():
     return json.loads(ASSET.read_text(encoding='utf-8'))
 
 
+def test_npusim_bf16_reference_shifts_from_shared_to_local_read_limit():
+    data = json.loads((SKILL / 'assets/npusim-v100-bf16.tile.json').read_text(encoding='utf-8'))
+    double = simulate_tile_pipeline(data)
+    single = simulate_tile_pipeline({**data, 'input_buffers': 1})
+    # One full wave and one three-core tail. Each K slice loads 32 KiB per AIC.
+    starts = [row for row in double['timeline'] if row['stage'] == 'mte2' and row['k_slice'] == 0]
+    assert [(s['cores'], s['end_cycle'] - s['start_cycle']) for s in starts] == [(32, 1056), (3, 256)]
+    assert double['pipeline_cycles'] == 23072
+    assert single['pipeline_cycles'] - double['pipeline_cycles'] == 2 * 15 * 128
+    assert double['accounting']['hbm_bytes'] == single['accounting']['hbm_bytes'] == 19496960
+    assert double['accounting']['useful_ops'] == 2 * 896 * 640 * 1024
+    assert all(d['evidence_kind'] == 'assumed' for d in double['resource_demands'])
+
+
 def test_overlap_respects_slot_release_and_wave_drain():
     data = workload()
     double = simulate_tile_pipeline(data)
@@ -36,6 +50,42 @@ def test_overlap_respects_slot_release_and_wave_drain():
             assert stages[0, k, 'mte2']['start_cycle'] >= stages[0, k - slots, 'mte1']['end_cycle']
             assert stages[0, k, 'mte1']['start_cycle'] >= stages[0, k - slots, 'cube']['end_cycle']
         assert stages[1, 0, 'mte2']['start_cycle'] == stages[0, None, 'fixpipe']['end_cycle']
+
+
+@pytest.mark.parametrize('buffers', [1, 2])
+@pytest.mark.parametrize('cores,k,cube_rate', [(10, 3, 4), (4, 23, 4), (4, 99, 64)])
+def test_stage_diagnostics_match_per_core_cycle_sets(monkeypatch, buffers, cores, k, cube_rate):
+    data = workload()
+    data.update(matmul={'m': 9, 'n': 17, 'k': k}, input_buffers=buffers, epilogue_cycles_per_tile=11)
+    data['hardware'].update(active_cores=cores, cube_ops_per_cycle=cube_rate)
+    result = simulate_tile_pipeline(data)
+    diag = result['stage_diagnostics']
+    assert diag['basis'] == 'lockstep_wave_estimate'
+    assert diag['modeled_aic_count'] == min(6, cores)
+    assert result['timeline_truncated'] == (k == 99)
+
+    # Brute force every (core, cycle) pair from an uncapped trace.
+    monkeypatch.setattr('supernode_sim.tile_pipeline._TIMELINE_LIMIT', 1000)
+    full = simulate_tile_pipeline(data)
+    assert not full['timeline_truncated']
+    assert full['stage_diagnostics'] == diag
+    names = {'mte2': 'AIC_MTE2', 'mte1': 'AIC_MTE1', 'cube': 'AIC_CUBE', 'fixpipe': 'AIC_FIXP'}
+    occupied = {stage: set() for stage in names}
+    for row in full['timeline']:
+        if row['stage'] in occupied:
+            occupied[row['stage']].update(
+                (core, cycle) for core in range(row['cores'])
+                for cycle in range(row['start_cycle'], row['end_cycle'])
+            )
+    capacity = min(6, cores) * full['pipeline_cycles']
+    util = diag['pipe_utilization']['pipeline_util_summary']
+    cube = occupied['cube']
+    for stage, pipe in names.items():
+        busy = occupied[stage]
+        assert util[pipe]['mean'] == pytest.approx(len(busy) / capacity)
+        if stage != 'cube':
+            expected = len(busy & cube) / len(busy | cube)
+            assert diag['pipeline_overlap'][f'{pipe}_vs_AIC_CUBE'] == pytest.approx(expected)
 
 
 def test_tail_padding_and_partial_wave_do_not_inflate_hbm_or_logical_work():

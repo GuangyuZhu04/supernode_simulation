@@ -1,6 +1,6 @@
 ---
 name: supernode-modeling
-description: Model supernode training and inference with supernode_sim and its editable dashboard. Use for SU/SO topology, packet-level communication, PFC/ECN, Flit/Credit, chip microarchitecture, GEMM tiling, cache and bank conflicts, operator traces, resource sizing, TTFT/TPOT (TPOP), latency-driven TP/SP/EP and minimum-SU searches, or calibration. Covers L0–L4 training projections for 10T/20T MoE on 100k–200k cards, Ascend 950, Kimi K3, weak scaling, HSDP, pretraining fault recovery and Effective MFU, SFT, DPO, PPO/GRPO, megakernel, prefill/decode disaggregation, DSpark, CSA/HCA/KDA, quantization, checkpoint/offload and Adam/Muon.
+description: Model supernode training and inference with supernode_sim and its editable dashboard. Use for SU/SO topology, packet-level communication, PFC/ECN, Flit/Credit, chip microarchitecture, GEMM tiling, cache and bank conflicts, operator traces, resource sizing, TTFT/TPOT (TPOP), latency-driven TP/SP/EP and minimum-SU searches, or calibration. Covers Ascend 950, CANN NPUSim/cannsim reports, AIC/AIV pipelines, L0–L4 training projections for 10T/20T MoE on 100k–200k cards, Kimi K3, weak scaling, HSDP, pretraining fault recovery and Effective MFU, SFT, DPO, PPO/GRPO, megakernel, prefill/decode disaggregation, DSpark, CSA/HCA/KDA, quantization, checkpoint/offload and Adam/Muon.
 ---
 
 # 超节点资源与通信建模
@@ -49,6 +49,7 @@ python -m supernode_sim simulate examples/demo_inference.yaml -o outputs/demo-in
 
 - **通信包级仿真（packet level）**。研究分包、短尾包、汇聚排队或逐跳流水时配置 `hardware.packet_simulation`。先用 `estimate.packet_plan` 核对规模，再用普通 `simulate` 查看 `packet_hops.csv`、链路积压和最后一包交付时刻。区分端点 payload、含头逐跳字节和关键路径时间。[包级调度与校验](references/packet-simulation.md)
 - **硬件微架构**。从编译实现确认 GEMM 的 M/N/K、tile、核数、时钟和搬运路径。用 `build_tile_pipeline.py` 检查片上容量、尾块、单双缓冲和流水依赖，再绑定到匹配的父算子。其他算子按实际实现用子算子 trace、微基准或 NPUSim 校准。[分块流水与双卡联合示例](references/tile-pipeline.md)
+- **Ascend 950 芯片仿真**。缺少运行报告时，可用 [NPUSim v100 参数与 BF16 算例](references/npusim-v100.md) 做敏感性分析。已有报告时分开检查物理核、AIC/AIV 子核、流水忙时与重叠率。分析器常量仅用于明确标注的假设，不能据此改写目标 SKU 的峰值或时钟。
 - **联合分析**。分别运行基线、仅分包、仅细化计算和两项同时开启的场景。对比步时或 TTFT/TPOT、命中范围、瓶颈链路和关键路径。两项可能经 HBM 争用或依赖相互影响，最终时延取联合调度结果。合成输入只验证机制，误差用同条件留出数据评估。
 
 ## 按问题选择资料和命令
@@ -67,6 +68,8 @@ python -m supernode_sim simulate examples/demo_inference.yaml -o outputs/demo-in
 ### 训练扩展与故障恢复
 
 对 10T/20T MoE、10 万/20 万卡的多级训练仿真，优先用 [`training-fidelity` 分级推算](references/training-fidelity.md)。L0 看资源下界，L1 看依赖与通信暴露，L2 看分块与分包，L3 看缓存、Bank 冲突与 PFC/ECN，L4 看微操作、HBM 行访问、跨 Die、Flit/Credit 和可选能耗。独立清单走 CLI，调用 `scripts/benchmark_training_fidelity.py` 验证主机开销。明确区分全步推算与局部采样，需要逐卡轨迹时另选代表性小图。
+
+Ascend 多机训练用 `training-fidelity` 的 `--ascend-profile examples/npu_sim/ascend-v100.yaml` 或清单内 `ascend`，保留无该选项的基线。L1–L4 可按阶段和调用数接入本地 FP8 GEMM 的 NPUSim CA 窗口。用 `ascend_pipelines.csv`、暴露通信和整步时延一起解释变化。[五级接入与校准范围](references/training-fidelity.md#ascend-多机训练)
 
 需要分级单步算子占比或 Chrome/Perfetto Trace 时，交付 `timeline.json` 或 `traces/*.trace.json`、`operator_trace.html` 和 `operator_breakdown.csv`。L0 按限制资源解释下界，L1–L4 按计算与暴露通信解释整步。单独标明子算子估算及其分摊依据。[单步算子 Trace](references/training-fidelity.md#单步算子-trace)
 
@@ -123,7 +126,7 @@ python -m supernode_sim simulate examples/demo_inference.yaml -o outputs/demo-in
 | HCCL/msprof 数据或新 Ascend 环境 | 用 `build_runtime_calibration.py` 分环境建模，在同条件已测 payload 区间内插值。报告精确匹配、插值和未覆盖范围。[多环境适配](references/ascend-runtime-adaptation.md) · [实测采集](references/ascend-measurement-sources.md) |
 | 算子 trace 或其他训练 / 推理仿真器 | 用 `hardware.kernel_traces` 按阶段、矩阵维度和逐请求长度展开子算子，按匹配的 profile 校准。[参考仿真器映射](references/reference-simulators.md) · [子算子执行描述](references/operator-traces.md) |
 | DavidV100 MicroBenchmark | 在有测量依据的子算子填 `resource_demands` 与 `dependency_floor_s`。先合并同一物理资源的需求，对独立资源取最大值，保留 HBM 争用。结论限定于对应芯片和测试条件。[DavidV100 微架构](references/david-v100-microarchitecture.md) |
-| NPUSim/cannsim 算子报告 | 用 `build_npu_sim_calibration.py` 将单次 launch 的 CA summary 按 shape、tiling、layout 和 binary 身份绑定到子算子。PV 用于功能验证，报告中分别标注仿真器预测、合成值和实测值。[NPU 算子仿真接入](references/npu-simulator.md) |
+| NPUSim/cannsim 算子报告 | 先用 `build_npu_sim_calibration.py --analyze --summary` 检查单次 launch。缺频率时用 `--kernel-db` 核对同次记录。只将通过正确性、覆盖与实现身份核验的 CA 窗口绑定到子算子。PV 仅用于功能验证。[报告、DB 与校准](references/npu-simulator.md) · [流水与瓶颈诊断](references/npusim-v100.md#从报告定位差异) |
 
 ## 大型仿真与断点恢复
 

@@ -1,0 +1,23 @@
+{
+  "hardware_name": "NPUSim-v100-reference-assumptions",
+  "source": "Analytical BF16 example using CANN npu-simulator 540f1ade80bdaa20d4b88eeb3916bb20a4271bc1 profiler constants. Assumes full buffers, serialized MTE1 A/B, OUT as HBM and decimal GB/s for shared rates. Synthetic shape, no CA run or hardware measurement. See references/npusim-v100.md.",
+  "dtype": "bf16",
+  "matmul": {"m": 896, "n": 640, "k": 1024},
+  "tile": {"m": 128, "n": 128, "k": 64},
+  "input_buffers": 2,
+  "epilogue_cycles_per_tile": 0,
+  "hardware": {
+    "clock_hz": 1650000000,
+    "active_cores": 32,
+    "cube_ops_per_cycle": 8192,
+    "mte2_bytes_per_cycle": 128,
+    "mte1_bytes_per_cycle": 256,
+    "fixpipe_bytes_per_cycle": 128,
+    "hbm_Bps": 1638400000000,
+    "l2_Bps": 5427200000000,
+    "l1_bytes": 524288,
+    "l0a_bytes": 65536,
+    "l0b_bytes": 65536,
+    "l0c_bytes": 262144
+  }
+}
