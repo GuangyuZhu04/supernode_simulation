@@ -73,7 +73,8 @@ def local_peer_fraction(size, stride, su, cards):
 
 
 def healthy(model, inv, hw, assumptions, schedule, work, *, cards, su, rtt_us, ep, fsdp,
-            mapping, ddr=False, hbm_limit=None, aggregate_only=False, describe_templates=False, probes=None):
+            mapping, ddr=False, hbm_limit=None, aggregate_only=False, describe_templates=False, probes=None,
+            weight_dtype='fp8', gradient_dtype='bf16'):
     """Useful model FLOPs, roofline operators, collective service and simultaneous reserved buffers."""
     layers, h = model.layers, model.hidden
     cp = work['cp']
@@ -89,11 +90,16 @@ def healthy(model, inv, hw, assumptions, schedule, work, *, cards, su, rtt_us, e
                     (routed/(ep*layers) if expert_degree > 1 else 0))
     tile, chunks = min(schedule.attention_tiles, work['local_sequence_length']), min(schedule.moe_chunks, max(1, int(local)))
     kv = 4 * inv['kv_width'] * work['sequence_length']
-    resident = {'fp8_weights': owned, 'fp8_block_scales': owned/32, 'bf16_gradients': 2*owned,
+    weight_width = {'fp8': 1, 'bf16': 2}[weight_dtype]
+    gradient_width = {'bf16': 2, 'fp32': 4}[gradient_dtype]
+    gather_width = weight_width + (1/32 if weight_dtype == 'fp8' else 0)
+    resident = {weight_dtype+'_weights': weight_width*owned,
+                'fp8_block_scales': owned/32 if weight_dtype == 'fp8' else 0,
+                gradient_dtype+'_gradients': gradient_width*owned,
                 'master_fp32': 0 if ddr else 4*owned, 'adam_m_v': 0 if ddr else 8*owned,
                 'runtime_workspace': assumptions.runtime_bytes,
-                'gather_and_prefetch': min(layers, 1+schedule.prefetch_layers)*gather_layer*(1+1/32),
-                'unsharded_gradient': 2*gather_layer,
+                'gather_and_prefetch': min(layers, 1+schedule.prefetch_layers)*gather_layer*gather_width,
+                'unsharded_gradient': gradient_width*gather_layer,
                 'layer_checkpoint_inputs': layers*local*h*2,
                 'attention_kv_panels': kv*min(2,tile)/tile,
                 'attention_q_output': local*h*4,
@@ -109,16 +115,17 @@ def healthy(model, inv, hw, assumptions, schedule, work, *, cards, su, rtt_us, e
     flops_rate = hw.fp8_flops*assumptions.compute_efficiency
     hbm_rate = hw.hbm_Bps*assumptions.hbm_efficiency
     # Full layer activation checkpointing adds one forward replay. Only useful F+B enters MFU.
+    parameter_io = 2*weight_width + gradient_width
     demands = {
-        'dense_and_shared': (8*(act-active_expert)*local, 4*dense + 8*layers*local*h),
+        'dense_and_shared': (8*(act-active_expert)*local, parameter_io*dense + 8*layers*local*h),
         'causal_attention': (16*h*layers*pairs, 4*layers*(kv+local*h*4)),
-        'routed_experts': (8*active_expert*local, 4*routed/ep + 16*layers*local*model.top_k*(h+model.intermediate)),
+        'routed_experts': (8*active_expert*local, parameter_io*routed/ep + 16*layers*local*model.top_k*(h+model.intermediate)),
         'adam': (15*owned, 28*owned)}
     compute_s = {name: flops/(flops_rate*(assumptions.fp32_to_fp8_peak if name == 'adam' else 1))
                  for name, (flops, _) in demands.items()}
     operator = {name: max(compute_s[name], size/hbm_rate) for name, (_, size) in demands.items()}
     useful_flops = 6*act*valid + 12*h*layers*work['useful_pairs']/cards
-    gradient_bytes = 2*owned
+    gradient_bytes = gradient_width*owned
     ep_stride = 1 if mapping == 'contiguous_ep' else expert_degree
     expert_stride = ep if mapping == 'contiguous_ep' else 1
     traffic = {}
@@ -140,9 +147,9 @@ def healthy(model, inv, hw, assumptions, schedule, work, *, cards, su, rtt_us, e
     # Forward, replay and backward each dispatch and combine distinct routed rows.
     collective('ep_dispatch_combine', ep, ep_stride, 2*local*model.top_k*h/chunks, 6*layers*chunks)
     for family, group, stride, params in [('dense', fsdp, 1, dense), ('expert', expert_degree, expert_stride, routed/ep)]:
-        # A backward gather serves both replay and backward. Gradients use BF16.
-        collective('fsdp_ag_'+family, group, stride, params/layers*(1+1/32), 2*layers)
-        collective('fsdp_rs_'+family, group, stride, 2*params/layers, layers)
+        # A backward gather serves both replay and backward.
+        collective('fsdp_ag_'+family, group, stride, params/layers*gather_width, 2*layers)
+        collective('fsdp_rs_'+family, group, stride, gradient_width*params/layers, layers)
     collective('dp_gradient_ar', cards//fsdp, fsdp, gradient_bytes, 1, phases=2)
     host_time = 24*owned/assumptions.ddr_Bps_per_card if ddr else 0.
     su_total = sum(t['su_bytes'] for t in traffic.values())

@@ -16,6 +16,7 @@ from pathlib import Path
 
 from .config import read_data
 from .engine import max_min_rates
+from .fidelity_kernels import KernelEstimator
 from .fidelity_replay_fabric import Fabric, Link, ReplaySpec, ceildiv
 from .fidelity_replay_graph import compile_graph
 
@@ -61,7 +62,9 @@ class _Port:
 class _Replay:
     def __init__(self, study, case, spec):
         self.spec, self.case = spec, case
-        self.tasks = compile_graph(spec, case)
+        self.kernel_rows = {}
+        self.tasks = compile_graph(spec, case, estimator=KernelEstimator(study),
+                                   kernel_rows=self.kernel_rows)
         self.fabric = Fabric(study, spec, self.tasks, case['cards'])
         self.ports = {name: _Port(link) for name, link in self.fabric.links.items()}
         self.capacities = {('port', k): link.rate for k, link in self.fabric.links.items()}
@@ -113,7 +116,7 @@ class _Replay:
             self.remaining[i] = 1.
         elif task.kind == 'send':
             size = self.fabric.net.payload_bytes
-            width = self.spec.packets_per_event
+            width = self.fabric.widths[i]
             packets = ceildiv(task.payload_bytes, size)
             self.outstanding[i] = ceildiv(packets, width)
             for first in range(0, packets, width):
@@ -190,6 +193,7 @@ class _Replay:
         delivery = self.clock + port.link.latency
         if len(self.hops) < self.spec.trace_limit:
             self.hops.append(dict(op=task.op, src=task.rank, dst=task.dst, sl=task.sl, chunk=task.chunk,
+                                  channel=task.channel,
                                   round=task.round, packet=unit.packet, count=unit.count, hop=unit.hop,
                                   port=key, domain=port.link.domain, arrival_s=unit.arrival,
                                   start_s=unit.start, end_s=self.clock, delivery_s=delivery,
@@ -271,24 +275,44 @@ class _Replay:
                 continue
             tx[task.op, task.rank] += task.payload_bytes
             rx[task.op, task.dst] += task.payload_bytes
+            released = self.ended[self.gates[task.op,task.rank]]
+            peer = self.ended[self.gates[task.op,task.dst]]
+            packets = ceildiv(task.payload_bytes, self.fabric.net.payload_bytes)
             messages.append(dict(op=task.op, src=task.rank, dst=task.dst, sl=task.sl, chunk=task.chunk,
+                                 channel=task.channel, packets_per_event=self.fabric.widths[i],
+                                 source_ready_s=released, peer_ready_s=peer,
+                                 peer_gap_s=max(0.,peer-released) if not task.round else 0.,
+                                 route=[link.name for link in self.fabric.paths[i]],
                                  round=task.round, payload_bytes=task.payload_bytes,
                                  start_s=self.begun[i], first_tx_s=self.first_tx[i], end_s=self.ended[i],
-                                 packets=ceildiv(task.payload_bytes, self.fabric.net.payload_bytes)))
+                                 packets=packets, wire_byte_hops=sum(
+                                     self.fabric.wire(link,task.payload_bytes,packets)
+                                     for link in self.fabric.paths[i])))
         for op in self.spec.operations:
+            first = min(self.ended[self.gates[op.name,rank]] for rank in op.ranks)
+            last = max(self.ended[self.gates[op.name,rank]] for rank in op.ranks)
             for rank in op.ranks:
                 gate = self.gates[op.name, rank]
                 task = self.tasks[gate]
                 local = max(task.ready_s, self.ended.get(task.stream_dep, 0.))
+                details = self.kernel_rows.get(op.name, {})
                 operations.append(dict(op=op.name, kind=op.kind, rank=rank, stream=op.stream, sl=op.sl,
                                        ready_s=task.ready_s, local_ready_s=local, start_s=self.ended[gate],
                                        end_s=self.ended[self.done[op.name, rank]],
                                        dependency_wait_s=self.ended[gate] - local,
+                                       group_ready_skew_s=last-first, last_ready_s=last,
+                                       kernel_kind=details.get('kind'), kernel_s=details.get('service_s'),
+                                       kernel_hbm_bytes=details.get('hbm_bytes'),
                                        sent_bytes=tx[op.name, rank], received_bytes=rx[op.name, rank]))
         ports = [p.report() for p in self.ports.values()]
         summary = {key: self.ledger[key] for key in ('messages', 'packets', 'packet_hops',
                                                       'events', 'payload_bytes', 'wire_byte_hops')}
         summary.update(window_s=max(self.ended.values()), reference_step_s=self.case['step_time_s'],
+                       bundle_policy=self.spec.bundle_policy,
+                       guarded_ports=sorted(self.fabric.exact_ports),
+                       min_bundle_packets=min(self.fabric.widths.values(),default=0),
+                       max_bundle_packets=max(self.fabric.widths.values(),default=0),
+                       max_group_skew_s=max(r['group_ready_skew_s'] for r in operations),
                        ranks=len({x['rank'] for x in operations}), operations=len(operations),
                        max_queue_s=max((p['max_queue_s'] for p in ports), default=0.),
                        credit_stall_s=sum(p['credit_stall_s'] for p in ports),
@@ -298,6 +322,7 @@ class _Replay:
                     rates=dict(hbm_Bps=self.fabric.hbm, access_Bps=self.fabric.access,
                                domain_Bps=self.fabric.rates, su_size=self.fabric.su),
                     summary=summary, operations=operations, messages=messages, ports=ports, hops=self.hops,
+                    kernel_details=self.kernel_rows,
                     port_sl=[dict(port=key, sl=sl, **v) for (key, sl), v in sorted(self.sl_ledger.items())])
 
 

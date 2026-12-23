@@ -16,6 +16,7 @@ from .fidelity_ascend import (COMPUTE_DEFAULTS, AscendSpec, apply_captures, fide
                               load_captures, representative_shapes, resolve_rates)
 from .fidelity_compute import ComputeSpec, compute_probe
 from .fidelity_energy import EnergySpec, project_energy
+from .fidelity_kernels import OperatorModel, training_services
 from .fidelity_network import NetworkSpec, network_probe
 from .fidelity_trace import step_trace
 
@@ -46,6 +47,7 @@ class FidelityStudy(Spec):
     network: NetworkSpec = Field(default_factory=NetworkSpec)
     energy: EnergySpec | None = None
     ascend: AscendSpec | None = None
+    operator_model: OperatorModel | None = None
     _captures: list[dict] = PrivateAttr(default_factory=list)
     _capture_scope: dict | None = PrivateAttr(default=None)
 
@@ -77,19 +79,25 @@ class FidelityStudy(Spec):
             raise ValueError('cards must be distinct exact multiples of su_size, fsdp and CP')
         if self.ascend and self.compute.active_cores > 32:
             raise ValueError('npusim_v100 models up to 32 participating AICs per chip')
+        if self.operator_model and self.ascend and self.ascend.kernels:
+            raise ValueError('CA captures target the legacy representative shapes; use separate studies')
         return self
 
 
-def load_fidelity_study(manifest, *, ascend_profile=None, targets_only=False):
+def load_fidelity_study(manifest, *, ascend_profile=None, operator_profile=None, targets_only=False):
     """Resolve external captures once, relative to the study rather than the CLI cwd."""
     if isinstance(manifest, FidelityStudy):
-        if ascend_profile is not None:
-            raise ValueError('Apply --ascend-profile before resolving the study')
+        if ascend_profile is not None or operator_profile is not None:
+            raise ValueError('Apply profiles before resolving the study')
         return manifest
     base = Path.cwd()
     if isinstance(manifest, (Path, str)):
         base = Path(manifest).resolve().parent
         manifest = read_data(manifest)
+    if operator_profile is not None:
+        if manifest.get('operator_model') is not None:
+            raise ValueError('Use either inline operator_model or --operator-profile, not both')
+        manifest = {**manifest, 'operator_model': read_data(operator_profile)}
     if ascend_profile is not None:
         if manifest.get('ascend') is not None:
             raise ValueError('Use either inline ascend or --ascend-profile, not both')
@@ -116,8 +124,15 @@ class _Probes:
         self.study, self.name, self.level = study, name, level
         self.kernels, self.paths = {}, {}
         self.calibration = None
+        self.details = []
+        self.typed_probes = {}
+        self.replacements = {}
 
     def operators(self, work, baseline, peak, bandwidth):
+        if self.study.operator_model is not None:
+            services, _, self.details, self.typed_probes = training_services(
+                self.study, self.name, self.level, work, baseline['adam'])
+            return services
         # Rate proxies for projection GEMMs, QK panels, and one expert. The
         # number of identical launches is implicit in each family's FLOPs.
         shapes = representative_shapes(self.study, self.study.models[self.name]) if self.level >= 2 else {}
@@ -164,25 +179,27 @@ class _Probes:
                 probe.update(rounds=rounds, payload_bytes=amount/rounds, latency_s=latency)
                 self.paths[key+'.'+domain] = probe
                 services[key] += (probe['service_s']-latency)*rounds
+        for key, (fraction, replacement_s) in self.replacements.items():
+            services[key] = services[key] * (1 - fraction) + replacement_s
         return services
 
     def diagnostics(self):
         report = dict(compute_probes=self.kernels, network_probes=self.paths,
                     projected_packets=sum(t['packet_count']*t['rounds'] for t in self.paths.values()),
                     projected_wire_bytes=sum(t['wire_bytes']*t['rounds'] for t in self.paths.values()))
+        kernels = (self.typed_probes or self.kernels).values()
         if self.level >= 3:
-            cache = [p['cache'] for p in self.kernels.values()]
+            cache = [p['cache'] for p in kernels]
             paths = self.paths.values()
             report['sample_metrics'] = dict(
                 l2_hit_fraction=1 - sum(c['sampled_misses'] for c in cache)/sum(c['sampled_accesses'] for c in cache),
-                bank_conflict_cycles=sum(p['vector']['bank_conflict_cycles'] for p in self.kernels.values()),
+                bank_conflict_cycles=sum(p['vector']['bank_conflict_cycles'] for p in kernels),
                 peak_buffer_bytes=max((p['peak_buffer_bytes'] for p in paths), default=0),
                 pfc_pauses=sum(p['pfc_pauses'] for p in paths),
                 ecn_marks=sum(p['ecn_marks'] for p in paths),
                 upstream_holds=sum(p['upstream_holds'] for p in paths),
                 min_rate_fraction=min((p['min_rate_fraction'] for p in paths), default=1.))
         if self.level == 4:
-            kernels = self.kernels.values()
             controllers = [p['controller'] for p in kernels]
             fills = sum(p['cache']['sampled_misses'] for p in kernels)
             report['sample_metrics'].update(
@@ -235,7 +252,7 @@ def phase_graph(perf):
     return graph
 
 
-def run_case(study: FidelityStudy, name: str, cards: int, level: str) -> dict:
+def run_case(study: FidelityStudy, name: str, cards: int, level: str, *, _feedback=None) -> dict:
     if level not in LEVELS or cards not in study.cards or name not in study.models:
         raise ValueError('Choose a supported level and a model/card count in the manifest')
     if study._captures and study._capture_scope != study.capture_scope():
@@ -248,12 +265,45 @@ def run_case(study: FidelityStudy, name: str, cards: int, level: str) -> dict:
     if study.ascend and len(study._captures) != len(study.ascend.kernels):
         raise ValueError('Use load_fidelity_study to verify Ascend capture files before running cases')
     probe_level = int(level[1:])
-    probes = _Probes(study, name, probe_level) if probe_level >= 2 or (probe_level == 1 and chip) else None
+    probes = (_Probes(study, name, probe_level)
+              if probe_level >= 2 or (probe_level == 1 and (chip or study.operator_model)) else None)
+    if _feedback:
+        if level != 'L4':
+            raise ValueError('Replay feedback is only available for L4')
+        probes.replacements = {_feedback['target']: (_feedback['coverage'], _feedback['replacement_s'])}
     perf, _ = healthy(model, inv, hw, rates, study.schedule, work, cards=cards, su=study.su_size,
                       rtt_us=hw.su_rtt_us[study.su_size], ep=study.ep, fsdp=study.fsdp,
                       mapping=study.mapping, aggregate_only=level == 'L0', describe_templates=True,
-                      probes=probes)
+                      probes=probes,
+                      weight_dtype=study.operator_model.weight_dtype if study.operator_model else 'fp8',
+                      gradient_dtype=study.operator_model.gradient_dtype if study.operator_model else 'bf16')
     if perf['status'] == 'feasible':
+        if study.operator_model:
+            ledger = perf['operator_work_per_rank']
+            if level == 'L0':
+                _, compute, rows, _ = training_services(study, name, 0, ledger, 0.)
+                bandwidth = hw.hbm_Bps * rates.hbm_efficiency
+                memory = {key: v['hbm_bytes']/bandwidth for key,v in ledger.items()}
+                perf['resource_service_by_operator_s'].update(compute=compute, hbm=memory)
+                perf['resource_bounds_s'].update(compute=sum(compute.values()), hbm=sum(memory.values()))
+                perf['hbm_access_bytes'] = sum(v['hbm_bytes'] for v in ledger.values())
+                perf['step_time_s'] = max(perf['resource_bounds_s'].values())
+                perf['mfu'] = perf['training_flops_per_step']/(cards*hw.fp8_flops*perf['step_time_s'])
+            else:
+                rows = probes.details
+            perf['kernel_details'] = rows
+            perf['precision'] = dict(weight=study.operator_model.weight_dtype,
+                                     gradient=study.operator_model.gradient_dtype)
+            # Full recompute has four forward-equivalent passes. Only three
+            # are useful training FLOPs. Use installed, not effective, peaks.
+            if (study.operator_model.weight_dtype == 'bf16' or
+                    'bf16' in study.operator_model.role_dtype.values()):
+                rates_by_type = dict(fp8=hw.fp8_flops,
+                    bf16=min(hw.fp8_flops/2, study.operator_model.bf16_peak_flops or hw.fp8_flops/2))
+                ideal = sum(.75*r['flops']*r['calls']/rates_by_type[r.get('dtype',study.operator_model.weight_dtype)]
+                            for r in rows if not r['auxiliary'])
+                perf.update(mfu=ideal/perf['step_time_s'],mfu_basis='useful_time_at_dtype_peaks',
+                            mfu_peaks=rates_by_type)
         if level != 'L0':
             perf['phase_graph'] = phase_graph(perf)
             perf['hbm_access_bytes'] = sum(d['hbm_bytes'] for d in perf['operator_work_per_rank'].values())
@@ -270,19 +320,27 @@ def run_case(study: FidelityStudy, name: str, cards: int, level: str) -> dict:
     counters = {key: sum(p.get(key, 0) for p in samples) for key in
                 ('sampled_tiles', 'sampled_packets', 'sampled_events', 'sampled_flits',
                  'sampled_accesses', 'sampled_instructions')}
+    if 'kernel_details' in perf:
+        unique = {(r['implementation'],r['phase'],r['m'],r['n'],r['k']): r
+                  for r in perf['kernel_details'] if r['kind']=='gemm'}
+        for key in ('sampled_tiles','sampled_accesses','sampled_instructions'):
+            counters[key] += sum(r.get(key, 0) for r in unique.values())
     result = dict(model=name, cards=cards, level=level, inventory=inv, workload=work,
                   outer_dp=cards//study.fsdp, su_count=cards//study.su_size,
                   expansion=dict(rank_templates=1, layer_templates=min(model.layers, 3),
                                  phase_nodes=len(perf.get('phase_graph', {})), **counters),
                   **perf)
+    if _feedback:
+        from .fidelity_feedback import reconcile_traffic
+        reconcile_traffic(study, result, _feedback)
     if level == 'L4' and study.energy is not None and perf['status'] == 'feasible':
         result['energy'] = project_energy(study.energy, result)
     result['operator_trace'] = step_trace(result)
     return result
 
 
-def run_training_fidelity(manifest, levels=None, *, ascend_profile=None, l4_replay=None):
-    study = load_fidelity_study(manifest, ascend_profile=ascend_profile)
+def run_training_fidelity(manifest, levels=None, *, ascend_profile=None, operator_profile=None, l4_replay=None):
+    study = load_fidelity_study(manifest, ascend_profile=ascend_profile, operator_profile=operator_profile)
     levels = list(LEVELS) if levels is None else list(levels)
     if not levels or len(set(levels)) != len(levels) or set(levels) - LEVELS.keys():
         raise ValueError(f'Choose distinct levels from {list(LEVELS)}')
@@ -295,7 +353,17 @@ def run_training_fidelity(manifest, levels=None, *, ascend_profile=None, l4_repl
         result['npusim_captures'] = deepcopy(study._captures)
     if l4_replay is not None:
         from .fidelity_replay import run_l4_replay
-        result['l4_replay'] = run_l4_replay(study, cases, l4_replay)
+        window = run_l4_replay(study, cases, l4_replay)
+        result['l4_replay'] = window
+        if window['config'].get('step_feedback'):
+            from .fidelity_feedback import aggregate_binding
+            index = next(i for i,c in enumerate(cases) if c['level']=='L4' and
+                         c['model']==window['model'] and c['cards']==window['cards'])
+            reference = cases[index]
+            feedback = aggregate_binding(reference, window)
+            cases[index] = run_case(study, reference['model'], reference['cards'], 'L4', _feedback=feedback)
+            result['l4_reference'] = reference
+            window['step_feedback'] = cases[index]['replay_feedback']
     return result
 
 
@@ -358,10 +426,12 @@ def write_fidelity_report(result, output):
     (directory / 'result.json').write_text(
         json.dumps(result, indent=2, ensure_ascii=False, allow_nan=False), encoding='utf-8')
     cfg = result['config']
+    precision = cfg.get('operator_model') or {}
     lines = ['# 分级 MoE 训练仿真', '', cfg['source']['description'], '',
              f"每个 SU 有 {cfg['su_size']:,} 卡，FSDP 域 {cfg['fsdp']:,} 卡，EP {cfg['ep']}。"
              f"完整序列 {cfg['sequence_length']:,}，每卡 {cfg['local_sequence_length']:,} token。",
-             '均衡代表卡，TP=PP=1，FP8 权重、BF16 梯度、Adam 和整层重算。按形状计算参数，'
+             f"均衡代表卡，TP=PP=1，{precision.get('weight_dtype','fp8').upper()} 权重、"
+             f"{precision.get('gradient_dtype','bf16').upper()} 梯度、Adam 和整层重算。按形状计算参数，"
              '卡数为实际参训数。L0 吞吐与 MFU 仅为乐观上界。', '']
     lines += [f'- **{k}** {v}' for k, v in result['levels'].items()]
     if 'l4_replay' in result:
@@ -372,11 +442,31 @@ def write_fidelity_report(result, output):
         lines += ['', '## L4 多卡通信离散事件窗口', '',
                   f"{window['model']} · {summary['ranks']} 张参与卡 · "
                   f"窗口 {summary['window_s']*1e6:,.3f} μs，{summary['packets']:,} 包。"
-                  '独立窗口保留逐卡依赖，未加到整步预测中。', '',
+                  + ('按声明的同组数据量替换后重新调度。' if window.get('step_feedback') else
+                     '独立窗口保留逐卡依赖，未加到整步预测中。'), '',
                   '[交互回放](l4_replay/replay.html) · [窗口报告](l4_replay/report.md) · '
                   '[Chrome Trace](l4_replay/timeline.json)']
+        if 'step_feedback' in window:
+            f = window['step_feedback']
+            lines += ['', f"Rank {f['rank']} 的 {f['target']} 覆盖 {f['coverage']:.2%} 的发送量。"
+                      f"原步时 {f['reference_step_s']*1e3:.4f} ms，"
+                      f"替换后 {f['adjusted_step_s']*1e3:.4f} ms。"
+                      '原步保留在 l4_reference，网络探针保留原样本，投影包数与逐跳流量按覆盖量更新。']
     if cfg.get('ascend'):
         lines += _ascend_report(result, directory)
+    if cfg.get('operator_model'):
+        rows = [dict(model=c['model'], cards=c['cards'], level=c['level'], **r)
+                for c in result['cases'] for r in c.get('kernel_details', ())]
+        if rows:
+            with (directory/'kernel_breakdown.csv').open('w', encoding='utf-8-sig', newline='') as handle:
+                writer = csv.DictWriter(handle, fieldnames=list(dict.fromkeys(k for r in rows for k in r)))
+                writer.writeheader()
+                writer.writerows(rows)
+            lines += ['', '## 形状与融合算子', '', cfg['operator_model']['source']['description'],
+                      '使用实际投影维度、分组专家和分块 FlashAttention。'
+                      '[单次工作量、服务时间与每卡调用数](kernel_breakdown.csv) 按级别分列。'
+                      '整族仍保留基础流式访存下界，额外算子单独计费。'
+                      'L0 只计算资源下界。计算效率须按实现与矩阵形状验证。']
     lines += ['', '## 一步训练的算子 Trace', '',
               '[交互查看算子占比](operator_trace.html) · [算子明细 CSV](operator_breakdown.csv)', '']
     if any(trace_files):
@@ -445,7 +535,7 @@ def write_fidelity_report(result, output):
     sampled = [c for c in scheduled if 'compute_probes' in c]
     if sampled:
         lines += ['', '## 实际采样与全步推算', '',
-                  '按代表矩阵的单位 FLOP 服务时间和每轮平均消息推算。每卡包数及含头逐跳字节是整步推算值，'
+                  '按算子工作量和每轮平均消息推算。每卡包数及含头逐跳字节是整步推算值，'
                   '队列及控制计数只覆盖样本。完整明细见 result.json 的 compute_probes 和 network_probes。',
                   '', '| 模型 | 卡数 | 级别 | 采样 tile | 采样包 | 网络采样事件 | 推算包数/卡 | 逐跳 GB/卡 |',
                   '|---|---:|---|---:|---:|---:|---:|---:|']

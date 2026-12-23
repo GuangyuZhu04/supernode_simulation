@@ -12,6 +12,7 @@ from typing import Annotated, Literal
 from pydantic import Field, StrictInt, StrictStr, field_validator, model_validator
 
 from .config import Source, Spec
+from .fidelity_kernels import Kernel
 
 
 _Label = Annotated[StrictStr, Field(pattern=r'\S')]
@@ -23,7 +24,7 @@ _Family = Literal['dense_and_shared', 'causal_attention', 'routed_experts', 'ada
 
 class Op(Spec):
     name: _Label
-    kind: Literal['compute', 'allgather', 'reducescatter', 'allreduce', 'alltoallv']
+    kind: Literal['compute', 'barrier', 'allgather', 'reducescatter', 'allreduce', 'alltoallv']
     ranks: list[_Nonnegative] = Field(min_length=1)
     stream: _Label
     after: list[_Label] = Field(default_factory=list)
@@ -33,6 +34,8 @@ class Op(Spec):
     hbm_bytes: _Nonnegative | None = None
     family: _Family | None = None
     fraction: float | None = Field(default=None, strict=True, gt=0, le=1)
+    kernel: Kernel | None = None
+    rings: list[list[_Nonnegative]] = Field(default_factory=list, max_length=64)
     shard_bytes: _Count | None = None
     matrix_bytes: list[list[_Nonnegative]] | None = None
 
@@ -60,14 +63,24 @@ class Op(Spec):
             raise ValueError('Duplicate after dependency')
         explicit = self.duration_us is not None or self.hbm_bytes is not None
         derived = self.family is not None or self.fraction is not None
+        if self.rings:
+            if self.kind not in ('reducescatter', 'allgather', 'allreduce'):
+                raise ValueError('Only ring collectives take rings')
+            if self.shard_bytes is None or self.shard_bytes < len(self.rings):
+                raise ValueError('Each ring needs at least one shard byte')
+            if any(len(r) != n or set(r) != set(self.ranks) for r in self.rings):
+                raise ValueError('Each channel must be a permutation of ranks')
         if self.kind == 'compute':
             if self.shard_bytes is not None or self.matrix_bytes is not None or self.sl:
                 raise ValueError('compute does not take communication settings')
-            if explicit == derived or (explicit and self.duration_us is None) or (
+            if sum((explicit, derived, self.kernel is not None)) != 1 or (explicit and self.duration_us is None) or (
                     derived and (self.family is None or self.fraction is None)):
-                raise ValueError('compute requires either duration_us with optional hbm_bytes or family and fraction')
-        elif explicit or derived or n < 2:
+                raise ValueError('compute requires one of duration_us, family and fraction, or kernel')
+        elif explicit or derived or self.kernel is not None or n < 2:
             raise ValueError('A collective requires at least two ranks and no compute parameters')
+        elif self.kind == 'barrier':
+            if self.matrix_bytes is not None or self.shard_bytes is not None or self.sl:
+                raise ValueError('Barrier has no payload or SL')
         elif self.kind == 'alltoallv':
             matrix = self.matrix_bytes
             if (self.shard_bytes is not None or matrix is None or len(matrix) != n
@@ -77,16 +90,24 @@ class Op(Spec):
             raise ValueError('Ring operations require only shard_bytes (per rank)')
         return self
 
+    def channels(self):
+        rings = self.rings or [self.ranks]
+        each, tail = divmod(self.shard_bytes, len(rings))
+        for channel, ranks in enumerate(rings):
+            yield channel, ranks, each + (channel < tail)
+
     def node_count(self, width):
         n = len(self.ranks)
         if self.kind == 'compute':
             return 3 * n
+        if self.kind == 'barrier':
+            return 2 * n + 1
         if self.kind == 'alltoallv':
             sends = sum((amount + width - 1) // width for i, row in enumerate(self.matrix_bytes)
                         for j, amount in enumerate(row) if i != j)
         else:
             rounds = (n - 1) * (2 if self.kind == 'allreduce' else 1)
-            sends = n * rounds * ((self.shard_bytes + width - 1) // width)
+            sends = n * rounds * sum((amount + width - 1) // width for _, _, amount in self.channels())
         return 2 * n + sends
 
 
@@ -122,7 +143,7 @@ class GraphSpec(Spec):
 
 @dataclass(frozen=True, slots=True)
 class Task:
-    kind: Literal['gate', 'compute', 'send', 'done']
+    kind: Literal['gate', 'compute', 'send', 'sync', 'done']
     op: str
     rank: int
     deps: tuple[int, ...]
@@ -135,6 +156,7 @@ class Task:
     sl: int = 0
     chunk: int = 0
     round: int = 0
+    channel: int = 0
 
 
 def _compute(op, case):
@@ -153,10 +175,10 @@ def _messages(op, width, gates, tasks, local):
     ranks = op.ranks
     n = len(ranks)
 
-    def emit(src, dst, amount, step, chunk, prior=()):
+    def emit(src, dst, amount, step, chunk, prior=(), channel=0):
         eid = len(tasks)
         tasks.append(Task('send', op.name, src, (gates[src], gates[dst], *prior),
-                          dst=dst, payload_bytes=amount, sl=op.sl, chunk=chunk, round=step))
+                          dst=dst, payload_bytes=amount, sl=op.sl, chunk=chunk, round=step, channel=channel))
         local[src].append(eid)
         local[dst].append(eid)
         return eid
@@ -172,18 +194,19 @@ def _messages(op, width, gates, tasks, local):
     # AllReduce runs ReduceScatter followed by AllGather without a global barrier.
     # The same local send and receive dependencies cross the phase boundary.
     rounds = (n - 1) * (2 if op.kind == 'allreduce' else 1)
-    for chunk, offset in enumerate(range(0, op.shard_bytes, width)):
-        size = min(width, op.shard_bytes - offset)
-        previous = []
-        for step in range(rounds):
-            current = []
-            for i, src in enumerate(ranks):
-                prior = (previous[i - 1], previous[i]) if previous else ()
-                current.append(emit(src, ranks[(i + 1) % n], size, step, chunk, prior))
-            previous = current
+    for channel, ranks, amount in op.channels():
+        for chunk, offset in enumerate(range(0, amount, width)):
+            size = min(width, amount - offset)
+            previous = []
+            for step in range(rounds):
+                current = []
+                for i, src in enumerate(ranks):
+                    prior = (previous[i - 1], previous[i]) if previous else ()
+                    current.append(emit(src, ranks[(i + 1) % n], size, step, chunk, prior, channel))
+                previous = current
 
 
-def compile_graph(spec: GraphSpec, case: dict) -> list[Task]:
+def compile_graph(spec: GraphSpec, case: dict, *, estimator=None, kernel_rows=None) -> list[Task]:
     """Compile only listed participants. The parent fleet is never enumerated."""
     # Sweep callers may have used model_copy(update=...), bypassing Pydantic's
     # validators. Recheck the budget before expanding even the first shard.
@@ -204,8 +227,21 @@ def compile_graph(spec: GraphSpec, case: dict) -> list[Task]:
             gates[rank] = len(tasks)
             tasks.append(Task('gate', op.name, rank, tuple(deps),
                               ready_s=op.ready_us.get(rank, 0.) * 1e-6, stream_dep=stream_dep))
-        if op.kind == 'compute':
-            duration, hbm = _compute(op, case)
+        if op.kind == 'barrier':
+            join = len(tasks)
+            tasks.append(Task('sync', op.name, op.ranks[0], tuple(gates.values())))
+            for rank in op.ranks:
+                local[rank].append(join)
+        elif op.kind == 'compute':
+            if op.kernel is not None:
+                if estimator is None:
+                    raise ValueError('Kernel operations require a KernelEstimator')
+                row = estimator.evaluate(op.kernel)
+                if kernel_rows is not None:
+                    kernel_rows[op.name] = row
+                duration, hbm = row['service_s'], row['hbm_bytes']
+            else:
+                duration, hbm = _compute(op, case)
             for rank in op.ranks:
                 local[rank].append(len(tasks))
                 tasks.append(Task('compute', op.name, rank, (gates[rank],), duration_s=duration, hbm_bytes=hbm))

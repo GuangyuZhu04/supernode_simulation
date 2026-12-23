@@ -31,6 +31,8 @@ class EnergySpec(Spec):
     """Incremental costs above board baseline. External fabric is billed per byte-hop."""
     source: EnergySource
     fp8_pj_per_flop: _Cost
+    bf16_pj_per_flop: _Cost | None = None
+    vector_pj_per_op: _Cost | None = None
     adam_pj_per_flop: _Cost
     hbm_pj_per_byte: _Cost
     fabric_pj_per_byte_hop: _Cost
@@ -59,15 +61,34 @@ def project_energy(spec: EnergySpec, case: dict) -> dict:
     if not all(math.isfinite(v) and v > 0 for v in (seconds, cards, tokens)):
         raise ValueError('Energy projection requires positive step time, cards and effective tokens')
     work, probes = case['operator_work_per_rank'], case['compute_probes']
-    if set(probes) != set(work) - {'adam'}:
+    if 'kernel_details' not in case and set(probes) != set(work) - {'adam'}:
         raise ValueError('Expected a compute probe for each FP8 operator')
     # equivalent_calls scales each family, including forward replay. Count
     # padded executed operations once, not the MFU numerator in addition.
     fp8 = sum(p['executed_flops'] * p['equivalent_calls'] for p in probes.values())
+    bf16 = vector = 0.
+    if 'kernel_details' in case:
+        fp8 = 0.
+        for row in case['kernel_details']:
+            calls = row['calls']
+            ops = row.get('executed_flops',row['flops']) * calls
+            if row['auxiliary'] or row['kind']=='norm':
+                vector += ops
+            elif row['dtype']=='bf16':
+                bf16 += ops
+            else:
+                fp8 += ops
+            vector += row.get('vector_ops',0) * calls
     parts = dict(fp8=fp8 * spec.fp8_pj_per_flop * 1e-12,
                  adam=work['adam']['flops'] * spec.adam_pj_per_flop * 1e-12,
                  hbm=case['hbm_access_bytes'] * spec.hbm_pj_per_byte * 1e-12,
                  static_board=seconds * spec.static_board_w)
+    if bf16:
+        if spec.bf16_pj_per_flop is None:
+            raise ValueError('Detailed BF16 energy requires bf16_pj_per_flop')
+        parts['bf16'] = bf16 * spec.bf16_pj_per_flop * 1e-12
+    if vector and spec.vector_pj_per_op is not None:
+        parts['vector'] = vector * spec.vector_pj_per_op * 1e-12
     board = sum(parts.values())
     fabric = case['projected_wire_bytes'] * spec.fabric_pj_per_byte_hop * 1e-12
     total = cards * (board + fabric)
@@ -79,5 +100,6 @@ def project_energy(spec: EnergySpec, case: dict) -> dict:
                 cluster_power_w=total / seconds, joules_per_token=total / tokens,
                 thermal=_temperature(spec.thermal, seconds, watts) if spec.thermal else None,
                 source=spec.source.model_dump(exclude_none=True),
-                scope='Fixed clock. Board baseline plus FP8, Adam and operator HBM. External fabric '
+                scope=('Vector arithmetic energy not supplied. ' if vector and spec.vector_pj_per_op is None else '') +
+                      'Fixed clock. Board baseline plus modeled arithmetic, Adam and operator HBM. External fabric '
                       'byte-hops contribute to cluster energy only. No cooling or DVFS feedback.')

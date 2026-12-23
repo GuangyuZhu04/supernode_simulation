@@ -1,0 +1,42 @@
+source: {status: assumed, description: 示例的本地算子按形状计费，两条环均分 AG 的分片，卡 4 较晚就绪。}
+model: example
+cards: 8
+bundle_policy: credit_aware
+packets_per_event: 16
+max_bundle_loss: 0.05
+# This opt-in binding models one of four gathers, with no producer/consumer time.
+step_feedback: {target: fsdp_ag_expert, rank: 0, operations: [expert_ag]}
+operations:
+  - name: projection
+    kind: compute
+    ranks: &r [0, 2, 4, 6]
+    stream: core
+    kernel: {kind: gemm, implementation: q_up, dtype: bf16, m: 512, n: 512, k: 256}
+  - name: expert_ag
+    kind: allgather
+    ranks: *r
+    stream: prefetch
+    after: [projection]
+    rings: [[0, 2, 4, 6], [0, 6, 4, 2]]
+    ready_us: {4: 28}
+    shard_bytes: 101376
+  - name: attention
+    kind: compute
+    ranks: *r
+    stream: core
+    kernel: {kind: flash, heads: 4, kv_heads: 2, qk_dim: 64, v_dim: 64, lengths: [128, 384], window: 128}
+  - name: route
+    kind: compute
+    ranks: *r
+    stream: core
+    kernel: {kind: router, elements: 4096, top_k: 2}
+  - name: group_sync
+    kind: barrier
+    ranks: *r
+    stream: core
+  - name: experts
+    kind: compute
+    ranks: *r
+    stream: core
+    after: [expert_ag]
+    kernel: {kind: megamoe, hidden: 256, intermediate: 128, rows: [120, 280, 300, 324]}

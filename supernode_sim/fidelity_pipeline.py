@@ -1,4 +1,4 @@
-"""Bounded FP8 GEMM projection using the operator replay's lockstep wave scheduler."""
+"""Bounded GEMM projection using the operator replay's lockstep wave scheduler."""
 from __future__ import annotations
 
 from collections import Counter
@@ -43,8 +43,9 @@ def _wave_groups(m, n, tm, tn, cores):
 
 
 def ascend_pipeline(spec, *, m, n, k, cube_ops_per_cycle, read_Bps, write_Bps,
-                    epilogue_cycles, level, sync_cycles, issue_cycles, tail_fraction) -> dict:
-    """Project a packed FP8 GEMM with FP32 accumulation, excluding host launch.
+                    epilogue_cycles, level, sync_cycles, issue_cycles, tail_fraction,
+                    input_bytes=1, output_bytes=1) -> dict:
+    """Project a packed GEMM with FP32 accumulation, excluding host launch.
 
     Callers supply effective *chip-wide* read/write rates after cache and
     controller modeling. Each transfer contends only with its per-core path.
@@ -52,6 +53,9 @@ def ascend_pipeline(spec, *, m, n, k, cube_ops_per_cycle, read_Bps, write_Bps,
     execution once issued. Wait counters are diagnostics, never added to
     the makespan a second time.
     """
+    if type(input_bytes) is not int or input_bytes not in (1, 2) or (
+            type(output_bytes) is not int or output_bytes not in (1, 2, 4)):
+        raise ValueError('Invalid GEMM element width')
     if level not in (2, 3, 4) or any(type(v) is not int or v <= 0 for v in (m, n, k)):
         raise ValueError('Expected level 2, 3 or 4 and positive integer GEMM dimensions')
     if any(type(v) not in (int, float) or not isfinite(v) or v <= 0
@@ -64,8 +68,8 @@ def ascend_pipeline(spec, *, m, n, k, cube_ops_per_cycle, read_Bps, write_Bps,
         sync_cycles = issue_cycles = tail_fraction = 0
     tm, tn, tk = spec.tile_m, spec.tile_n, spec.tile_k
     cores, slots = spec.active_cores, spec.input_buffers
-    required = dict(l1_bytes=(tm + tn) * tk * slots, l0a_bytes=tm * tk * slots,
-                    l0b_bytes=tn * tk * slots, l0c_bytes=tm * tn * 4)
+    required = dict(l1_bytes=(tm + tn) * tk * slots * input_bytes, l0a_bytes=tm * tk * slots * input_bytes,
+                    l0b_bytes=tn * tk * slots * input_bytes, l0c_bytes=tm * tn * 4)
     for key, amount in required.items():
         if amount > getattr(spec, key):
             raise ValueError(f'{key} needs {amount} bytes per core, capacity is {getattr(spec, key)}')
@@ -82,7 +86,7 @@ def ascend_pipeline(spec, *, m, n, k, cube_ops_per_cycle, read_Bps, write_Bps,
     sampled = len(widths)
     if tail:
         widths.append((tail, 1))
-    copy = _cycles((tm + tn) * tk, spec.mte1_bytes_per_cycle)
+    copy = _cycles((tm + tn) * tk * input_bytes, spec.mte1_bytes_per_cycle)
     cube = _cycles(2 * tm * tn * tk, cube_ops_per_cycle)
     read_rate, write_rate = read_Bps / spec.clock_hz, write_Bps / spec.clock_hz
     busy, overlap = Counter(), Counter()
@@ -90,10 +94,10 @@ def ascend_pipeline(spec, *, m, n, k, cube_ops_per_cycle, read_Bps, write_Bps,
     templates = list(_wave_groups(m, n, tm, tn, cores))
     for repeat, parts in templates:
         active = sum(c for c, _, _ in parts)
-        read_sum = sum(c * (a + b) for c, a, b in parts)
-        read_max = max(a + b for c, a, b in parts if c)
-        write_sum = sum(c * a * b for c, a, b in parts)
-        write_max = max(a * b for c, a, b in parts if c)
+        read_sum = sum(c * (a + b) for c, a, b in parts) * input_bytes
+        read_max = max(a + b for c, a, b in parts if c) * input_bytes
+        write_sum = sum(c * a * b for c, a, b in parts) * output_bytes
+        write_max = max(a * b for c, a, b in parts if c) * output_bytes
         loads = ((max(_cycles(read_sum * width, read_rate),
                       _cycles(read_max * width, spec.mte2_bytes_per_cycle)), mult)
                  for width, mult in widths)
@@ -124,6 +128,6 @@ def ascend_pipeline(spec, *, m, n, k, cube_ops_per_cycle, read_Bps, write_Bps,
                 projected_k_slices_per_wave=full - sampled, required_buffer_bytes=required,
                 sync_cycles=waves * sync_cycles, issue_wait_cycles=issue_wait,
                 slot_wait_cycles=slot_wait, tail_cycles=tail_cycles,
-                scope='Lockstep FP8 wave estimate with FP32 accumulators. Up to 15 full K slices '
+                scope='Lockstep packed wave estimate with FP32 accumulators. Up to 15 full K slices '
                       'plus the K tail per wave type. Longer K extrapolates a six-slice block. '
                       'L4 dispatch and slot waits can overlap. Tail skew extends the final wave once.')

@@ -8,6 +8,7 @@ from pathlib import Path
 
 
 _TABLES = {
+    'kernels': 'op kind flops hbm_bytes service_s',
     'operations': 'op kind rank stream sl ready_s local_ready_s start_s end_s dependency_wait_s sent_bytes received_bytes',
     'messages': 'op src dst sl chunk round payload_bytes start_s first_tx_s end_s packets',
     'ports': 'port domain rate_Bps latency_s busy_s wire_bytes peak_backlog_bytes peak_reserved_bytes '
@@ -74,7 +75,7 @@ def _trace(data):
         lane, title = str(op['stream']), op['op']
         span(number, '依赖等待 · ' + lane, title, 'training.wait',
              op['local_ready_s'], op['start_s'], op)
-        kind = 'compute' if op['kind'] == 'compute' else 'hccl'
+        kind = {'compute':'compute', 'barrier':'wait'}.get(op['kind'], 'hccl')
         span(number, '执行 · ' + lane, title, 'training.' + kind, op['start_s'], op['end_s'], op)
     if data['hops']:
         process(fabric, '有向端口 · 已记录包束' + ('（截断）' if data['summary']['trace_truncated'] else ''))
@@ -98,7 +99,9 @@ def _markdown(data):
         '[离线时间线](replay.html) · [Chrome / Perfetto](timeline.json) · [结果 JSON](result.json)', '',
         f"模型 {_label(data['model'])}，集群 {data['cards']:,} 卡，窗口覆盖 {s['ranks']:,} 卡。"
         f"仿真窗口用时 **{s['window_s']*1e6:,.3f} μs**。代表卡整步参考值为 "
-        f"{s['reference_step_s']*1000:,.3f} ms。窗口独立调度，不替换整步或叠加到整步。", '',
+        f"{s['reference_step_s']*1000:,.3f} ms。" +
+        (f"已按选定操作重排整步，更新后为 {data['step_feedback']['adjusted_step_s']*1000:,.3f} ms。"
+         if data.get('step_feedback') else '窗口独立调度，不替换整步或叠加到整步。'), '',
         f"输入来源（{_label(source['status'])}）　{_label(source['description'])}", '',
         '## 传输与等待', '',
         f"- [逐卡操作](operations.csv) {s['operations']:,} 项，[分块消息](messages.csv) {s['messages']:,} 条。"
@@ -113,6 +116,14 @@ def _markdown(data):
         '阻塞指端口空闲且队首包束无法预留足够空间的区间。启用信用的端口按信用窗口与缓存容量的较小值计，'
         '其余端口只受缓存容量限制。端口可同时阻塞，累计值不能当作窗口损失。', '',
     ]
+    if 'bundle_policy' in s:
+        lines += [f"包束策略 {s['bundle_policy']}，各路径调度上限为 {s['min_bundle_packets']}–"
+                  f"{s['max_bundle_packets']} 包。最大组内就绪差为 {s['max_group_skew_s']*1e6:.3f} μs。"
+                  '就绪差和队列时间可能交叠，不能直接相加。', '']
+        if s.get('guarded_ports'):
+            lines += [f"检测到 {len(s['guarded_ports'])} 个潜在多流端口，已切换整个窗口为逐包仲裁。", '']
+    if data.get('kernel_details'):
+        lines += ['[窗口计算核](kernels.csv) 按独占服务和带宽需求调度，操作表另含共享后的时长。', '']
     waiting = sorted((x for x in data['operations'] if x['dependency_wait_s'] > 0),
                      key=lambda x: -x['dependency_wait_s'])
     if waiting:
@@ -151,11 +162,17 @@ def write_replay_report(data: dict, directory: Path | str) -> Path:
     directory.mkdir(parents=True, exist_ok=True)
     (directory/'result.json').write_text(_json(data) + '\n', encoding='utf-8')
     for name in _TABLES:
+        if name == 'kernels':
+            continue
         _write_csv(directory, name, data.get(name, []) if name == 'port_sl' else data[name])
+    if data.get('kernel_details'):
+        _write_csv(directory, 'kernels', [dict(op=op, **v) for op,v in data['kernel_details'].items()])
     (directory/'timeline.json').write_text(_json(_trace(data)) + '\n', encoding='utf-8')
     # Embed only the data needed for the interactive views. Keep arbitrary
     # scenario labels out of the HTML parser, including literal script end tags.
     view = {k: data[k] for k in ('model', 'cards', 'summary', 'operations', 'ports')}
+    if 'step_feedback' in data:
+        view['step_feedback'] = data['step_feedback']
     view['port_sl'] = data.get('port_sl')
     encoded = _json(view).replace('<', '\\u003c').replace('&', '\\u0026')
     (directory/'replay.html').write_text(_PAGE.replace('@@DATA@@', encoded), encoding='utf-8')
@@ -235,7 +252,8 @@ const num=x=>x.toLocaleString('en-US');
 function add(root,tag,text,cls=''){
   const el=document.createElement(tag);el.className=cls;el.textContent=text;root.append(el);return el;
 }
-$('model').textContent=d.model+' · '+s.ranks+' / '+num(d.cards)+' 卡 · 独立窗口，不替换整步预测';
+$('model').textContent=d.model+' · '+s.ranks+' / '+num(d.cards)+' 卡 · '+(d.step_feedback ?
+  '部分替换 '+d.step_feedback.target+'，新步时 '+us(d.step_feedback.adjusted_step_s)+' μs' : '独立窗口，不替换整步预测');
 const ops=d.operations.sort((a,b)=>a.rank-b.rank||a.start_s-b.start_s);
 const worst=ops.reduce((a,b)=>a.dependency_wait_s>=b.dependency_wait_s?a:b);
 const bufferStall=d.ports.reduce((sum,x)=>sum+(x.buffer_stall_s??0),0);
@@ -246,21 +264,24 @@ function options(id,label,values){
   $(id).add(new Option(label,''));
   for(const x of [...new Set(values)].sort((a,b)=>a-b))$(id).add(new Option(String(x),String(x)));
 }
-options('rank','全部',ops.map(e=>e.rank));options('sl','全部',ops.filter(e=>e.kind!=='compute').map(e=>e.sl));
+const isTransfer=e=>e.kind!=='compute' && e.kind!=='barrier';
+options('rank','全部',ops.map(e=>e.rank));options('sl','全部',ops.filter(isTransfer).map(e=>e.sl));
 const total=s.window_s||1e-9, limit=12;
 let start=0,width=total,page=0,selected=null,tracks=[];
 function select(e){
   selected=e;
-  $('detail').textContent='Rank '+e.rank+' · '+e.stream+' · '+e.op+' · '+e.kind+(e.kind==='compute'?'':' · SL '+e.sl)+
+  $('detail').textContent='Rank '+e.rank+' · '+e.stream+' · '+e.op+' · '+e.kind+(isTransfer(e)?' · SL '+e.sl:'')+
     '　释放 '+us(e.ready_s)+' → 本地就绪 '+us(e.local_ready_s)+' → 开始 '+us(e.start_s)+' → 完成 '+us(e.end_s)+
-    ' μs　依赖等待 '+us(e.dependency_wait_s)+' μs　发送 '+num(e.sent_bytes)+' B　接收 '+num(e.received_bytes)+' B';
+    ' μs　依赖等待 '+us(e.dependency_wait_s)+' μs　发送 '+num(e.sent_bytes)+' B　接收 '+num(e.received_bytes)+' B'+
+    (e.group_ready_skew_s==null?'':'　组内就绪差 '+us(e.group_ready_skew_s)+' μs')+
+    (e.kernel_kind?'　'+e.kernel_kind+' 独占 '+us(e.kernel_s)+' μs，HBM '+num(e.kernel_hbm_bytes)+' B':'');
   draw();
 }
 function filter(){
   const groups=new Map();
   for(const e of ops){
     if($('rank').value!==''&&String(e.rank)!==$('rank').value)continue;
-    if($('sl').value!==''&&e.kind!=='compute'&&String(e.sl)!==$('sl').value)continue;
+    if($('sl').value!==''&&isTransfer(e)&&String(e.sl)!==$('sl').value)continue;
     const key=e.rank+' / '+e.stream;
     if(!groups.has(key))groups.set(key,[]);groups.get(key).push(e);
   }
@@ -284,7 +305,7 @@ function draw(){
     const rail=add(lane,'div','','rail');
     for(const e of rows){
       band(rail,e,e.local_ready_s,e.start_s,'wait');
-      band(rail,e,e.start_s,e.end_s,e.kind==='compute'?'compute':'comm');
+      band(rail,e,e.start_s,e.end_s,e.kind==='compute'?'compute':e.kind==='barrier'?'wait':'comm');
     }
   }
   $('trackInfo').textContent=tracks.length?'轨道 '+(page+1)+'–'+(page+slice.length)+' / '+tracks.length:'没有匹配的轨道';

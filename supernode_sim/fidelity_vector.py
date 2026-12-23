@@ -1,4 +1,4 @@
-"""Bounded V100 FP32 accumulator → FP8 epilogue for representative training tiles.
+"""Bounded V100 FP32 accumulator epilogue for representative training tiles.
 
 NPUSim's BiProf v100 constants describe capacities and directional port peaks.
 The layout, scheduling and conversion of conflicts to service cycles are model
@@ -82,10 +82,10 @@ def _indexed_conflicts(start, count, stride):
     return max(map(len, groups.values())) - 1
 
 
-def _memory_op(spec, vector, count, width, group, *, writing, base):
+def _memory_op(spec, vector, count, width, group, *, writing, base, output_bytes=1):
     simt = vector.path == 'simt'
     indexed = ('scatter' if writing else 'gather') in vector.access
-    unit = 1 if writing else 4
+    unit = output_bytes if writing else 4
     if writing:
         rate = vector.simt_write_bytes_per_cycle if simt else vector.simd_write_bytes_per_cycle
     else:
@@ -112,7 +112,7 @@ def _memory_op(spec, vector, count, width, group, *, writing, base):
     return cycles, cycles - max(transfer, packed), rounds - packed
 
 
-def _aiv(spec, vector, level, elements, width):
+def _aiv(spec, vector, level, elements, width, output_bytes=1):
     stride = vector.indexed_stride_bytes or spec.ub_stride_bytes
     if 'gather' in vector.access:
         src = _footprint(4 * elements, 4 * width, 4, stride)
@@ -120,7 +120,11 @@ def _aiv(spec, vector, level, elements, width):
         src = _footprint(4 * elements, 4 * width, spec.ub_bank_bytes, spec.ub_stride_bytes)
     else:
         src = 4 * elements
-    dst = _footprint(elements, width, 1, stride) if 'scatter' in vector.access else elements
+    dst = elements * output_bytes
+    if 'scatter' in vector.access:
+        if stride % output_bytes:
+            raise ValueError('Scatter stride must align to the output element size')
+        dst = _footprint(dst, width * output_bytes, output_bytes, stride)
     if src + dst > vector.ub_bytes:
         raise ValueError(f'UB needs {src + dst} bytes per AIV, capacity is {vector.ub_bytes}')
 
@@ -160,7 +164,8 @@ def _aiv(spec, vector, level, elements, width):
             latency = service + spec.vector_latency_cycles - 1 if level == 4 else service
             registers[i] = issue('convert', registers[i], ii, latency)
         for i, count in enumerate(counts):
-            cycles, extra, conflicts = _memory_op(spec, vector, count, width, base + i, writing=True, base=src)
+            cycles, extra, conflicts = _memory_op(spec, vector, count, width, base + i, writing=True, base=src,
+                                                  output_bytes=output_bytes)
             penalty += extra
             write_conflicts += conflicts
             registers[i] = issue('store', registers[i], cycles, cycles)
@@ -170,8 +175,10 @@ def _aiv(spec, vector, level, elements, width):
                 bank_conflict_cycles=penalty, outstanding_wait_cycles=blocked)
 
 
-def ascend_epilogue(spec, *, level: int, elements: int, vector: AscendVector) -> dict:
-    """Stage one output tile in local UBs. The outer model drains FP8 to HBM."""
+def ascend_epilogue(spec, *, level: int, elements: int, vector: AscendVector, output_bytes=1) -> dict:
+    """Stage one output tile in local UBs. The outer model drains to HBM."""
+    if type(output_bytes) is not int or output_bytes not in (1, 2, 4):
+        raise ValueError('Invalid vector output width')
     if type(level) is not int or level not in (3, 4) or type(elements) is not int or elements < 1:
         raise ValueError('Ascend epilogue requires level 3 or 4 and a positive integer element count')
     # BiProf models a 256-byte default vector or up to 32 threads per warp.
@@ -185,7 +192,7 @@ def ascend_epilogue(spec, *, level: int, elements: int, vector: AscendVector) ->
     remaining = elements
     for index in range(active):
         count = min(remaining, (share + (index < remainder)) * width)
-        aivs.append(dict(aiv=index, **_aiv(spec, vector, level, count, width)))
+        aivs.append(dict(aiv=index, **_aiv(spec, vector, level, count, width, output_bytes)))
         remaining -= count
     fill = max(_cycles(elements * 4, vector.l0c_read_bytes_per_cycle),
                _cycles(aivs[0]['elements'] * 4, vector.l0c_to_ub_bytes_per_cycle))
@@ -193,6 +200,6 @@ def ascend_epilogue(spec, *, level: int, elements: int, vector: AscendVector) ->
         'instructions', 'read_conflicts', 'write_conflicts', 'bank_conflict_cycles', 'outstanding_wait_cycles')}
     return dict(path=vector.path, access=vector.access, active_aivs=active, aivs=aivs,
                 cycles=fill + max(a['cycles'] for a in aivs), l0c_to_ub_cycles=fill,
-                ub_read_bytes=4 * elements, ub_write_bytes=elements,
+                ub_read_bytes=4 * elements, ub_write_bytes=elements * output_bytes,
                 ub_required_bytes_per_aiv=max(a['ub_required_bytes'] for a in aivs),
                 elements_per_group=width, effective_unroll=aivs[0]['effective_unroll'], **totals)

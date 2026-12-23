@@ -71,6 +71,8 @@ python -m supernode_sim simulate examples/demo_inference.yaml -o outputs/demo-in
 
 Ascend 多机训练用 `training-fidelity` 的 `--ascend-profile examples/npu_sim/ascend-v100.yaml` 或清单内 `ascend`，保留无该选项的基线。L1–L4 可按阶段和调用数接入本地 FP8 GEMM 的 NPUSim CA 窗口。用 `ascend_pipelines.csv`、暴露通信和整步时延一起解释变化。[五级接入与校准范围](references/training-fidelity.md#ascend-多机训练)
 
+已有 GEMM 形状、精度、FlashAttention 分段或分组专家行数时，用[训练算子与整步反馈](references/training-operators.md)选择 `operator_model`。多通道环序、卡间到达差和端口信用用 [L4 多卡回放](references/l4-replay.md)。先对照逐包结果，按同组、同载荷的覆盖量回填并重新调度，保留原始预测。
+
 需要分级单步算子占比或 Chrome/Perfetto Trace 时，交付 `timeline.json` 或 `traces/*.trace.json`、`operator_trace.html` 和 `operator_breakdown.csv`。L0 按限制资源解释下界，L1–L4 按计算与暴露通信解释整步。单独标明子算子估算及其分摊依据。[单步算子 Trace](references/training-fidelity.md#单步算子-trace)
 
 分析计算、通信和 Overlap 时，优先看 `training.activity` 轨道与 `step_activity.csv`，按“仅计算 + 仅通信 + 重叠”核对步时。L1–L4 用 `training.overlap` 检查参与重叠的算子配对，L0 只报完全重叠假设。同一段重叠已计入计算总量和通信总量，不重复相加。

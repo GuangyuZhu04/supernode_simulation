@@ -53,6 +53,14 @@ def _detail_weights(case):
         'cp_kv_and_dkv': ('equal_payload_calls', {'cp.kv': 3, 'cp.dkv': 1}),
         'ep_dispatch_combine': ('equal_payload_calls', {'ep.dispatch': 3, 'ep.combine': 3}),
     })
+    if 'kernel_details' in case and case['level'] != 'L0':
+        for family in ('dense_and_shared', 'causal_attention', 'routed_experts'):
+            weights = {}
+            for row in case['kernel_details']:
+                if row['family'] == family:
+                    role = row['role']
+                    weights[role] = weights.get(role, 0.) + row['service_s'] * row['calls']
+            parts[family] = 'kernel_service', weights
     return parts
 
 
@@ -195,7 +203,7 @@ def step_trace(case):
             total = fsum(weights.values())
             for name, amount in weights.items():
                 ratio = amount/total
-                row['parts'].append(dict(operator=name, label=PARTS[name], method=method,
+                row['parts'].append(dict(operator=name, label=PARTS.get(name, name), method=method,
                     fraction=ratio, service_s=service*ratio, attributed_s=attributed*ratio,
                     overlap_s=None if bound else overlap*ratio, share_pct=row['share_pct']*ratio))
         rows.append(row)

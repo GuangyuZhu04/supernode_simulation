@@ -1,5 +1,7 @@
 # 超节点通信与资源需求建模
 
+[按形状拟合训练算子并把多卡窗口接回整步](skills/supernode-modeling/references/training-operators.md) 可运行 `python -m supernode_sim training-fidelity examples/training_fidelity_operators.yaml --l4-replay examples/l4_replay_operators.yaml -o outputs/typed-training`。示例按精度和阶段选择 GEMM 参数，单独建模融合注意力、分组专家与辅助算子，并保留替换前的 L4 结果。
+
 [L4 多卡通信离散事件仿真](skills/supernode-modeling/references/l4-replay.md) 可用 `python -m supernode_sim training-fidelity examples/training_fidelity_multirank.yaml --levels L4 --l4-replay examples/l4_replay.yaml -o outputs/l4-demo` 运行。打开 `outputs/l4-demo/l4_replay/replay.html` 查看逐卡依赖、端口排队和信用阻塞。[8 卡单因素对照](docs/examples/l4-replay/report.md) 比较环序、参与者到达、SL、信用和 HBM。未指定回放窗口时，原整步预测路径保持不变。
 
 [分级训练仿真](skills/supernode-modeling/references/training-fidelity.md) 可用 `python -m supernode_sim training-fidelity examples/training_fidelity.yaml -o outputs/levels` 比较 10T/20T MoE 在 10 万、20 万卡上的步时、MFU 和 HBM。该入口使用均衡代表卡与重复层数量，避免按全机器和全部参数展开执行图。

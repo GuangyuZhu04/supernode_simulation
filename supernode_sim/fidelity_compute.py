@@ -1,4 +1,4 @@
-"""Fixed-work FP8 GEMM probes for homogeneous training projections.
+"""Fixed-work GEMM probes for homogeneous training projections.
 
 The full shape enters integer multiplicities and addresses only. Replay one
 representative output wave, a bounded cold panel window and one vector
@@ -91,14 +91,14 @@ class ComputeSpec(Spec):
 
 
 def _packed_lines(d, k, td, tk, line):
-    """Compulsory lines for independently line-aligned FP8 panels including edge panels."""
+    """Compulsory lines for independently aligned byte panels including edge panels."""
     rows, tail = divmod(d, td)
     slices, final = divmod(k, tk)
     return (rows * slices * _div(td * tk, line) + rows * _div(td * final, line)
             + slices * _div(tail * tk, line) + _div(tail * final, line))
 
 
-def _memory(spec, level, m, n, k, rows, cols, slices, hbm_Bps):
+def _memory(spec, level, m, n, k, rows, cols, slices, hbm_Bps, *, input_bytes=1, reuse=None):
     """Sample a two-dimensional block of adjacent output tiles, in K-major order."""
     tm, tn, tk = spec.tile_m, spec.tile_n, spec.tile_k
     line = spec.line_bytes
@@ -111,7 +111,9 @@ def _memory(spec, level, m, n, k, rows, cols, slices, hbm_Bps):
     accesses, misses = [0, 0], [0, 0]
     channels, banks = {}, {}
     row_hits = remote = 0
-    a_pitch, b_pitch = _div(tm * tk, line), _div(tn * tk, line)
+    a_pitch, b_pitch = _div(tm * tk * input_bytes, line), _div(tn * tk * input_bytes, line)
+    if nr * nc * ns * (a_pitch + b_pitch) > 65536:
+        raise ValueError('Typed GEMM sample exceeds 65536 cache accesses')
     b_base = rows * slices * a_pitch
 
     def panel(operand, base, size, requester):
@@ -147,17 +149,28 @@ def _memory(spec, level, m, n, k, rows, cols, slices, hbm_Bps):
             for j in range(nc):
                 # Output tiles and channels both use round-robin die placement.
                 requester = (i * cols + j) % spec.dies
-                panel(0, (i * slices + s) * a_pitch, min(tm, m - i * tm) * kd, requester)
-                panel(1, b_base + (j * slices + s) * b_pitch, min(tn, n - j * tn) * kd, requester)
+                panel(0, (i * slices + s) * a_pitch, min(tm, m - i * tm) * kd * input_bytes, requester)
+                panel(1, b_base + (j * slices + s) * b_pitch, min(tn, n - j * tn) * kd * input_bytes, requester)
 
     # Estimate A and B misses independently. Every unique panel must be read
     # once even if the sample sees more reuse than the full GEMM permits.
-    cold = [_packed_lines(m, k, tm, tk, line), _packed_lines(n, k, tn, tk, line)]
+    cold = [_packed_lines(d, k * input_bytes, td, tk * input_bytes, line) for d, td in ((m, tm), (n, tn))]
     fills = sum(max(c, _div(c * peers * miss, reads))
                 for c, peers, miss, reads in zip(cold, [cols, rows], misses, accesses))
     cache = dict(sampled_tiles=nr * nc, sampled_k_slices=ns, sampled_accesses=sum(accesses),
                  sampled_misses=sum(misses), hit_fraction=1 - sum(misses) / sum(accesses),
                  compulsory_read_bytes=sum(cold) * line, projected_read_bytes=fills * line)
+    if reuse is not None:
+        # A block of cooperating cores walks K together. One fill per A/B
+        # panel per block. The LRU sample remains a diagnostic, not a knob
+        # for adjusting the working set. L2 still serves every core's reads.
+        rm, rn = min(rows, reuse[0]), min(cols, reuse[1])
+        footprint = (rm * a_pitch + rn * b_pitch) * line * spec.input_buffers
+        if rm * rn > spec.active_cores or footprint > spec.l2_sets * spec.l2_ways * line:
+            raise ValueError('L2 reuse group exceeds available cores or cache capacity')
+        cache.update(reuse_tiles=[rm, rn], resident_panel_bytes=footprint,
+                     sampled_projection_bytes=cache['projected_read_bytes'],
+                     projected_read_bytes=(cold[0] * _div(cols, rn) + cold[1] * _div(rows, rm)) * line)
     controller = None
     if level == 4:
         # Concurrent banks share the channel bus. The worse of bus demand and
@@ -175,10 +188,10 @@ def _memory(spec, level, m, n, k, rows, cols, slices, hbm_Bps):
     return cache, controller
 
 
-def _epilogue(spec, level, elements):
+def _epilogue(spec, level, elements, output_bytes=1):
     """In-order VLD → requantize → VST bundles, with RAW and register reuse edges."""
     granule = spec.ub_bank_bytes
-    width = spec.vector_lanes * granule  # FP32 inputs, FP8 output
+    width = spec.vector_lanes * granule  # FP32 inputs
     groups = _div(4 * elements, width)
     unroll = min(groups, spec.vector_unroll)
     if level == 4:
@@ -221,15 +234,21 @@ def _epilogue(spec, level, elements):
             latency = service + spec.vector_latency_cycles - 1 if level == 4 else service
             registers[i] = issue('convert', registers[i], ii, latency)
         for i in batch:
-            cycles = _div(counts[i], spec.ub_banks * granule)
+            cycles = _div(counts[i] * output_bytes, spec.ub_banks * granule)
             registers[i] = issue('store', registers[i], cycles, cycles)
     return dict(cycles=max(registers), instructions=3 * groups, bank_conflict_cycles=conflicts,
                 effective_unroll=unroll, outstanding_wait_cycles=blocked)
 
 
 def compute_probe(spec: ComputeSpec, *, level: int, m: int, n: int, k: int,
-                  peak_flops: float, hbm_Bps: float, ascend=None) -> dict:
-    """Project one launch-free FP8 GEMM. Supply *effective* whole-chip rates."""
+                  peak_flops: float, hbm_Bps: float, ascend=None, input_bytes=1,
+                  output_bytes=1, reuse=None) -> dict:
+    """Project one launch-free GEMM. Supply *effective* whole-chip rates."""
+    if (type(input_bytes) is not int or input_bytes not in (1, 2) or
+            type(output_bytes) is not int or output_bytes not in (1, 2, 4)):
+        raise ValueError('Expected one- or two-byte inputs and one-, two- or four-byte outputs')
+    if reuse is not None and (len(reuse) != 2 or any(type(v) is not int or v < 1 for v in reuse)):
+        raise ValueError('Expected a positive two-dimensional L2 reuse group')
     if type(level) is not int or level not in (2, 3, 4):
         raise ValueError('compute_probe supports levels 2, 3 and 4')
     if any(type(x) is not int or x <= 0 for x in (m, n, k)):
@@ -240,16 +259,18 @@ def compute_probe(spec: ComputeSpec, *, level: int, m: int, n: int, k: int,
     rows, cols, slices = _div(m, tm), _div(n, tn), _div(k, tk)
     tiles = rows * cols
     waves = _div(tiles, spec.active_cores)
-    reads = k * (m * cols + n * rows)
-    writes = m * n
+    reads = k * (m * cols + n * rows) * input_bytes
+    writes = m * n * output_bytes
     hbm_reads, read_rate, shared_rate = reads, hbm_Bps, spec.l2_Bps
     cache = controller = vector = None
     if level >= 3:
-        cache, controller = _memory(spec, level, m, n, k, rows, cols, slices, hbm_Bps)
+        cache, controller = _memory(spec, level, m, n, k, rows, cols, slices, hbm_Bps,
+                                    input_bytes=input_bytes, reuse=reuse)
         hbm_reads = cache['projected_read_bytes']
         elements = min(m, tm) * min(n, tn)
-        vector = (_epilogue(spec, level, elements) if ascend is None else
-                  ascend_epilogue(spec, level=level, elements=elements, vector=ascend.vector))
+        vector = (_epilogue(spec, level, elements, output_bytes) if ascend is None else
+                  ascend_epilogue(spec, level=level, elements=elements, vector=ascend.vector,
+                                  output_bytes=output_bytes))
         if controller:
             read_rate = controller['effective_read_Bps']
             shared_rate = min(shared_rate, spec.noc_Bps)
@@ -268,7 +289,7 @@ def compute_probe(spec: ComputeSpec, *, level: int, m: int, n: int, k: int,
             read_Bps=reads / transfer_s, write_Bps=min(shared_rate, hbm_Bps),
             epilogue_cycles=vector['cycles'] if vector else 0,
             issue_cycles=ascend.matrix_issue_interval_cycles, sync_cycles=ascend.sync_cycles_per_wave,
-            tail_fraction=ascend.tail_fraction)
+            tail_fraction=ascend.tail_fraction, input_bytes=input_bytes, output_bytes=output_bytes)
         duration = max(pipeline['pipeline_cycles']/clock, executed/peak_flops, transfer_s + drain_s)
         if not isfinite(duration) or duration <= 0:
             raise ValueError('Invalid Ascend GEMM service')
@@ -284,12 +305,15 @@ def compute_probe(spec: ComputeSpec, *, level: int, m: int, n: int, k: int,
     # One busiest tile per wave. Spread exact valid chip bytes uniformly over
     # waves, while retaining per-core padded compute and finite buffer stalls.
     wm, wn = min(m, tm), min(n, tn)
-    load_rate = min(spec.mte2_bytes_per_cycle, (wm + wn) * k * waves / (clock * transfer_s))
-    store_rate = min(spec.fixpipe_bytes_per_cycle, wm * wn * waves / (clock * drain_s))
+    load_rate = min(spec.mte2_bytes_per_cycle, (wm + wn) * k * waves * input_bytes / (clock * transfer_s))
+    # The generic tile primitive stores its input dtype. Normalize the output
+    # path only, retaining the true byte count in the chip-wide drain bound.
+    store_rate = min(spec.fixpipe_bytes_per_cycle, wm * wn * waves * output_bytes / (clock * drain_s))
+    store_rate *= input_bytes / output_bytes
     sample_k = k - max(0, slices - 2) * tk
     sample = simulate_tile_pipeline({
         'hardware_name': 'representative core', 'source': 'Synthetic balanced wave projection',
-        'dtype': 'fp8', 'matmul': dict(m=wm, n=wn, k=sample_k),
+        'dtype': 'fp8' if input_bytes == 1 else 'bf16', 'matmul': dict(m=wm, n=wn, k=sample_k),
         'tile': dict(m=tm, n=tn, k=tk), 'input_buffers': spec.input_buffers,
         'epilogue_cycles_per_tile': vector['cycles'] if vector else 0,
         'hardware': dict(clock_hz=clock, active_cores=1, cube_ops_per_cycle=peak_flops / clock / spec.active_cores,
@@ -313,6 +337,6 @@ def compute_probe(spec: ComputeSpec, *, level: int, m: int, n: int, k: int,
                 sampled_instructions=vector['instructions'] if vector else 0,
                 sampled_accesses=cache['sampled_accesses'] if cache else 0,
                 cache=cache, vector=vector, controller=controller,
-                scope='FP8 packed panels, FP32 accumulation, balanced waves and one representative busy core. '
+                scope='Packed panels, FP32 accumulation, balanced waves and one representative busy core. '
                       'L3+ cold LRU panel sample, write-through output and vector requantization proxy. '
                       'L4 row service applies to reads. No instruction trace or device measurement.')

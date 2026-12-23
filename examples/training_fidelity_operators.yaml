@@ -1,0 +1,59 @@
+# Synthetic shape-specific controls. No proprietary kernel timings.
+source: {status: assumed, description: 8 卡两层小图，用于检查分级算子与多卡回放的时间和字节。}
+cards: [8]
+su_size: 4
+fsdp: 8
+ep: 2
+sequence_length: 1024
+local_sequence_length: 512
+models:
+  example:
+    layers: 2
+    hidden: 256
+    head_dim: 64
+    kv_heads: 2
+    experts: 8
+    shared: 1
+    top_k: 2
+    intermediate: 128
+    vocab: 2048
+    reported_total: 2700000
+    reported_active: 1500000
+hardware:
+  fp8_flops: 1.0e+15
+  hbm_bytes: 144000000000
+  hbm_Bps: 4.0e+12
+  su_Bps: 5.0e+11
+  so_Bps: 5.0e+11
+  su_rtt_us: {4: 4.2}
+ascend: {profile: npusim_v100}
+compute: {dies: 2, inter_die_Bps: 4.0e+12, sample_k_slices: 8}
+network: {su_hops: 4, so_hops: 4, sample_packets: 128, credit_flits: 512}
+schedule: {prefetch_layers: 1, attention_tiles: 4, moe_chunks: 4, overlap_efficiency: 0.75}
+assumptions:
+  compute_efficiency: 0.5
+  hbm_efficiency: 0.8
+  su_efficiency: 0.8
+  so_efficiency: 0.8
+  so_rtt_us: 4.2
+  hbm_limit: 0.9
+  runtime_bytes: 8000000000
+  ddr_bytes_per_card: 128000000000
+  ddr_Bps_per_card: 8000000000
+  fp32_to_fp8_peak: 0.05
+  source: {status: assumed, description: 未经校准的参考速率。}
+operator_model:
+  source: {status: assumed, description: 合成示例。只改变命中形状的计算效率和分块，硬件参数固定。}
+  reuse: [2, 4]
+  rules:
+    - {implementation: attention.q, phase: forward, dtype: fp8, output: bf16, m: 512, n: 256, k: 256, efficiency: 0.82, tile: [128, 128, 64]}
+    - {implementation: moe.router, phase: forward, dtype: fp8, output: bf16, m: 512, n: 8, k: 256, efficiency: 0.12, tile: [128, 16, 64]}
+    - {implementation: q_up, phase: forward, dtype: bf16, output: bf16, m: 512, n: 512, k: 256, efficiency: 0.86}
+  flash: {query_tile: 128, key_tile: 128, kv_reuse: 2, efficiency: 0.72}
+  moe: {rows: [120, 280, 300, 324], weight_reuse: 4, rows_per_tile: 128, efficiency: 0.68}
+  auxiliary_per_layer:
+    - {kind: router, elements: 4096, top_k: 2}
+    - {kind: quantize, elements: 131072}
+    - {kind: transpose, elements: 131072}
+    - {kind: scatter, elements: 262144}
+    - {kind: barrier, launch_us: 0.5}

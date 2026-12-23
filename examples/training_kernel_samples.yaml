@@ -1,0 +1,12 @@
+# Same implementation and hardware in both synthetic runs.
+source: {status: assumed, description: 仅用于演示按运行留出和算子形状匹配。}
+fit_run: example_A
+check_run: example_B
+candidates: [[128, 128, 64], [128, 64, 64], [128, 16, 64]]
+samples:
+  - {run: example_A, implementation: attention.q, dtype: fp8, m: 256, n: 1024, k: 1024, duration_us: 5.1}
+  - {run: example_A, implementation: attention.q, dtype: fp8, m: 256, n: 1024, k: 1024, duration_us: 5.3}
+  - {run: example_A, implementation: moe.router, dtype: fp8, m: 256, n: 8, k: 1024, duration_us: 2.8}
+  - {run: example_B, implementation: attention.q, dtype: fp8, m: 256, n: 1024, k: 1024, duration_us: 5.4}
+  - {run: example_B, implementation: moe.router, dtype: fp8, m: 256, n: 8, k: 1024, duration_us: 2.9}
+  - {run: example_B, implementation: output, dtype: fp8, m: 256, n: 16384, k: 1024, duration_us: 32.5}
