@@ -1,6 +1,6 @@
 ---
 name: supernode-modeling
-description: Model supernode training and inference with supernode_sim and its editable dashboard. Use for SU/SO topology, packet-level communication, PFC/ECN, Flit/Credit, chip microarchitecture, GEMM tiling, cache and bank conflicts, operator traces, resource sizing, TTFT/TPOT (TPOP), latency-driven TP/SP/EP and minimum-SU searches, or calibration. Covers Ascend 950, CANN NPUSim/cannsim reports, AIC/AIV pipelines, L0–L4 training projections for 10T/20T MoE on 100k–200k cards, Kimi K3, weak scaling, HSDP, pretraining fault recovery and Effective MFU, SFT, DPO, PPO/GRPO, megakernel, prefill/decode disaggregation, DSpark, CSA/HCA/KDA, quantization, checkpoint/offload and Adam/Muon.
+description: Model supernode training and inference with supernode_sim and its editable dashboard. Use for training trace calibration, HCCL concurrency, shared link and HBM contention, SU/SO topology, packet-level communication, PFC/ECN, Flit/Credit, chip microarchitecture, GEMM tiling, cache and bank conflicts, operator traces, resource sizing, TTFT/TPOT (TPOP), latency-driven TP/SP/EP and minimum-SU searches. Covers Ascend 950, CANN NPUSim/cannsim reports, AIC/AIV pipelines, L0–L4 training projections for 10T/20T MoE on 100k–200k cards, Kimi K3, weak scaling, HSDP, pretraining fault recovery and Effective MFU, SFT, DPO, PPO/GRPO, megakernel, prefill/decode disaggregation, DSpark, CSA/HCA/KDA, quantization, checkpoint/offload and Adam/Muon.
 ---
 
 # 超节点资源与通信建模
@@ -74,6 +74,8 @@ Ascend 多机训练用 `training-fidelity` 的 `--ascend-profile examples/npu_si
 需要分级单步算子占比或 Chrome/Perfetto Trace 时，交付 `timeline.json` 或 `traces/*.trace.json`、`operator_trace.html` 和 `operator_breakdown.csv`。L0 按限制资源解释下界，L1–L4 按计算与暴露通信解释整步。单独标明子算子估算及其分摊依据。[单步算子 Trace](references/training-fidelity.md#单步算子-trace)
 
 分析计算、通信和 Overlap 时，优先看 `training.activity` 轨道与 `step_activity.csv`，按“仅计算 + 仅通信 + 重叠”核对步时。L1–L4 用 `training.overlap` 检查参与重叠的算子配对，L0 只报完全重叠假设。同一段重叠已计入计算总量和通信总量，不重复相加。
+
+多流 HCCL 争用或训练实测拟合见[训练 Trace 对照与校准](references/training-fit.md)。已有逐流依赖图或归一化的单卡单步轨迹时，用 `scripts/evaluate_training_contention.py` 区分通信窗口重叠、同路径传输与带宽饱和。分级汇总轨道不能恢复真实流序。分别核对步时、暴露通信和关键配对，保留未校准结果、上一轮实测基线及独立验证范围。
 
 | 研究问题 | 运行与交付 |
 | --- | --- |

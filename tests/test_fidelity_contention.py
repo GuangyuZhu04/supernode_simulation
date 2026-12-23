@@ -94,6 +94,45 @@ def test_sub_ulp_leg_tail_and_successor_release_at_late_timestamp():
     assert all(end > start for start, end, _ in times)
 
 
+def test_rounded_wait_releases_successors_and_queued_work_at_same_time():
+    # At t=7, adding 1e-16 rounds back to t=7. Both the newly ready
+    # successor and a queued operation on the waiting stream must run.
+    intervals = []
+    _, wait, other, queued = replay([
+        event(0, 's0', startup=7),
+        event(1, 's1', startup=1e-16, deps=[0]),
+        event(2, 's2', leg(1), deps=[1]),
+        event(3, 's1', leg(2), deps=[0]),
+    ], {}, on_interval=lambda *args: intervals.append(args))
+    assert wait['start_s'] == wait['end_s'] == other['start_s'] == queued['start_s'] == 7
+    assert other['end_s'] == 8 and queued['end_s'] == 9
+    assert [(a, b) for a, b, _ in intervals] == [(0, 7), (7, 8), (8, 9)]
+
+
+def test_rounded_wait_cannot_double_admit_an_already_ready_stream():
+    _, _, first, second = replay([
+        event(0, 't', startup=7),
+        event(1, 'a', startup=1e-16, deps=[0]),
+        event(2, 'b', startup=1, deps=[0]),
+        event(3, 'b', startup=2, deps=[1]),
+    ], {})
+    assert first['end_s'] == second['start_s'] == 8
+    assert second['end_s'] == 10
+
+
+def test_overflowing_concurrent_demand_fails_before_rate_integration():
+    intervals = []
+    jobs = [event(i, str(i), leg(1, su=1e308)) for i in range(2)]
+    with pytest.raises(ArithmeticError, match="progress rates"):
+        replay(jobs, dict(su=1e308), on_interval=lambda *args: intervals.append(args))
+    assert not intervals
+
+
+def test_overflowing_absolute_start_time_fails_explicitly():
+    with pytest.raises(ArithmeticError, match="clock range"):
+        replay([event(0, 'x', startup=1e308), event(1, 'x', startup=1e308)], {})
+
+
 @pytest.mark.parametrize('events, caps', [
     ([event(0, 'x', leg(1), deps=[2])], {}),
     ([event(0, 'x', leg(1), deps=[0])], {}),
@@ -103,6 +142,10 @@ def test_sub_ulp_leg_tail_and_successor_release_at_late_timestamp():
     ([event(0, 'x', leg(1))], dict(su=0)),
     ([event(0, 'x', leg(0))], {}),
     ([event(0, 'x', leg(1), startup=float('nan'))], {}),
+    ([event(0, 'x', leg(1, su=1e307))], dict(su=1e-309)),
+    ([event(0, 'x', leg(1e-320))], {}),
+    ([event(0, 'x', leg(1e308), startup=1e308)], {}),
+    ([event(0, 'x', leg(10**400))], {}),
     ([event(0, 'x')], {}),
 ])
 def test_invalid_input(events, caps):

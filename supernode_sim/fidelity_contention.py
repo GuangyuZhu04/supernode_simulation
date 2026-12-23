@@ -9,10 +9,15 @@ from .engine import max_min_rates
 
 
 def _number(value, name, *, positive=False):
-    if (type(value) not in (int, float) or not isfinite(value)
-            or value < 0 or (positive and not value)):
+    if type(value) not in (int, float):
         raise ValueError(f"Invalid {name}: {value!r}")
-    return float(value)
+    try:
+        value = float(value)
+    except OverflowError as exc:
+        raise ValueError(f"{name} exceeds the floating-point range") from exc
+    if not isfinite(value) or value < 0 or (positive and not value):
+        raise ValueError(f"Invalid {name}: {value!r}")
+    return value
 
 
 def replay(events: list[dict], capacities: dict[str, float], *, on_interval=None) -> list[dict]:
@@ -28,6 +33,7 @@ def replay(events: list[dict], capacities: dict[str, float], *, on_interval=None
     half-open interval. Rates are fractions of *whole* legs per second keyed
     by (operation id, leg index). Queuing and startup consume no bandwidth.
     ready_s, start_s, active_s and end_s are timestamps. solo_s is a duration.
+    A startup that rounds to the current clock releases its work immediately.
     """
     caps = {name: _number(v, "capacity", positive=True) for name, v in capacities.items()}
     jobs, successors, indegree = {}, defaultdict(list), {}
@@ -51,6 +57,8 @@ def replay(events: list[dict], capacities: dict[str, float], *, on_interval=None
             if work.keys() - caps.keys():
                 raise ValueError(f"Event {eid} references an unknown resource")
             solo = max(floor, max((v / caps[k] for k, v in work.items()), default=0.0))
+            if not isfinite(startup + solo) or not isfinite(1.0 / solo):
+                raise ValueError(f"Unrepresentable solo service for event {eid}, leg {index}")
             legs.append(dict(leg, work=work, solo_s=solo))
             private[key] = object()
             demands[key] = {**work, private[key]: floor}
@@ -110,20 +118,28 @@ def replay(events: list[dict], capacities: dict[str, float], *, on_interval=None
         # Process all simultaneous completions before deciding stream order.
         while starting and starting[0][0] <= now:
             activate(heappop(starting)[1])
+        # A sub-ULP pure wait can finish during admission, making another
+        # operation ready at this same instant. Preserve those releases.
         for stream in sorted(available):
+            available.remove(stream)
             eid = heappop(queues[stream])
             held.add(stream)
             job = jobs[eid]
             job['start_s'] = now
             job['active_s'] = now + job['startup_s']
+            if not isfinite(job['active_s']):
+                raise ArithmeticError("Replay startup exceeds clock range")
             if job['active_s'] > now:
                 heappush(starting, (job['active_s'], eid))
             else:
                 activate(eid)
-        available.clear()
+        if available:
+            continue
         if not remaining and not starting:
             break
         rates = max_min_rates({key: demands[key] for key in remaining}, caps) if remaining else {}
+        if any(rate <= 0 or not isfinite(rate) for rate in rates.values()):
+            raise ArithmeticError("Replay progress rates must be positive and finite")
         times = {k: remaining[k] / v for k, v in rates.items()}
         next_start = starting[0][0] if starting else inf
         dt = min(next_start - now, min(times.values(), default=inf))

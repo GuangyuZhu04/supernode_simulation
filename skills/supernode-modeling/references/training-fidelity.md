@@ -135,6 +135,8 @@ network: {payload_bytes: 4096, header_bytes: 64, su_hops: 2, so_hops: 4, sample_
 
 ## 多流通信与带宽竞争
 
+命令行回放、合成样例、单卡实测配对与留出评分见[训练 Trace 对照与校准](training-fit.md)。以下是直接构造依赖图的 Python 接口。
+
 需要对照多条 HCCL 流、异步预取与梯度归约时，可在分级探针后使用 Python 接口 [fidelity_contention.replay](../../../supernode_sim/fidelity_contention.py)。原生 `training-fidelity` 聚合清单没有逐流下发依赖，默认行为不变。L0 仍用资源下界。L1–L4 需要从实际模型或调度 trace 构造代表卡依赖图。以下示例的 RS 先发，AG 晚 1 ms 开始传输，二者共享同一个方向的 100 GB/s。
 
 ```python
