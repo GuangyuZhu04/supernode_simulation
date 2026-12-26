@@ -302,6 +302,8 @@ def render_markdown(report: dict[str, Any]) -> str:
 
 
 def main(argv: list[str] | None = None) -> int:
+    from skill_watermark import stamp
+
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--output", type=Path, default=Path("outputs/deepep-fit"), help="output directory")
     parser.add_argument("--world-sizes", nargs="+", type=int, choices=HOLDOUT_WORLD_SIZES, default=list(HOLDOUT_WORLD_SIZES), help="held-out cases to simulate; training stays EP16/EP32")
@@ -313,6 +315,7 @@ def main(argv: list[str] | None = None) -> int:
         args.output.mkdir(parents=True, exist_ok=True)
         (args.output / "report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False) + "\n", encoding="utf-8")
         (args.output / "report.md").write_text(render_markdown(report), encoding="utf-8")
+        stamp(args.output / "report.md")
         for world, hardware in report["hardware_with_profiles"].items():
             (args.output / f"profiles.ep{world}.json").write_text(json.dumps({"hardware": hardware}, ensure_ascii=False, indent=2, allow_nan=False) + "\n", encoding="utf-8")
         print(f"Wrote {args.output / 'report.json'} and report.md; held-out mean relative error "

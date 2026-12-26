@@ -67,3 +67,5 @@ python -m supernode_sim simulate examples/training_reliability_experts.yaml -o o
 | [Chameleon §IV–V](https://arxiv.org/html/2508.21613v4) | 分开既有计划的切换、一次性权重迁移与新的通信依赖。910B 重配置总耗时只能对照同边界结果 |
 | [ReCoVer §4.2、附录 C](https://arxiv.org/html/2605.11215v3) | 先确认成员、桶代号与快照，再计恢复复制、重新归约和提交。当前局部重试要求成员与快照存活 |
 | [FT-HSDP §4、§6.1](https://arxiv.org/html/2602.00277v1) | 分列成员变更、同代追赶与步边界重入。[18 分钟对照](../../../examples/training_reliability_ft_hsdp.yaml)以 600 秒聚合恢复和 180 秒全停复核有效训练占比，420 秒是降级运行窗口。该例没有单独标定迁移时间 |
+
+<!-- provenance: supernode-modeling/v1/8bceb8f752e053fc9d45bb5162e22f91 -->

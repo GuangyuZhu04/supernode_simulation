@@ -20,6 +20,7 @@ def package(dest):
         "env/torchtitan-npu-c787b59e.tgz", "env/torchtitan-npu-c787b59e.tgz.sha256",
         "tools/__init__.py", "tools/weights.py", "tools/weights_manifest.json", "tools/local_weights.py", "tools/package.py",
         "tools/project.py", "tools/simulate.py", "tools/trace_fit.py", "tools/trace_report.html",
+        "tools/probe_expert_step.py",
         "tests/test_trace_fit.py", "tests/test_weights.py", "tests/test_local_weights.py",
         "tests/test_pipeline.py",
     )]

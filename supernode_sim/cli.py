@@ -60,11 +60,13 @@ def parser() -> argparse.ArgumentParser:
             p.add_argument('--output-length', type=int, help='输出 token 数（含首 token），至少为 2')
             p.add_argument('--max-candidates', type=int, help='允许评估的最大候选数')
             p.add_argument('--engine', choices=['auto', 'simulate', 'streaming'], help='候选仿真引擎')
-    p = sub.add_parser('training-fidelity', help='分级仿真均衡 MoE 训练，按代表卡和重复层推算整步')
+    p = sub.add_parser('training-fidelity', help='分级仿真 MoE 训练，支持代表卡与跨卡逐层调度')
     p.add_argument('manifest', type=Path)
     p.add_argument('--ascend-profile', type=Path, help='启用 Ascend 芯片参数与可选 NPUSim CA 校准')
     p.add_argument('--operator-profile', type=Path, help='按形状、精度和实现选择分块，使用融合注意力和专家模型')
     p.add_argument('--l4-replay', type=Path, help='额外模拟一个多卡通信窗口，按 rank 与逐跳队列调度，需包含 L4')
+    p.add_argument('--mgraph', type=Path, nargs='?', const={}, metavar='PROFILE',
+                   help='L1–L4 按全 rank 逐层调度，可给出局部扰动与跟踪 rank 的 YAML/JSON')
     p.add_argument('--list-npusim-targets', action='store_true', help='列出 ascend.kernels 声明的本地 FP8 GEMM 校准目标，不执行仿真')
     p.add_argument('--levels', nargs='+', help='按指定顺序执行仿真级别，省略时运行全部级别')
     p.add_argument('-o', '--output', type=Path, default=Path('outputs') / 'training-fidelity')
@@ -123,6 +125,8 @@ def _main(argv: list[str] | None = None) -> int:
         if args.command == 'training-fidelity':
             from .training_fidelity import list_npusim_targets, run_training_fidelity, write_fidelity_report
             if args.list_npusim_targets:
+                if args.mgraph is not None:
+                    raise ValueError('--mgraph cannot be combined with --list-npusim-targets')
                 if args.operator_profile is not None:
                     raise ValueError('--operator-profile cannot be combined with --list-npusim-targets')
                 if args.l4_replay is not None:
@@ -132,7 +136,7 @@ def _main(argv: list[str] | None = None) -> int:
                 return 0
             study = run_training_fidelity(args.manifest, args.levels, ascend_profile=args.ascend_profile,
                                           operator_profile=args.operator_profile,
-                                          l4_replay=args.l4_replay)
+                                          l4_replay=args.l4_replay, mgraph=args.mgraph)
             path = write_fidelity_report(study, args.output)
             extra = {}
             if 'l4_replay' in study:

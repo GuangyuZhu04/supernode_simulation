@@ -28,3 +28,5 @@
 Muon momentum 与 FP32 master、梯度是不同状态；Per-Head Muon 改变 Q/K/V 的正交化块，不能消除 momentum 的存储。`ns_iterations`、`workspace_copies`、状态 dtype 决定计算/暂存假设。需要完整矩阵的分布式重组、通信路径和优化器算子性能若未校准，报告相应限制；不能把通用 CPU offload 数值称为生产 K3 的优化器实测。
 
 OOM 时保留结构分解和明确失败资源。模拟中止前观察到的峰值只是已执行前缀的峰值，应结合尚未执行的申请需求解释，不能将其作为完整任务的安全容量。
+
+<!-- provenance: supernode-modeling/v1/1349203206635e87b2b0fbdc0921ad46 -->

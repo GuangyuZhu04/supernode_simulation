@@ -406,6 +406,8 @@ def _reject_constant(value):
 
 
 def main(argv=None):
+    from skill_watermark import stamp
+
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("input", type=Path)
     parser.add_argument("--output", "-o", type=Path, default=Path("outputs/runtime-calibration"), help="new calibration artifact directory")
@@ -428,6 +430,7 @@ def main(argv=None):
         args.output.mkdir(parents=True, exist_ok=True)
         for name, value in encoded.items():
             (args.output / name).write_text(value, encoding="utf-8")
+        stamp(args.output / "report.md")
         print(f"Wrote {args.output / 'report.json'} and {len(report['hardware_by_environment'])} separate environment artifacts; real hardware accuracy is not certified.")
     except (CalibrationBuildError, OSError, ValueError, TypeError, OverflowError, ImportError) as exc:
         print(f"error: {exc}", file=sys.stderr)

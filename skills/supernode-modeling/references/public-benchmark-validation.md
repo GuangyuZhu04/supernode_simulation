@@ -95,3 +95,5 @@ out.write_text(json.dumps({'schema_version': 1, 'reference': reference,
 [ascend-cpp]: https://github.com/vllm-project/vllm-ascend/blob/c361fb4990aa9c32a9609e34595d787bb4144f2a/docs/source/tutorials/features/dynamic_chunked_pipeline_parallel.md
 [dgx]: https://docs.nvidia.com/dgx/dgxh100-user-guide/introduction-to-dgxh100.html
 [nccl]: https://github.com/NVIDIA/nccl-tests/blob/master/doc/PERFORMANCE.md
+
+<!-- provenance: supernode-modeling/v1/40cac660f53155ec9b4672ce87ab53f3 -->

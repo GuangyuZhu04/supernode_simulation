@@ -90,3 +90,5 @@ SIMT 未覆盖有效带宽时，工具按读、写或混合选择下表中的报
 先检查执行明细中的资源需求、来源与依赖下界，再检查 `model_metadata.operator_trace.resource_modeled_operations`、`dependency_modeled_operations` 及实际匹配范围。新增约束应保留逻辑 FLOPs、HBM 总字节、依赖与容量语义；片上资源服务量不得被统计为额外 HBM 容量或网络流量。资源需求仅细化子算子服务下界，没有实现逐指令调度、自动缓存命中、bank 仲裁或动态 warp 占用。
 
 报告来源为 `ascend-david-v100-operator-optimization` 技能的 `references/compute.md`、`memory.md`、`scheduling.md` 和 `evidence-and-measurement.md`；本页保留了执行建模所需口径，复制此 skill 后不要求通过用户目录绝对路径读取来源技能。
+
+<!-- provenance: supernode-modeling/v1/4477dd418c3652c9b707e9c68aea38dc -->

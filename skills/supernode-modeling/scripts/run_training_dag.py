@@ -1,0 +1,90 @@
+#!/usr/bin/env python3
+"""Run an untimed representative-rank training DAG, without service calibration."""
+
+from __future__ import annotations
+
+import argparse
+from dataclasses import fields
+import gzip
+import json
+from pathlib import Path
+import sys
+
+
+ROOT = Path(__file__).resolve().parents[3]
+if (ROOT / 'supernode_sim').is_dir():
+    sys.path.insert(0, str(ROOT))
+
+from supernode_sim.config import read_data  # noqa: E402
+from supernode_sim.fidelity_dag import Compiler, Graph, Mechanisms  # noqa: E402
+from supernode_sim.fidelity_dag_export import write_dag_report  # noqa: E402
+from supernode_sim.fidelity_dag_schedule import DagSchedule  # noqa: E402
+from supernode_sim.fidelity_ports import PortModel  # noqa: E402
+from supernode_sim.training_fidelity import LEVELS, load_fidelity_study  # noqa: E402
+
+
+def read_graph(path: Path) -> Graph:
+    if path.name.lower().endswith('.json.gz'):
+        with gzip.open(path, 'rt', encoding='utf-8-sig') as handle:
+            return Graph.model_validate(json.load(handle))
+    return Graph.model_validate(read_data(path))
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('study', type=Path, help='资源清单，须含无校准规则的 operator_model')
+    parser.add_argument(
+        '--graph', type=Path, required=True, help='无时长依赖图，支持 YAML、JSON 或 JSON.GZ'
+    )
+    parser.add_argument('--ascend-profile', type=Path, help='外部 Ascend 参数文件，不能与内联 ascend 并用')
+    parser.add_argument('--levels', nargs='+', choices=tuple(LEVELS), default=list(LEVELS))
+    parser.add_argument('--schedule', type=Path, help='可选 MGraph 流序、通知、跨卡与分桶调度清单')
+    parser.add_argument(
+        '--ports', type=Path, help='可选有向通信端口及操作分类，须同时启用 buckets 和 protocols'
+    )
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument('--baseline', action='store_true', help='使用同一张图的旧算子、聚合通信和基础依赖')
+    modes.add_argument(
+        '--mechanisms',
+        nargs='+',
+        choices=[f.name for f in fields(Mechanisms)],
+        help='只打开列出的细化项，分别核对每个机制的影响',
+    )
+    parser.add_argument('-o', '--output', type=Path, required=True)
+    args = parser.parse_args(argv)
+    if len(set(args.levels)) != len(args.levels):
+        parser.error('Select distinct levels')
+    try:
+        # Skip CA file resolution: the compiler rejects all timing overrides.
+        study = load_fidelity_study(args.study, ascend_profile=args.ascend_profile, targets_only=True)
+        graph = read_graph(args.graph)
+        schedule = DagSchedule.model_validate(read_data(args.schedule)) if args.schedule else None
+        ports = PortModel.model_validate(read_data(args.ports)) if args.ports else None
+        policy = Mechanisms() if args.baseline else Mechanisms.detailed()
+        if args.mechanisms:
+            policy = Mechanisms(**dict.fromkeys(args.mechanisms, True))
+        results = []
+        for level in args.levels:
+            compiler = Compiler(study, graph, int(level[1:]), policy, ports=ports, schedule=schedule)
+            summary, events = compiler.run()
+            results.append((compiler, summary, events))
+        write_dag_report(args.output, results)
+    except (OSError, EOFError, ValueError, ArithmeticError) as exc:
+        parser.error(str(exc))
+    mode = 'custom' if args.mechanisms else 'baseline' if args.baseline else 'detailed'
+    print(
+        json.dumps(
+            dict(
+                status='complete',
+                levels=args.levels,
+                mode=mode,
+                summary=str(args.output / 'summary.json'),
+                timeline=str(args.output / 'timeline.json'),
+            ),
+            ensure_ascii=False,
+        )
+    )
+
+
+if __name__ == '__main__':
+    main()

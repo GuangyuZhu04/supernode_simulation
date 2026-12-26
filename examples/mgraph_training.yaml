@@ -1,0 +1,11 @@
+source:
+  status: assumed
+  description: 合成的单卡下发抖动。在第 0 层前向最后一块专家计算就绪后增加 28 µs，观察 Combine 和下游同步。
+trace_ranks: [0, 4, 5]
+adjustments:
+  - op: routed_experts
+    ranks: [4]
+    phase: forward
+    layer: 0
+    chunk: 3
+    gap_us: 28

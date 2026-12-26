@@ -52,3 +52,5 @@ python -m supernode_sim simulate $case -o outputs/packet-run
 先用独占单跳将短消息、整包和跨一个分包边界的发送时间对齐，再看多跳、双向并发及多发一收。等速独立 H 跳、N 个相同满包、端点无限快时，时间为 `Σ传播延迟 + (H + N − 1) × 每包线上字节 / 每跳有效带宽`。用单向有效速率，另留并发度、消息大小或 rank 放置作验证集。对比同边界的消息完成时延和每链路吞吐，区分仿真样本与线上 P99。
 
 当前使用固定容量、无限 FIFO、固定路由，未模拟有限缓存回压、丢包重传、逐包喷洒、PFC/ECN 或拥塞控制器。使用普通 `simulate`，不与流式分块、`bandwidth_schedules`、训练加权 QoS 或 `operator_recovery` 组合。通信 profile 若命中，仍作为并行完成下界，核对 profile 覆盖和限制次数。保留 payload、包头和效率系数的来源。
+
+<!-- provenance: supernode-modeling/v1/85f87c8b8a32546b9edd29a2981c3ecc -->

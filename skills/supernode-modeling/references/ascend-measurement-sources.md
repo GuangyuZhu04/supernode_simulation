@@ -122,3 +122,5 @@ CANN 9.1 文档的每节点 `-p` 范围分别为 A2 1–8、A3 1–16、950 1–
 [ais-run]: https://github.com/AISBench/benchmark/blob/b5b88322d65b790c887b15a03e8d11cb30146be2/docs/source_zh_cn/base_tutorials/scenes_intro/performance_benchmark.md
 [vllm-bench]: https://github.com/vllm-project/vllm-ascend/blob/0b8cd0aeb01c25a4896ff78caddc834361a9af20/docs/source/developer_guide/performance_and_debug/performance_benchmark.md
 [ascend950]: https://public-download.obs.cn-east-2.myhuaweicloud.com/ascend/%E6%98%87%E8%85%BE950%20NPU%E6%9E%B6%E6%9E%84%E7%99%BD%E7%9A%AE%E4%B9%A6.pdf
+
+<!-- provenance: supernode-modeling/v1/6eee7abe4f6b5993a7add1cc791115e9 -->

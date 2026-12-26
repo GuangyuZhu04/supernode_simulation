@@ -1,0 +1,141 @@
+# Pair with training_dag_study.yaml. One synthetic block, not an entire model.
+# 4 data replicas x 1024 positions. Each rank processes 512 rows with CP=2.
+source:
+  status: assumed
+  description: 单个 GQA 与 MoE 块的合成前反向片段。输入梯度视作就绪，省略损失和优化器。所有通信桶均为每卡发送字节。
+cards: 8
+rank: 0
+positions: 4096
+groups:
+  dense: [0, 1, 2, 3, 4, 5, 6, 7]
+  expert_shards: [0, 2, 4, 6]
+  cp: [0, 1]
+  ep: [0, 1]
+recipes:
+  # QKV, output, router + shared FFN. Each BF16 gather sends 7/8 of
+  # the completed weights. The corresponding FP32 gradients are twice as large.
+  dense_ag: {kind: allgather, group: dense, buckets: [229376, 114688, 175616]}
+  dense_rs: {kind: reducescatter, group: dense, buckets: [351232, 229376, 458752]}
+  # Four routed experts per EP rank, partitioned across four shards.
+  expert_ag: {kind: allgather, group: expert_shards, buckets: [393216, 196608]}
+  expert_rs: {kind: reducescatter, group: expert_shards, buckets: [393216, 786432]}
+  norm:
+    parts:
+      - name: rms_norm
+        kernel: {kind: work, unit: vector, operations: 786432, read_bytes: 262144, write_bytes: 262144}
+    refined:
+      - name: rms_norm
+        kernel: {kind: norm, dtype: bf16, elements: 131072}
+  qkv:
+    parts:
+      - name: project
+        kernel: {kind: gemm, implementation: attention.qkv, dtype: bf16, m: 512, n: 512, k: 256}
+    refined:
+      - name: project
+        kernel: {kind: gemm, implementation: attention.qkv, dtype: bf16, m: 512, n: 512, k: 256}
+      - name: pack_cp
+        kernel: {kind: transpose, dtype: bf16, elements: 262144}
+  cp_qkv: {kind: alltoallv, group: cp, buckets: [262144]}
+  cp_out: {kind: alltoallv, group: cp, buckets: [131072]}
+  attention:
+    parts:
+      - name: packed_flash
+        kernel: {kind: flash, lengths: [512, 320, 192], heads: 4, kv_heads: 2, qk_dim: 64, v_dim: 64, partitions: 2}
+  # Optional second DP class in training_dag_schedule.yaml. The same 1024
+  # tokens now belong to one document, increasing the number of valid pairs.
+  peer_attention:
+    parts:
+      - name: packed_flash
+        kernel: {kind: flash, lengths: [1024], heads: 4, kv_heads: 2, qk_dim: 64, v_dim: 64, partitions: 2}
+  peer_attention_grad:
+    parts:
+      - name: packed_flash_grad
+        kernel: {kind: flash, phase: backward, lengths: [1024], heads: 4, kv_heads: 2, qk_dim: 64, v_dim: 64, partitions: 2}
+  out:
+    parts:
+      - name: projection
+        kernel: {kind: gemm, implementation: attention.output, dtype: bf16, m: 512, n: 256, k: 256}
+  router:
+    parts:
+      - name: scores
+        kernel: {kind: gemm, implementation: moe.router, dtype: bf16, m: 512, n: 8, k: 256}
+      - name: topk
+        kernel: {kind: router, elements: 4096, top_k: 2}
+  # Eight 64-bit counters. Two AR phases at EP=2 send 64 bytes in total.
+  counts: {kind: allreduce, group: ep, buckets: [64]}
+  shared:
+    parts:
+      - name: shared_ffn
+        kernel: {kind: megamoe, dtype: bf16, hidden: 256, intermediate: 128, rows: [512]}
+  # 512 positions x top-2 routes. One half goes to the other EP rank.
+  # Split forward traffic into two equal chunks, but retain one weight budget.
+  ep_half: {kind: alltoallv, group: ep, fused: true, buckets: [131072]}
+  expert_half:
+    parts:
+      - name: grouped_ffn
+        fraction: 0.5
+        kernel: {kind: megamoe, dtype: bf16, hidden: 256, intermediate: 128, rows: [128, 256, 256, 384]}
+  residual:
+    parts:
+      - name: add
+        repeat: 2
+        kernel: {kind: work, unit: vector, operations: 131072, read_bytes: 524288, write_bytes: 262144}
+  ep_full: {kind: alltoallv, group: ep, fused: true, buckets: [262144]}
+  expert_grad:
+    parts:
+      - name: grouped_ffn_grad
+        kernel: {kind: megamoe, phase: backward, dtype: bf16, hidden: 256, intermediate: 128, rows: [128, 256, 256, 384]}
+  shared_grad:
+    parts:
+      - name: shared_ffn_grad
+        kernel: {kind: megamoe, phase: backward, dtype: bf16, hidden: 256, intermediate: 128, rows: [512]}
+  projections_grad:
+    parts:
+      - name: router_dx
+        kernel: {kind: gemm, implementation: moe.router, phase: dgrad, dtype: bf16, m: 512, n: 256, k: 8}
+      - name: router_dw
+        kernel: {kind: gemm, implementation: moe.router, phase: wgrad, dtype: bf16, output: fp32, m: 256, n: 8, k: 512}
+      - name: output_dx
+        kernel: {kind: gemm, implementation: attention.output, phase: dgrad, dtype: bf16, m: 512, n: 256, k: 256}
+      - name: output_dw
+        kernel: {kind: gemm, implementation: attention.output, phase: wgrad, dtype: bf16, output: fp32, m: 256, n: 256, k: 512}
+  attention_grad:
+    parts:
+      - name: packed_flash_grad
+        kernel: {kind: flash, phase: backward, lengths: [512, 320, 192], heads: 4, kv_heads: 2, qk_dim: 64, v_dim: 64, partitions: 2}
+  qkv_grad:
+    parts:
+      - name: qkv_dx
+        kernel: {kind: gemm, implementation: attention.qkv, phase: dgrad, dtype: bf16, m: 512, n: 256, k: 512}
+      - name: qkv_dw
+        kernel: {kind: gemm, implementation: attention.qkv, phase: wgrad, dtype: bf16, output: fp32, m: 256, n: 512, k: 512}
+nodes:
+  - {id: 0, phase: F, layer: 0, op: DenseAG, stream: ag, recipe: dense_ag}
+  - {id: 1, phase: F, layer: 0, op: RMSNorm, stream: compute, recipe: norm}
+  - {id: 2, phase: F, layer: 0, op: ExpertAG, stream: prefetch, recipe: expert_ag}
+  - {id: 3, phase: F, layer: 0, op: QKV, stream: compute, recipe: qkv, deps: [0, 1]}
+  - {id: 4, phase: F, layer: 0, op: CPIn, stream: cp, recipe: cp_qkv, deps: [3]}
+  - {id: 5, phase: F, layer: 0, op: Flash, stream: compute, recipe: attention, deps: [4]}
+  - {id: 6, phase: F, layer: 0, op: CPOut, stream: cp, recipe: cp_out, deps: [5]}
+  - {id: 7, phase: F, layer: 0, op: Output, stream: compute, recipe: out, deps: [6]}
+  - {id: 8, phase: F, layer: 0, op: Router, stream: compute, recipe: router, deps: [7]}
+  - {id: 9, phase: F, layer: 0, op: CountAR, stream: stats, recipe: counts, deps: [8]}
+  - {id: 10, phase: F, layer: 0, op: Shared, stream: compute, recipe: shared, deps: [7]}
+  - {id: 11, phase: F, layer: 0, op: DispatchA, stream: ep, recipe: ep_half, deps: [9]}
+  - {id: 12, phase: F, layer: 0, op: ExpertA, stream: compute, recipe: expert_half, deps: [2, 11]}
+  - {id: 13, phase: F, layer: 0, op: DispatchB, stream: ep, recipe: ep_half, deps: [11]}
+  - {id: 14, phase: F, layer: 0, op: ExpertB, stream: compute, recipe: expert_half, deps: [2, 13]}
+  - {id: 15, phase: F, layer: 0, op: CombineA, stream: ep, recipe: ep_half, deps: [12]}
+  - {id: 16, phase: F, layer: 0, op: CombineB, stream: ep, recipe: ep_half, deps: [14]}
+  - {id: 17, phase: F, layer: 0, op: Residual, stream: compute, recipe: residual, deps: [10, 15, 16]}
+  - {id: 18, phase: B, layer: 0, op: CombineGrad, stream: ep, recipe: ep_full, deps: [17]}
+  - {id: 19, phase: B, layer: 0, op: SharedGrad, stream: compute, recipe: shared_grad, deps: [17]}
+  - {id: 20, phase: B, layer: 0, op: ExpertGrad, stream: compute, recipe: expert_grad, deps: [18]}
+  - {id: 21, phase: B, layer: 0, op: DispatchGrad, stream: ep, recipe: ep_full, deps: [20]}
+  - {id: 22, phase: B, layer: 0, op: ExpertRS, stream: rs_expert, recipe: expert_rs, deps: [20]}
+  - {id: 23, phase: B, layer: 0, op: ProjectionGrad, stream: compute, recipe: projections_grad, deps: [19, 21]}
+  - {id: 24, phase: B, layer: 0, op: CPOutGrad, stream: cp, recipe: cp_out, deps: [23]}
+  - {id: 25, phase: B, layer: 0, op: FlashGrad, stream: compute, recipe: attention_grad, deps: [24]}
+  - {id: 26, phase: B, layer: 0, op: CPInGrad, stream: cp, recipe: cp_qkv, deps: [25]}
+  - {id: 27, phase: B, layer: 0, op: QKVGrad, stream: compute, recipe: qkv_grad, deps: [26]}
+  - {id: 28, phase: B, layer: 0, op: DenseRS, stream: rs_dense, recipe: dense_rs, deps: [27], ordered_after: [22]}

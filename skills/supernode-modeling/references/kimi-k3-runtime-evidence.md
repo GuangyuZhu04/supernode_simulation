@@ -46,3 +46,5 @@ README 还区分首次 decode 编译/捕获与缓存后的执行，推荐复用 
 目前的 [投机 feature](features.md)提供 draft、target verification、接受提交、快照/回滚与显式 replay 成本的轮次模型。其接受数和 draft 成本仍需来自同负载测量或明确假设，不能直接拿此处 10.3 ms 校准。decode 阶段按整段实际产出计算 `sum(round_time) / sum(committed_output_tokens)`，并明确首 token 与统计窗口。额外核对 bonus token、EOS 截断及客户端 chunk 输出方式，不能简单将普通 TPOT 除以草稿长度 7 或常数 4。
 
 TTFT 仍需独立测量 prefill、调度、首 token 以及选定边界内的前后处理。拿到同条件 kernel/request trace 后，按 [运行时校准流程](runtime-calibration.md) 更新支持的参数，并在留出负载点验证；没有原始数据时仍保留 `uncalibrated`/部分 kernel 校准状态。
+
+<!-- provenance: supernode-modeling/v1/c5b2d9138405544c83f0d23e8be278cb -->

@@ -8,7 +8,7 @@ from pathlib import Path
 import re
 from xml.etree import ElementTree as ET
 
-from .fidelity_trace import ACTIVITY, COMPUTE, GATHER, LABELS, SCATTER, trace_lanes
+from .fidelity_trace import ACTIVITY, COMPUTE, GATHER, IDLE, LABELS, SCATTER, trace_lanes
 
 
 COLORS = {
@@ -17,11 +17,12 @@ COLORS = {
     'cp_kv_and_dkv': '#724bb2', 'ep_dispatch_combine': '#a9538b',
     'fsdp_ag_dense': '#ce7726', 'fsdp_ag_expert': '#f0ac48',
     'fsdp_rs_dense': '#be493f', 'fsdp_rs_expert': '#eb735e',
-    'dp_gradient_ar': '#437dba',
+    'dp_gradient_ar': '#437dba', 'idle': '#596271',
 }
-ACTIVITY_COLORS = {'compute_only': '#05776d', 'communication_only': '#b95816', 'overlap': '#6450bf'}
+ACTIVITY_COLORS = {'compute_only': '#05776d', 'communication_only': '#b95816', 'overlap': '#6450bf',
+                   'idle': COLORS['idle']}
 ACTIVITY_NAMES = {'compute_only': 'Compute · 仅计算', 'communication_only': 'Communication · 仅通信',
-                  'overlap': 'Overlap · 计算与通信'}
+                  'overlap': 'Overlap · 计算与通信', 'idle': 'Idle · 等待与启动间隙'}
 
 
 def _json(data):
@@ -98,6 +99,9 @@ def chrome_events(case, index):
     parts = {p['operator']: p for row in rows.values() for p in row['parts']}
     pid = index
     title = f"{case['level']} · {case['model']} · {case['cards']:,} 卡"
+    global_schedule = 'finish_rank' in trace
+    if global_schedule:
+        title += f" · Rank {trace['finish_rank']}"
     common = dict(level=case['level'], model=case['model'], cards=case['cards'], basis=trace['basis'])
     events = []
 
@@ -126,15 +130,19 @@ def chrome_events(case, index):
     for key, value in activity['totals_s'].items():
         info[key+'_ms'] = 1000*value
         info[key+'_pct'] = activity['share_pct'][key]
-    summary = '  /  '.join(f"{name} {_percent(activity['share_pct'][key])}"
-                           for key, name in ACTIVITY.items())
+    labels = {**ACTIVITY, **IDLE} if global_schedule else ACTIVITY
+    summary = '  /  '.join(f"{name} {_percent(activity['share_pct'][key])}" for key, name in labels.items())
+    step_title = '训练步下界' if bound else '代表训练步'
     if bound:
         summary = '理想下界 · ' + summary
         info.update(limiting_resource=bound, scope='完全重叠假设。各资源从零独立堆叠，位置不代表实际发生顺序')
     else:
         info.update(compute_ms=1000*case['compute_service_s'], exposed_ms=1000*case['comm_exposed_s'],
                     scope='代表卡全步等价阶段，跨轨道时间不可累加')
-    span(track(0, '训练步下界' if bound else '代表训练步'), summary, 'training.step', 0, step, info)
+        if global_schedule:
+            step_title = f"MGraph · Rank {trace['finish_rank']}"
+            info.update(finish_rank=trace['finish_rank'], scope='最晚结束卡的活动。汇合等待和启动间隙仅在两条流都空闲时归入等待。')
+    span(track(0, step_title), summary, 'training.step', 0, step, info)
     number = 0
     for lane, name, segments in trace_lanes(trace):
         if not segments:
@@ -142,6 +150,8 @@ def chrome_events(case, index):
         lanes = []
         for s in segments:
             start, end = s['start_s'], s['end_s']
+            if global_schedule and endpoint(start) == endpoint(end):
+                continue
             # Catapult tests nesting at microsecond precision. A very short
             # sibling immediately after another slice can be displayed as
             # its child. Preserve its duration on a separate physical thread.
@@ -167,6 +177,8 @@ def chrome_events(case, index):
                         comp, comm = s['compute_operator'], s['communication_operator']
                         label = f"Overlap · {LABELS[comp]} × {LABELS[comm]}"
                         args.update(compute_operator=comp, communication_operator=comm)
+                        if global_schedule:
+                            args.update(compute_stage=s['compute_stage'], communication_stage=s['communication_stage'])
                 if bound:
                     label = '理想 · ' + label
                 span(tid, label, 'training.'+lane, start, end, args)
@@ -182,9 +194,10 @@ def chrome_events(case, index):
                 args.update(parent=parent, split_by=row['method'], fraction_of_parent_pct=100*row['fraction'])
                 category = 'training.estimate'
             else:
-                args.update(_operator_args(case, key))
+                if not global_schedule:
+                    args.update(_operator_args(case, key))
                 category = 'training.' + lane
-            if not bound and parent in GATHER + SCATTER:
+            if not bound and not global_schedule and parent in GATHER + SCATTER:
                 args['split_by'] = 'collective_service'
             if bound:
                 resource = s['lane']
@@ -194,7 +207,7 @@ def chrome_events(case, index):
             else:
                 args.update(overlapped=bool(s['overlap']), operator_overlap_ms=row['overlap_s']*1000)
                 if lane == 'attribution':
-                    label = f"{_percent(row['share_pct'])} · {label}"
+                    label = f"{_percent(args['slice_pct_of_step'])} · {label}"
                 elif s['overlap']:
                     label += ' · 重叠'
             span(tid, label, category, start, end, args)
@@ -208,6 +221,8 @@ def _csv_rows(index, case, path):
     if not trace['available']:
         yield common
         return
+    if 'finish_rank' in trace:
+        common['finish_rank'] = trace['finish_rank']
     common.update(step_time_s=trace['step_time_s'], basis=trace['basis'],
                   limiting_resource=trace['limiting_resource'])
     for group in trace['operators']:
@@ -223,9 +238,12 @@ def _csv_rows(index, case, path):
 
 def _overview(views, *, activity=False):
     """Markdown-friendly overview with one 100% bar per modeled step."""
+    global_schedule = any('finish_rank' in view['trace'] for view in views)
     header = 140 if activity else 188
     height = header + 67 + len(views)*36
     title = '单步时间构成 · 仅计算、仅通信与重叠' if activity else '一步训练中的算子占比'
+    if global_schedule:
+        title = '单步时间构成 · 计算、通信、重叠与等待' if activity else '算子与等待占整步的比例'
     svg = ET.Element('svg', xmlns='http://www.w3.org/2000/svg', width='1160',
                      height=str(height), viewBox=f'0 0 1160 {height}', role='img')
     ET.SubElement(svg, 'title').text = title
@@ -243,8 +261,12 @@ def _overview(views, *, activity=False):
     text(32, 42, title, 25, weight=700)
     note = ('三项互斥，合计为整步时长。L0 按完全重叠假设分解下界，L1–L4 取代表卡时间区间的交集。'
             if activity else 'L0 按限制资源分摊下界。L1–L4 计算优先，通信仅计入未掩盖时间。每行合计 100%。')
+    if global_schedule:
+        note = 'L0 为理想下界。MGraph 显示最晚结束卡的活动，计算与通信均未运行的区间计入等待。每行合计 100%。'
     text(32, 69, note, color='#55667a')
     labels, colors = (ACTIVITY, ACTIVITY_COLORS) if activity else (LABELS, COLORS)
+    if global_schedule:
+        labels = {**labels, **IDLE}
     for i, (op, label) in enumerate(labels.items()):
         x, y = 32+(i%4)*278, 100+(i//4)*24
         rect(x, y-11, 12, 12, colors[op])
@@ -252,9 +274,11 @@ def _overview(views, *, activity=False):
     for x, title in [(32, '模型'), (144, '卡数'), (225, '级别'),
                      (296, '时间占比' if activity else '算子对整步的贡献'), (1038, '步时 (ms)')]:
         text(x, header, title, 13, '#55667a', weight=600)
+    first_column = 737 if global_schedule else 827
     if activity:
-        for i, label in enumerate(('仅计算', '仅通信', 'Overlap')):
-            text(827+i*90, header, label, 13, '#55667a', 'end', 600)
+        headings = ['仅计算', '仅通信', 'Overlap'] + (['等待'] if global_schedule else [])
+        for i, label in enumerate(headings):
+            text(first_column+i*90, header, label, 13, '#55667a', 'end', 600)
     for i, view in enumerate(views):
         y = header + 16 + 36*i
         trace = view['trace']
@@ -273,10 +297,10 @@ def _overview(views, *, activity=False):
                    {r['operator']: r['share_pct'] for r in trace['operators']})
         for column, (key, pct) in enumerate(entries.items()):
             if activity:
-                text(827+column*90, y+18, _percent(pct), 13, colors[key], 'end', 600)
+                text(first_column+column*90, y+18, _percent(pct), 13, colors[key], 'end', 600)
             if pct <= 0:
                 continue
-            width = (4.3 if activity else 7.12)*pct
+            width = ((first_column-397)/100 if activity else 7.12)*pct
             mark = rect(left, y+1, width, 24, colors[key])
             ET.SubElement(mark, 'title').text = f"{model} · {labels[key]} · {pct:.3f}%"
             if width >= 55 and not activity:
@@ -291,6 +315,8 @@ def _overview(views, *, activity=False):
 def _write_activity_csv(result, directory):
     fields = ['case_id', 'model', 'cards', 'level', 'basis', 'state', 'start_s', 'end_s',
               'duration_s', 'share_pct', 'compute_operator', 'communication_operator']
+    if any('finish_rank' in case['operator_trace'] for case in result['cases']):
+        fields.extend(['finish_rank', 'compute_stage', 'communication_stage'])
     with (directory/'step_activity.csv').open('w', encoding='utf-8-sig', newline='') as file:
         writer = csv.DictWriter(file, fieldnames=fields)
         writer.writeheader()
@@ -298,11 +324,13 @@ def _write_activity_csv(result, directory):
             trace = case['operator_trace']
             if not trace['available']:
                 continue
+            common = dict(case_id=i, model=case['model'], cards=case['cards'], level=case['level'],
+                          basis=trace['activity']['basis'])
+            if 'finish_rank' in trace:
+                common['finish_rank'] = trace['finish_rank']
             for s in trace['activity']['intervals']:
                 duration = s['end_s'] - s['start_s']
-                writer.writerow(dict(s, case_id=i, model=case['model'], cards=case['cards'], level=case['level'],
-                                     basis=trace['activity']['basis'], duration_s=duration,
-                                     share_pct=100*duration/trace['step_time_s']))
+                writer.writerow(dict(s, **common, duration_s=duration, share_pct=100*duration/trace['step_time_s']))
 
 
 def export_traces(result, directory: Path):
@@ -312,6 +340,8 @@ def export_traces(result, directory: Path):
               'basis', 'limiting_resource', 'step_time_s', 'granularity', 'kind', 'parent',
               'operator', 'label', 'split_by', 'attributed_s', 'share_pct', 'service_s', 'overlap_s',
               'compute_s', 'hbm_s', 'su_s', 'so_s']
+    if any('finish_rank' in case['operator_trace'] for case in result['cases']):
+        fields.append('finish_rank')
     views = []
     with (directory/'operator_breakdown.csv').open('w', encoding='utf-8-sig', newline='') as output, \
             (directory/'timeline.json').open('w', encoding='utf-8') as combined:
@@ -338,7 +368,7 @@ def export_traces(result, directory: Path):
     template = (Path(__file__).parent/'templates'/'operator_trace.html').read_text(encoding='utf-8')
     # Keep the document self-contained and protect the script end tag even
     # for externally supplied model labels such as "</script>".
-    data = _json(dict(cases=views, colors=COLORS, activityColors=ACTIVITY_COLORS, activityLabels=ACTIVITY))
+    data = _json(dict(cases=views, colors=COLORS, activityColors=ACTIVITY_COLORS, activityLabels={**ACTIVITY, **IDLE}))
     data = data.replace('<', '\\u003c').replace('&', '\\u0026')
     (directory/'operator_trace.html').write_text(template.replace('@@CASES@@', data), encoding='utf-8')
     (directory/'operator_breakdown.svg').write_text(_overview(views), encoding='utf-8')

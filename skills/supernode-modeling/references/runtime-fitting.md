@@ -90,3 +90,5 @@ python skills/supernode-modeling/scripts/fit_deepep_collectives.py --output outp
 
 [legacy]: https://github.com/deepseek-ai/DeepEP/blob/a56d6156febcd9976e55adc85b5155bfac9f28f8/docs/legacy.md
 [test]: https://github.com/deepseek-ai/DeepEP/blob/a56d6156febcd9976e55adc85b5155bfac9f28f8/tests/legacy/test_low_latency.py
+
+<!-- provenance: supernode-modeling/v1/4e3c03c00b0b58319d43f47c63fc44c1 -->

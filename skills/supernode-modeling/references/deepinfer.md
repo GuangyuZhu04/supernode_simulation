@@ -107,3 +107,5 @@ for phase, tp, ep, bs in cases:
 [bench]: https://github.com/deepseek-ai/DeepInfer/blob/774ce244b87cc0eb8d4b94ab9f5de2ab22049f01/examples/README.md
 [sweep]: https://github.com/deepseek-ai/DeepInfer/blob/774ce244b87cc0eb8d4b94ab9f5de2ab22049f01/examples/sweep/run_sweep.sh
 [article]: https://zhuanlan.zhihu.com/p/2095560295930508953
+
+<!-- provenance: supernode-modeling/v1/dd3c84aa2acb5c5d8deee0b57a7b1893 -->

@@ -32,6 +32,7 @@ class EnergySpec(Spec):
     source: EnergySource
     fp8_pj_per_flop: _Cost
     bf16_pj_per_flop: _Cost | None = None
+    fp32_pj_per_flop: _Cost | None = None
     vector_pj_per_op: _Cost | None = None
     adam_pj_per_flop: _Cost
     hbm_pj_per_byte: _Cost
@@ -66,16 +67,21 @@ def project_energy(spec: EnergySpec, case: dict) -> dict:
     # equivalent_calls scales each family, including forward replay. Count
     # padded executed operations once, not the MFU numerator in addition.
     fp8 = sum(p['executed_flops'] * p['equivalent_calls'] for p in probes.values())
-    bf16 = vector = 0.
+    bf16 = fp32 = vector = 0.
     if 'kernel_details' in case:
         fp8 = 0.
         for row in case['kernel_details']:
             calls = row['calls']
             ops = row.get('executed_flops',row['flops']) * calls
+            promoted = row.get('promoted_bf16_flops', 0) * calls
+            bf16 += promoted
+            ops -= promoted
             if row['auxiliary'] or row['kind']=='norm':
                 vector += ops
             elif row['dtype']=='bf16':
                 bf16 += ops
+            elif row['dtype']=='fp32':
+                fp32 += ops
             else:
                 fp8 += ops
             vector += row.get('vector_ops',0) * calls
@@ -87,6 +93,10 @@ def project_energy(spec: EnergySpec, case: dict) -> dict:
         if spec.bf16_pj_per_flop is None:
             raise ValueError('Detailed BF16 energy requires bf16_pj_per_flop')
         parts['bf16'] = bf16 * spec.bf16_pj_per_flop * 1e-12
+    if fp32:
+        if spec.fp32_pj_per_flop is None:
+            raise ValueError('Detailed FP32 energy requires fp32_pj_per_flop')
+        parts['fp32'] = fp32 * spec.fp32_pj_per_flop * 1e-12
     if vector and spec.vector_pj_per_op is not None:
         parts['vector'] = vector * spec.vector_pj_per_op * 1e-12
     board = sum(parts.values())

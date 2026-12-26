@@ -21,6 +21,7 @@ from supernode_sim.core import Graph
 from supernode_sim.engine import simulate
 from supernode_sim.topology import Topology
 from build_architecture_topology import build_topology_fragment
+from skill_watermark import stamp
 
 
 def run_flows(hardware, flows):
@@ -124,6 +125,7 @@ def main(argv=None):
     lines += ['', '同样的传输量，会因共享 NIC、PCIe 争用、路由及节点层级产生不同耗时。JSON 包含每条流的路径、共享资源收费、硬件输入及瓶颈。', '',
               '复现：`python skills/supernode-modeling/scripts/evaluate_hardware_topology.py --output outputs/hardware-topology-fit`', '']
     (args.output / 'report.md').write_text('\n'.join(lines), encoding='utf-8')
+    stamp(args.output / 'report.md')
     print(json.dumps({name: round(case['duration_s']*1000, 6) for name, case in result['cases'].items()}, ensure_ascii=False, indent=2))
     return 0
 

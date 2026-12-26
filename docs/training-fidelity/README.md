@@ -1,15 +1,25 @@
 # L0–L4 分级训练仿真实现方案
 
+[异构训练图的跨卡调度和方向形状](../../skills/supernode-modeling/references/training-operators.md#多流与跨卡训练预测)覆盖 MGraph 信号、FSDP 生命周期、命令队列、MegaMoE 分阶段反向和小矩阵逐波仿真。[8 卡配置](../../examples/training_dag_precision.yaml)和[调度清单](../../examples/training_dag_schedule.yaml)可直接从仓库运行。
+
+[盘古 200B-VL 逐算子验证](pangu-200b-accuracy.md)记录历史单卡活动与新训练日志的证据边界、方向切分、误差变化、退步项和复跑入口。
+
+**[Issue #5 最新版直接仿真与真机差距](issue5-direct.md)** 使用 `2cc30db`，先生成预测，再与 9 组 FullAC 训练比较。另列原生重算开关对照。所有结果均未使用实测时长拟合。
+
 [示例清单](../../examples/training_fidelity.yaml) · [五级结果报告](../examples/training-fidelity/report.md) · [离线时间线](../examples/training-fidelity/operator_trace.html) · [整体架构](../simulation-architecture.md)
 
-`training-fidelity` 估算混合专家模型（MoE）在布局规则、负载均衡的集群上完成一个无故障训练步所需的时间。五级共用一份模型、负载、并行布局和显存准入规则。**L0 给出资源下界，L1 建立代表卡调度，L2–L4 用局部仿真得到的服务时间重新计算这份调度。** 任意一级都能单独运行。
+[TorchTitan 对训练仿真的影响与第二轮真机验证](issue5-round2.md)先总结框架影响，再用双层算例说明分项校准方法，最后对照 10 组配对实验，分析专家路由、到达偏差、整层重算与校准误差。
+
+[8 卡 Ascend 950DT 减层训练实测对照](issue5.md)复现 issue #5 的 L0–L4 步时，分解 AdamW、其他计算和暴露通信的差距，并按层数留出验证校正方法。[Ascend v2 单因素对照](issue5-v2.md)进一步检查速率、缓存采样与专家分块。
+
+`training-fidelity` 估算规则布局的混合专家模型（MoE）训练步时。五级共用一份模型、负载、并行布局和显存准入规则。L0 给出资源下界，L1 建立 MGraph 操作图，L2–L4 用局部仿真得到的服务时间重新调度。默认压缩重复层用于均衡筛选。分析跨卡等待、预取和偏斜时，使用[逐层全局模式](../../skills/supernode-modeling/references/mgraph.md#逐层跨卡预测)。任意一级都能单独运行。
 
 [**L0–L4 特性对照与联合配置**](features.md) 列出各级沿用和替换的机制，提供同一份 YAML 配置、四种 SU/SO 流控组合及结果核对方法。只运行 `--levels L4` 即可同时使用分块流水、缓存、微操作和分域流控。要另取 L0 下界或比较不同级别的步时，可一次指定多级。
 
 | 实现方案 | 适合回答的问题 | 先看 `result.json` 中的哪些字段 |
 |---|---|---|
 | [L0 整步资源下界](l0.md) | 模型装得下吗？即使完全重叠，哪项资源仍限制步时？ | `hbm_components_bytes`、`resource_bounds_s` |
-| [L1 算子与集合通信](l1.md) | CP、EP 和权重预取各掩盖了多少通信？ | `traffic_by_axis`、`overlap_s`、`phase_graph` |
+| [L1 算子与集合通信](l1.md) | CP、EP 和权重预取各掩盖了多少通信？ | `traffic_by_axis`、`overlap_s`、`mgraph.critical_path`、压缩模式的 `phase_graph` |
 | [L2 分块计算与多跳分包](l2.md) | GEMM 补齐、单双缓冲、包头和跳数怎样影响服务时间？ | `compute_probes`、`network_probes`、`projected_wire_bytes` |
 | [L3 缓存、Bank 冲突与拥塞反馈](l3.md) | 访存复用、片上冲突和 PFC/ECN 如何改变步时？ | `sample_metrics`、各计算样本的 `cache` 和 `vector` |
 | [L4 微操作、HBM 行访问与信用流控](l4.md) | 发射、跨 Die、信用窗口限制在哪里？能耗如何估算？ | 计算样本的 `controller`、网络样本的 `control`、可选 `energy` |
@@ -52,7 +62,7 @@ flowchart TD
     G -->|L0| H["取各资源总服务时间的最大值"]
     G -->|L1| I["算子 Roofline 与集合通信启动和传输"]
     G -->|L2–L4| J["代表矩阵和平均消息采样，换算服务时间"]
-    I --> K["计算重叠、预取和暴露通信，生成阶段图"]
+    I --> K["MGraph 调度压缩阶段图或逐层跨卡图，取得步时与关键路径"]
     J --> K
     K --> L["L4 可选能耗与温度估算"]
     K --> M["算子归因与时间构成"]
@@ -65,7 +75,7 @@ flowchart TD
 1. [`cli.py`](../../supernode_sim/cli.py) 将独立清单交给 [`run_training_fidelity()`](../../supernode_sim/training_fidelity.py)。`FidelityStudy.layout()` 要求 `CP = sequence_length / local_sequence_length` 为正整数。卡数候选不能重复，每项都要能被 `su_size`、`fsdp`、CP 整除。`ep` 须整除 `fsdp` 和每个模型的专家数。`hardware.su_rtt_us` 须包含对应的 SU 大小。
 2. [`Model.inventory()`](../../supernode_sim/case_studies/weak_scaling/inputs.py) 通过[张量清单](../../supernode_sim/components.py)统计首层、中间层、尾层，重复的中间层按重数计入。`reported_total`、`reported_active` 只供对照。示例按形状计算约为 9.649T、19.844T。每个候选只需要一个代表卡模板和最多三个层模板。
 3. `Bucket.workload()` 使用等长完整序列。`global_batch_size = cards / CP`，`effective_tokens = cards × local_sequence_length`。示例每卡 2,048 token，序列长 8,192，CP 为 4。10 万卡时每步 25,000 条序列，20 万卡时为 50,000 条。这是固定单卡负载的弱扩展。
-4. [`healthy()`](../../supernode_sim/case_studies/weak_scaling/performance.py) 先做 [HBM 准入](l0.md)，再按级别计时。L2–L4 的 `_Probes` 调用 [`compute_probe()`](../../supernode_sim/fidelity_compute.py) 和 [`network_probe()`](../../supernode_sim/fidelity_network.py)，更新服务时间后才计算重叠。`phase_graph()` 将算好的阶段时长和依赖组织成图。L4 有能耗配置时才运行 [`project_energy()`](../../supernode_sim/fidelity_energy.py)。
+4. [`healthy()`](../../supernode_sim/case_studies/weak_scaling/performance.py) 先做 [HBM 准入](l0.md)，再按级别计时。L2–L4 的 `_Probes` 调用 [`compute_probe()`](../../supernode_sim/fidelity_compute.py) 和 [`network_probe()`](../../supernode_sim/fidelity_network.py)，更新服务时间。[MGraph 调度器](../../supernode_sim/fidelity_mgraph.py)将这些服务绑定到操作图并计算步时。压缩模式按预算拆分预取和重叠，逐层模式按并行组汇合和服务区间取交集。L4 有能耗配置时才运行 [`project_energy()`](../../supernode_sim/fidelity_energy.py)。
 5. [`step_trace()`](../../supernode_sim/fidelity_trace.py) 分解可行场景的步时。`write_fidelity_report()` 与 [`export_traces()`](../../supernode_sim/fidelity_trace_export.py) 写出结果。顶层 `status` 按全部、部分、无场景可行分别为 `complete`、`partial`、`infeasible`。前两种 CLI 返回码均为 0，全部不可行时为 3。布局或采样预算错误会报错，应先修正配置。
 
 ## 如何核对结果
@@ -74,11 +84,11 @@ flowchart TD
 |---|---|
 | `report.md`、`cases.csv` | 先按 `model + cards + level` 选行，检查 `status` 和 `reason`。报告步时为毫秒，CSV 的 `_s` 为秒。失败场景不提供步时。 |
 | `result.json` | `config` 保存展开默认值后的清单。`cases[]` 保存计算明细。固定模型、卡数和输入时，核对各级 `training_flops_per_step`、`hbm_peak_bytes`、`su_sent_bytes`、`so_sent_bytes` 一致。`hbm_access_bytes` 可随分块和缓存模型变化。 |
-| `step_activity.csv`、`step_activity.svg` | 核对 `仅计算 + 仅通信 + 重叠 = 步时`。CSV 汇总表 `cases.csv` 的 `overlap_s` 是标量，JSON 场景的 `overlap_s` 在 L1–L4 按 CP、EP、FSDP 分项，五级总重叠均可从 `operator_trace.activity.totals_s.overlap` 读取。 |
+| `step_activity.csv`、`step_activity.svg` | 压缩模式核对 `仅计算 + 仅通信 + 重叠 = 步时`。全局模式还需加 `idle_s`。CSV 汇总表 `cases.csv` 的 `overlap_s` 是标量，JSON 场景的 `overlap_s` 在 L1–L4 按 CP、EP、FSDP 分项，五级总重叠均可从 `operator_trace.activity.totals_s.overlap` 读取。 |
 | `operator_breakdown.csv`、`operator_breakdown.svg` | 按场景汇总 `granularity=group` 的 `share_pct` 应为 100%。`estimated_part` 是父项内部的比例估计，不能再与父项相加。 |
-| `operator_trace.html`、`timeline.json`、`traces/*.trace.json` | HTML 可离线打开。用 Perfetto 或 Chrome 查看汇总或单场景轨道。L0 按限制资源归因，L1–L4 按计算和暴露通信归因。[轨道与分母说明](../../skills/supernode-modeling/references/training-fidelity.md) |
+| `operator_trace.html`、`timeline.json`、`traces/*.trace.json` | HTML 可离线打开。用 Perfetto 或 Chrome 查看汇总或单场景轨道。L0 按限制资源归因，L1–L4 按计算和暴露通信归因，全局模式单列空闲。[轨道与分母说明](../../skills/supernode-modeling/references/training-fidelity.md) |
 
-当前模型假设 TP=PP=1、梯度累积为 1、整层重算、FP8 权重、BF16 激活和梯度、FP32 Adam，路由均衡。每个场景最多评估 3 个代表矩阵和 7 类通信 × 2 个域。`expansion` 记录实际采样量，`projected_packets` 和 `projected_wire_bytes` 是代表卡整步推算量。固定预算下无需展开所有卡、层和报文，仿真程序在主机上的耗时见[独立基准](../examples/training-fidelity/benchmark.md)。
+当前模型假设 TP=PP=1、梯度累积为 1、整层重算、FP8 权重、BF16 激活和梯度、FP32 Adam，路由均衡。每个场景最多评估 3 个代表矩阵和 7 类通信 × 2 个域。`expansion` 记录实际采样量，`projected_packets` 和 `projected_wire_bytes` 是代表卡整步推算量。默认压缩模式在固定预算下无需展开所有卡、层和报文，仿真程序在主机上的耗时见[独立基准](../examples/training-fidelity/benchmark.md)。
 
 要追踪逐卡调度或不规则拓扑，可用原生 `simulate` 运行代表性小图，参见[函数级流程](../simulation-function-flows.md)。要纳入数据集分桶、故障和恢复，参见[弱扩展研究](../../skills/supernode-modeling/references/training-weak-study.md)。
 

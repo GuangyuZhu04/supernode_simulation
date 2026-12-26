@@ -107,3 +107,5 @@ python skills/supernode-modeling/scripts/fit_deepep_collectives.py --output outp
 [dgx]: https://docs.nvidia.com/dgx/dgxh100-user-guide/introduction-to-dgxh100.html
 [ascend]: https://github.com/Ascend/mind-cluster/blob/c38f378dbf2070399b4ade868abfdbfcaa7c8736/docs/zh/scheduling/04_usage/03_basic_scheduling/01_affinity_scheduling/03_ascend_ai_processor_based_affinity.md
 [950-whitepaper]: https://public-download.obs.cn-east-2.myhuaweicloud.com/ascend/%E6%98%87%E8%85%BE950%20NPU%E6%9E%B6%E6%9E%84%E7%99%BD%E7%9A%AE%E4%B9%A6.pdf
+
+<!-- provenance: supernode-modeling/v1/b6e39bad64215f1281bdef9f7de89867 -->

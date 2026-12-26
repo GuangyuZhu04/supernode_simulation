@@ -39,6 +39,7 @@ class StepFeedback(Spec):
     operations: list[_Name] = Field(min_length=1)
     rank: _Index
     repeats: _Positive = 1
+    mode: Literal['collective_body', 'rank_window'] = 'collective_body'
 
 
 class ReplaySpec(GraphSpec):

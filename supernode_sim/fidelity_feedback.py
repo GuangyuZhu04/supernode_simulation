@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+from collections import Counter, defaultdict
 from copy import deepcopy
 from math import fsum, isclose
+
 from .fidelity_ascend import resolve_rates
 from .fidelity_replay_fabric import StepFeedback
 
@@ -33,49 +35,126 @@ def _selected(window, rank, names):
     return ops
 
 
-def aggregate_binding(case, window):
-    """Interpret the selected rank as a sample for the covered byte fraction.
+def _collective_profile(name, participants, messages):
+    """Split each local window at the last active arrival, without imposing a barrier.
 
-    Do not charge the producer, the whole window, gaps, or the consumer wait.
-    Uncovered service and wire traffic retain the original projection.
+    A sparse AllToAllV may have idle members or even finish on one peer before
+    another pair starts. Only a message endpoint can delay actual transfers.
+    Use message lifetimes, independent of any truncation of the hop trace.
+    """
+    active = [p for p in participants if p['sent_bytes'] or p['received_bytes']]
+    if not active:
+        raise ValueError('Feedback requires nonzero communication work')
+    rho = max(p['start_s'] for p in active)
+    end = max(p['end_s'] for p in active)
+    early = defaultdict(list)
+    sent = Counter()
+    count = 0
+    for message in messages:
+        sent[message['src']] += message['payload_bytes']
+        start = message['first_tx_s']
+        if start < rho:
+            count += 1
+            interval = start, min(rho, message['end_s'])
+            early[message['src']].append(interval)
+            early[message['dst']].append(interval)
+
+    rows = []
+    for p in participants:
+        rank = p['rank']
+        if sent[rank] != p['sent_bytes']:
+            raise ValueError('Replay message ledger disagrees with selected work')
+        # Merge intersecting send and receive windows. In-flight time includes
+        # propagation and queueing and is not serializer busy time.
+        cursor = p['start_s']
+        inflight = 0.0
+        for left, right in sorted(early[rank]):
+            inflight += max(0.0, right - max(cursor, left))
+            cursor = max(cursor, right)
+        duration = p['end_s'] - p['start_s']
+        body = max(0.0, p['end_s'] - max(rho, p['start_s']))
+        before = duration - body
+        rows.append(dict(
+            rank=rank, start_s=p['start_s'], end_s=p['end_s'], rank_window_s=duration,
+            sent_bytes=p['sent_bytes'], received_bytes=p['received_bytes'],
+            pre_rendezvous_s=before, early_inflight_s=min(before, inflight),
+            wait_s=max(0.0, before - inflight), body_s=body,
+        ))
+    return dict(
+        op=name, rendezvous_s=rho, end_s=end, body_s=end - rho,
+        last_arrival_ranks=[p['rank'] for p in active if p['start_s'] == rho],
+        pre_rendezvous_messages=count, participants=rows,
+    )
+
+
+def aggregate_binding(case, window):
+    """Replace covered per-rank work by a call's post-arrival critical tail.
+
+    Group-average the traffic ledger over the same participants as the step.
+    The legacy rank_window mode samples one endpoint including its early wait.
     """
     binding = StepFeedback.model_validate(window['config']['step_feedback'])
     name, rank = binding.target, binding.rank
     target = case['comm_by_collective'][name]
-    ops = _selected(window, rank, binding.operations)
     configs = {op['name']: op for op in window['config']['operations']}
-    for op in ops:
-        group = sorted(configs[op['op']]['ranks'])
-        if op['kind'] != _KINDS[name] or len(group) != target['group']:
+    members = defaultdict(list)
+    by_call = defaultdict(list)
+    for op in window['operations']:
+        members[op['op']].append(op)
+    for m in window['messages']:
+        by_call[m['op']].append(m)
+    calls = []
+    for key in binding.operations:
+        group = sorted(configs[key]['ranks'])
+        rows = sorted(members[key], key=lambda p: p['rank'])
+        if [p['rank'] for p in rows] != group or rank not in group:
+            raise ValueError('Missing or duplicate feedback participant')
+        if len(group) != target['group'] or any(p['kind'] != _KINDS[name] for p in rows):
             raise ValueError('Replay operation kind or group size does not match the step')
         stride = target['stride']
         origin = rank // (stride * len(group)) * stride * len(group) + rank % stride
         if group != list(range(origin, origin + len(group) * stride, stride)):
             raise ValueError('Replay rank group does not match the step layout')
+        calls.append(_collective_profile(key, rows, by_call[key]))
+    messages = [m for key in binding.operations for m in by_call[key]]
+    if binding.mode == 'rank_window':
+        ops = _selected(window, rank, binding.operations)
+        duration = fsum(op['end_s'] - op['start_s'] for op in ops)
+        messages = [m for m in messages if m['src'] == rank]
+        divisor = 1
+    else:
+        calls.sort(key=lambda c: c['rendezvous_s'])
+        if any(a['end_s'] > b['rendezvous_s'] for a, b in zip(calls, calls[1:])):
+            raise ValueError('Cannot add overlapping collective bodies into one service slot')
+        duration = fsum(c['body_s'] for c in calls)
+        divisor = target['group']
+
+    def projected(field, rows):
+        amount = sum(m[field] for m in rows) * binding.repeats
+        return amount // divisor if amount % divisor == 0 else amount / divisor
+
     total = target['su_bytes'] + target['so_bytes']
-    covered = sum(op['sent_bytes'] for op in ops) * binding.repeats
+    covered = projected('payload_bytes', messages)
     if not total or covered > total * (1 + 1e-12):
         raise ValueError('Replay coverage exceeds communication payload in the step')
     fraction = min(1.0, covered / total)
-    duration = fsum(op['end_s'] - op['start_s'] for op in ops) * binding.repeats
-    messages = [m for m in window['messages'] if m['src'] == rank and m['op'] in binding.operations]
-    if sum(m['payload_bytes'] for m in messages) * binding.repeats != covered:
-        raise ValueError('Replay message ledger disagrees with selected work')
     domain = window['rates']['su_size']
-    local = sum(m['payload_bytes'] for m in messages if m['dst'] // domain == rank // domain)
+    local = projected('payload_bytes', (m for m in messages if m['dst'] // domain == m['src'] // domain))
     return dict(
         **binding.model_dump(),
+        calls=calls,
         covered_bytes=covered,
         coverage=fraction,
         reference_su_bytes=target['su_bytes'],
         reference_so_bytes=target['so_bytes'],
-        covered_su_bytes=local * binding.repeats,
-        covered_so_bytes=covered - local * binding.repeats,
-        reference_service_s=case['comm_service_by_collective_s'][name],
-        replacement_s=duration,
+        covered_su_bytes=local,
+        covered_so_bytes=covered - local,
+        reference_service_s=case.get('mgraph', {}).get('modeled_collective_s',
+                                                       case['comm_service_by_collective_s'])[name],
+        replacement_s=duration * binding.repeats,
         reference_step_s=case['step_time_s'],
-        sampled_packets=sum(m['packets'] for m in messages) * binding.repeats,
-        sampled_wire_byte_hops=sum(m['wire_byte_hops'] for m in messages) * binding.repeats,
+        sampled_packets=projected('packets', messages),
+        sampled_wire_byte_hops=projected('wire_byte_hops', messages),
     )
 
 
@@ -148,7 +227,8 @@ def bind_dag(events, window, rank, bindings):
         duration = fsum(op['end_s'] - op['start_s'] for op in ops)
         floor = duration - job['startup_s']
         if floor > 0:
-            job['legs'].append(dict(duration_s=floor, work={}, size=0, lane='window'))
+            # deepcopy preserves aliases, including legs shared by repeated calls.
+            job['legs'] = [*job['legs'], dict(duration_s=floor, work={}, size=0, lane='window')]
         job.update(window_floor_s=duration, window_ops=list(names), window_rank=rank)
         used.update(names)
     return jobs

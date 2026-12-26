@@ -109,3 +109,5 @@ synthetic 案例只能验证机制；真实准确度需要同模型、硬件、�
 Vidur 源码中的全量训练后评分也不能替代本项目的留出验证；外部论文误差不作为本项目验收阈值。
 
 具体输入示例、匹配行为、输出与执行命令见 [operator-traces.md](operator-traces.md)。
+
+<!-- provenance: supernode-modeling/v1/5f15df1475bd55d29c779de8bf5a6fa5 -->

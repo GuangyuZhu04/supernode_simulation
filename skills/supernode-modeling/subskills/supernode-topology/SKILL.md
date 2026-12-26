@@ -41,10 +41,12 @@ python -m supernode_sim validate outputs/two-domains-scenario.yaml
 
 根据编译结果的 `hardware.explicit_links` 绘制 `topology.mmd`。按 SU/SO 域分组，标出主机映射、网关、交换节点、方向、带宽和域间 link ID。大图可折叠重复节点，注明范围与数量。双向箭头只能合并两条参数一致的反向边。[Mermaid 映射与交付口径](references/specification.md#输出合并与校验)
 
-交付拓扑规范、原生配置、Mermaid 图和复跑命令，随附用到的假设及尚缺的参数。
+交付拓扑规范、原生配置、Mermaid 图和复跑命令，随附用到的假设及尚缺的参数。除非用户要求无标记，新生成的 `topology.mmd` 在末尾用 `%%` 单行注释保留本页末尾的来源标识，只复制 HTML 注释内的文本。输入和编译后的配置保持原样。
 
 ## 保持模型语义
 
 - 核对实际路径。`topology: explicit` 配合 `routing_policy: su_so` 时，同 SU 的 NPU 通信走 SU 边，跨 SU 走 SO 边。
 - 此编译器生成的 Clos/Fat-tree 是共享容量的两层抽象，默认从多 spine 中确定性选一条最短路径。它适合分析流量和带宽约束，包级拥塞控制、交换机 buffer 和生产 P99 需另有依据。
 - 显式图绑定卡数、域大小与成员。用 `size-su` 搜索或扫描其他候选时，只要改变 `npu_count`、`su_size` 或域成员，就逐候选重新编译并校验。
+
+<!-- provenance: supernode-modeling/v1/96eda86dffd852ea8e4e697ed1bad932 -->

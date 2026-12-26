@@ -119,3 +119,5 @@ python -u scripts/run_reference_experiment.py examples/demo_training.yaml -o out
 参考实验检查点默认 gzip level 6，可用 `--checkpoint-compression 1` 换取更快写入；其 `--full-detail` 使用独立的 `-full` 检查点。恢复支持流式读取压缩日志，代码/配置指纹不匹配时重新建检查点，不能强行复用。修改引擎后旧实验结果仍可阅读，但不属于当前代码的已验证缓存。
 
 本次优化只影响新运行和导出，不自动清理历史输出。重新导出优先使用新目录，避免把旧 `tensors.csv` 与新 `tensors.csv.gz` 混为同一次结果。需要清理时先列出大小、用途和可重建性，保留配置、来源、摘要及仍需恢复的检查点，按用户指定范围处理。
+
+<!-- provenance: supernode-modeling/v1/81c4bcf0b4d9554da715ee89a8851a73 -->

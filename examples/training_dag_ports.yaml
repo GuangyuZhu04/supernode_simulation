@@ -1,0 +1,23 @@
+# One effective full-duplex endpoint and two independent forwarding planes.
+# Port counts and family labels are explicit, with no measured service times.
+lanes: {access: 1, SU: 1, SO: 1}
+staged: true
+keep_intervals: true
+isolate: none
+routes:
+  DenseAG: {family: ag, port_class: dense_ag}
+  ExpertAG: {family: ag, port_class: expert_ag}
+  DenseRS: {family: rs, port_class: dense_rs}
+  ExpertRS: {family: rs, port_class: expert_rs}
+  # CountAR exchanges router counts, not a weight-gradient reduction.
+  CountAR: {family: other, port_class: counts_ar}
+  CPIn: {family: alltoallv, port_class: cp}
+  CPOut: {family: alltoallv, port_class: cp}
+  CPInGrad: {family: alltoallv, port_class: cp}
+  CPOutGrad: {family: alltoallv, port_class: cp}
+  DispatchA: {family: dispatch, port_class: dispatch_fwd}
+  DispatchB: {family: dispatch, port_class: dispatch_fwd}
+  CombineA: {family: combine, port_class: combine_fwd}
+  CombineB: {family: combine, port_class: combine_fwd}
+  CombineGrad: {family: combine, port_class: combine_bwd}
+  DispatchGrad: {family: dispatch, port_class: dispatch_bwd}

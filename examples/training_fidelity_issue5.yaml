@@ -1,0 +1,60 @@
+# Reconstructed homogeneous baseline for https://github.com/GuangyuZhu04/supernode_simulation/issues/5
+# reported_* describe the proxy inventory only, not the checkpoint.
+cards: [8]
+su_size: 8
+fsdp: 8
+ep: 8
+sequence_length: 8192
+local_sequence_length: 4096
+models:
+  proxy_1L:
+    layers: 1
+    hidden: 5120
+    experts: 384
+    shared: 1
+    top_k: 6
+    intermediate: 2304
+    vocab: 129280
+    head_dim: 512
+    kv_heads: 1
+    reported_total: 15008414720
+    reported_active: 969297920
+  proxy_2L:
+    layers: 2
+    hidden: 5120
+    experts: 384
+    shared: 1
+    top_k: 6
+    intermediate: 2304
+    vocab: 129280
+    head_dim: 512
+    kv_heads: 1
+    reported_total: 28692997120
+    reported_active: 1276672000
+hardware:
+  # BF16 peak in the existing FP8 rate field. The proxy still uses FP8 byte counts.
+  fp8_flops: 5.0e+14
+  su_Bps: 1.0e+12
+  so_Bps: 1.0e+11  # unused, all ranks in a single SU
+  hbm_bytes: 103079215104
+  hbm_Bps: 4.0e+12
+  su_rtt_us: {8: 4.2}
+schedule: {prefetch_layers: 1, attention_tiles: 4, moe_chunks: 4, overlap_efficiency: 0.75}
+compute: {dies: 2, inter_die_Bps: 4.0e+12, sample_k_slices: 16}
+network: {sample_packets: 128, l4_credit_domains: [SU], credit_flits: 512}
+assumptions:
+  compute_efficiency: 0.5
+  hbm_efficiency: 0.8
+  su_efficiency: 0.8
+  so_efficiency: 0.7
+  so_rtt_us: 5
+  hbm_limit: 0.9
+  runtime_bytes: 8.0e+9
+  ddr_bytes_per_card: 1.28e+11
+  ddr_Bps_per_card: 8.0e+9
+  fp32_to_fp8_peak: 0.1
+  source: {status: assumed, description: "Issue 5 rates and synthetic schedule from training_fidelity.yaml."}
+source:
+  status: assumed
+  uri: https://github.com/GuangyuZhu04/supernode_simulation/issues/5
+  description: "Reconstruction of issue 5 baseline, 8 Ascend 950DT, CP=2. Homogeneous GQA proxy, synthetic probes."

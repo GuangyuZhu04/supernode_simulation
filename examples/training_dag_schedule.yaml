@@ -1,0 +1,35 @@
+# Use with training_dag_synthetic.yaml. All values are structural assumptions.
+source:
+  status: assumed
+  description: 两类 DP 代表卡，单个训练块。仅稠密和专家分片通信同步，CP 及融合 EP 继续独立执行。
+fifo_streams: [compute, cp, ep, ag, prefetch]
+signals:
+  # Record on QKV launch. This is an additional release condition.
+  - {producer: 3, at: start, consumer: 2, notify_cycles: 40}
+ranks:
+  mask: 2
+  sync_ops: [DenseAG, ExpertAG, ExpertRS, DenseRS]
+  variants:
+    - rank: 2
+      replace: {attention: peer_attention, attention_grad: peer_attention_grad}
+prefetch:
+  - name: block
+    distance: 1
+    slots: 2
+    buffer_bytes: 1500000
+    units:
+      - {gather: 0, consume: 3, release: 27}
+      - {gather: 2, consume: 12, release: 20}
+reductions:
+  - name: gradients
+    depth: 2
+    units:
+      - {reduce: 22, ready: [20, 20]}
+      - {reduce: 28, ready: [23, 27, 27]}
+control:
+  clock_hz: 1.0e+9
+  cycles_per_command: 1024
+  engines: 2
+  rules:
+    - {kinds: [allreduce], max_bytes: 65536, per_call: 4, per_peer_batch: 4, per_round: 1}
+    - {kinds: [allgather, reducescatter], per_call: 2}

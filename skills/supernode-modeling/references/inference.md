@@ -97,3 +97,5 @@ python scripts/summarize_kimi_sp_inference.py
 ```
 
 输出目录为 `outputs/kimi-k3-10t-sp/`。SP 数值必须核对 AG、RS、embedding/output 边界和 decode padding；不能把 TP 参数改名后直接称为序列并行仿真。
+
+<!-- provenance: supernode-modeling/v1/4c78c8d161a3566fbc11e44218605e9f -->

@@ -89,3 +89,5 @@ kernel `duration_s` 仍为**不含 startup_s**的独占服务时间。msprof 的
 真实精度改进需要目标环境的留出数据。建议按 payload、batch、上下文、prefill/decode、rank 布局和竞争模式分别留出，不把同一次重复采样随机拆成独立泛化证据。先报告分阶段误差与覆盖范围，再检查完整推理的 TTFT/TPOT/吞吐；没有生产队列模型时不报告生产 P99 保证。
 
 此前 **23.19%→3.96% 是 H800 DeepEP 固定形状的公开参考实验**。本通用示例仅验证多环境适配及插值行为，不能据其合成数据宣布 A2/A3/950 的误差降低。
+
+<!-- provenance: supernode-modeling/v1/1163f6d0026e5c27abf743e226e67fd1 -->

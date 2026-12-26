@@ -42,6 +42,7 @@ header .tools button{font-weight:550;padding:9px 15px}
 .stat em{font-size:12px;font-style:normal;color:var(--muted);margin-left:4px}
 .stat .k{font-size:13px;color:var(--muted)}
 .stat .k b{margin-left:8px;font-size:14px;color:var(--tone)}
+@media(min-width:951px){.stats.global{grid-template-columns:repeat(5,1fr)}.stats.global .stat+.stat{padding-left:14px}}
 .composition{display:flex;height:12px;overflow:hidden;margin:0 23px 18px;border-radius:5px}
 .composition i{height:100%}
 .dot{display:inline-block;width:10px;height:10px;border-radius:3px;margin-right:7px;flex-shrink:0}
@@ -138,7 +139,7 @@ footer{padding:16px 2px 0;display:flex;gap:16px;justify-content:space-between}
     <div id="levels" class="seg" role="group" aria-label="仿真级别"></div>
   </div>
   <div id="stats" class="stats" aria-live="polite"></div>
-  <div id="composition" class="composition" role="img" aria-label="三项互斥时间构成"></div>
+  <div id="composition" class="composition" role="img" aria-label="单步时间构成"></div>
   <div id="status" hidden role="status"></div>
 </section>
 <section class="panel chart" id="chart">
@@ -238,6 +239,8 @@ function load(){
     return;
   }
   const step=t.step_time_s,a=t.activity;
+  const global=t.finish_rank!=null;
+  byId('stats').classList.toggle('global',global);
   const peak=t.operators.reduce((a,b)=>a.share_pct>b.share_pct?a:b);
   const total=a.totals_s;
   stat(bound?'单步下界':'单步时长',step,bound?'完全重叠假设 · '+resources[bound]+' 受限':'最大贡献项 · '+peak.label);
@@ -245,12 +248,14 @@ function load(){
   stat('仅通信',total.communication_only,(bound?'网络下界 ':'含重叠共 ')+ms(a.communication_total_s)+' ms','communication_only');
   stat(bound?'理想重叠':'重叠 · Overlap',total.overlap,a.communication_total_s?
        '占通信时间 '+pct(100*total.overlap/a.communication_total_s):'无通信','overlap');
+  if(global)stat('等待与启动间隙',total.idle,'计算和通信均空闲','idle');
   byId('composition').setAttribute('aria-label',Object.keys(total).map(k=>activityLabels[k]+pct(a.share_pct[k])).join('，'));
-  byId('badge').textContent=bound?'L0 · 完全重叠假设':'代表卡 · 聚合估算';
+  byId('badge').textContent=bound?'L0 · 完全重叠假设':global?'MGraph · Rank '+t.finish_rank:'代表卡 · 聚合估算';
   byId('chart-title').textContent=bound?'资源下界':'一步训练时间线';
   byId('scope').textContent=bound?
     Object.entries(resources).map(([k,v])=>v+' '+ms(current.resource_bounds_s[k])+' ms').join(' · ')+
-    '。两组资源均取较大值并从零同时开始，仅展示理想下界，不推断算子先后或配对。':
+    '。两组资源均取较大值并从零同时开始，仅展示理想下界，不推断算子先后或配对。':global?
+    '显示最晚结束卡的时间线。通信从汇合后的主体起点算起。等待与启动间隙只计两条流同时空闲的时间。跨卡阻塞关系见关键路径。':
     '时间构成按仅计算、仅通信、重叠互斥划分。选择紫色 Overlap 区间可查看同时运行的算子。下方步时归因将重叠计入计算。';
   byId('legend').hidden=!!bound;
   renderChart();renderRows();
@@ -287,6 +292,7 @@ function intervalLink(el,e){
   el.traceEvent=e;
   el.dataset.interval=e.args.state;
   const msg=intervalTitle(e)+'\n'+num(e.ts/1000,4)+' – '+num((e.ts+e.dur)/1000,4)+' ms'+
+    (e.args.compute_stage?'\n'+e.args.compute_stage+'\n'+e.args.communication_stage:'')+
     '\n区间 '+ms(e.dur/1e6)+' ms · 占整步 '+pct(e.args.slice_pct_of_step)+
     (e.args.track==='overlap'?' · 占重叠 '+pct(e.args.slice_pct_of_overlap):'');
   el.setAttribute('aria-label',msg);
@@ -324,7 +330,8 @@ function highlight(){
       (key.track==='overlap'?' · 占重叠 '+pct(key.slice_pct_of_overlap):'');
     box.append(node('strong','',intervalTitle(windowFocus)),node('span','',note));
   }else{
-    const note=t.limiting_resource?'限制资源贡献 '+pct(entry.share_pct):
+    const note=t.limiting_resource?'限制资源贡献 '+pct(entry.share_pct):entry.kind==='idle'?
+      '两条流均空闲 '+ms(entry.attributed_s)+' ms · '+pct(entry.share_pct):
       '计入整步 '+ms(entry.attributed_s)+' ms · '+pct(entry.share_pct)+'　服务 '+ms(entry.service_s)+' ms'+
       (entry.kind==='communication'?'　掩盖 '+ms(entry.overlap_s)+' ms':'');
     box.append(dot(entry.group),node('strong','',entry.label),node('span','',note));
@@ -367,7 +374,7 @@ function renderChart(){
   if(bound)for(const [key,value] of Object.entries(resources)){
     titles[key]=value;titles[key+'_detail']=value+'细分*';
   }
-  const tracks=new Map();
+  const tracks=new Map(), rulerWidth=ruler.clientWidth;
   for(const e of current.events){
     const lane=e.args.track;
     if(e.ph!=='X'||!lane||((!byId('detail').checked||mode==='overlap')&&lane.endsWith('_detail')))continue;
@@ -384,7 +391,7 @@ function renderChart(){
     const right=x+e.dur/(step*1e6)*zoom;
     if(right<=0||x>=1)continue;
     const w=Math.min(1,right)-Math.max(0,x);
-    const available=w*ruler.clientWidth;
+    const available=w*rulerWidth;
     const button=node('button','band');
     button.style.left=(Math.max(0,x)*100)+'%';button.style.width=(w*100)+'%';
     if(lane==='activity'||lane==='overlap'){
@@ -407,6 +414,7 @@ function renderChart(){
     if(available>190)button.textContent=label+'  '+num(value,1)+'%';
     else if(available>61)button.textContent=num(value,1)+'%';
     const msg=r.label+(e.args.overlapped?' · 被计算掩盖':'')+(e.args.parent?' · 工作量估算':'')
+      +(t.finish_rank!=null&&r.kind!=='idle'?'\n'+e.args.stage:'')
       +'\n'+num(e.ts/1000,4)+' – '+num((e.ts+e.dur)/1000,4)+' ms'
       +'\n当前区间 '+ms(e.dur/1e6)+' ms · 占'+(bound?'资源':'整步')+' '+pct(value);
     link(button,r,msg);tracks.get(lane).append(button);
@@ -421,10 +429,10 @@ function renderChart(){
 function renderRows(){
   const t=current.trace;
   if(!t.available)return;
-  const bound=t.limiting_resource, detail=byId('detail').checked;
+  const bound=t.limiting_resource, detail=t.finish_rank==null&&byId('detail').checked;
   const choices=bound?resources:overview;
   buttons('groups',choices,mode,key=>{mode=key;focus=null;windowFocus=null;renderChart();renderRows()});
-  byId('detail').parentElement.hidden=mode==='overlap';
+  byId('detail').parentElement.hidden=mode==='overlap'||t.finish_rank!=null;
   if(mode==='overlap'){renderPairs();return}
   let denominator,caption;
   if(bound){
@@ -459,7 +467,7 @@ function renderRows(){
     name.append(dot(r.group),document.createTextNode(r.label));
     const meter=node('span','meter scale'),bar=node('i');
     bar.style.background=color(r.group);bar.style.width=Math.min(100,share(r))+'%';meter.append(bar);
-    line.append(name,meter,node('span','num pct',pct(share(r))),node('span','sec num',ms(r.service_s)),
+    line.append(name,meter,node('span','num pct',pct(share(r))),node('span','sec num',ms(r.kind==='idle'?null:r.service_s)),
       node('span','sec num',ms(bound?r.attributed_s:r.kind==='communication'?r.overlap_s:null)),node('span','num',ms(value(r))));
     link(line,r,r.label+(r.method?' · 估算':'')+'\n'+choices[mode]+'占比 '+pct(share(r))+
       '\n'+ms(value(r))+' / '+ms(denominator)+' ms'+(r.method?'\n占父算子 '+pct(r.fraction*100):''));

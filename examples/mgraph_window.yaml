@@ -1,0 +1,30 @@
+# Synthetic synchronous Combine. All clocks use the same zero, in microseconds.
+source:
+  status: assumed
+  description: Two-rank MoE window with a one-microsecond launch gap and a shared branch.
+collectives:
+  combine.0: [0, 1]
+nodes:
+  - {id: expert0@0, rank: 0, stream: core, op: Expert, kind: compute, start_us: 0, end_us: 20}
+  - {id: expert1@1, rank: 1, stream: core, op: Expert, kind: compute, start_us: 0, end_us: 12}
+  - {id: shared@1, rank: 1, stream: core, op: Shared, kind: compute, start_us: 13, end_us: 17}
+  - id: combine@0
+    rank: 0
+    stream: ep
+    op: Combine
+    kind: communication
+    collective: combine.0
+    deps: [expert0@0]
+    start_us: 21
+    end_us: 26
+  - id: combine@1
+    rank: 1
+    stream: ep
+    op: Combine
+    kind: communication
+    collective: combine.0
+    deps: [expert1@1]
+    start_us: 13
+    end_us: 26
+  - {id: add@0, rank: 0, stream: core, op: Add, kind: compute, deps: [combine@0], start_us: 26, end_us: 30}
+  - {id: add@1, rank: 1, stream: core, op: Add, kind: compute, deps: [combine@1], start_us: 26, end_us: 30}

@@ -70,3 +70,5 @@ python -m supernode_sim simulate examples/features/synthetic-training.yaml -o ou
 在 `report.md` 查看训练工作量口径，在 `result.json → metrics.training_accounting` 查看分阶段/角色/dtype 的守恒关系。checkpoint 开关对比应保持模型、硬件、microbatch、累积步数、DP 和精度一致。trace 或 profile 改变执行拆解/时延后，不能重复计算父组件或计时 limiter 的工作。
 
 要声称准确度改善，仍须从同条件框架运行获取独立 step-time、算子/通信与内存峰值观测；上述公开实现启发的是参数与过程分解，不是本项目的误差保证。
+
+<!-- provenance: supernode-modeling/v1/a2f45bd7d79c586a8ba971e927f50400 -->

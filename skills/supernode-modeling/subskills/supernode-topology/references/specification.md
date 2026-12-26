@@ -105,3 +105,5 @@ python skills/supernode-modeling/subskills/supernode-topology/scripts/build_topo
 ```
 
 该样例没有设备计算或存储 profile。若与 `examples/demo_training.yaml` 结合，先检查基场景的 4 卡配置与执行布局：8 卡拓扑通常需要在独立副本中明确把 `execution.dp` 改为 2，并说明全局 batch 的变化后再用 `--base`。不能直接把原 4 卡场景当作匹配的 8 卡负载。
+
+<!-- provenance: supernode-modeling/v1/8e04fbc8da6454fd8d13fe2596fdf70c -->

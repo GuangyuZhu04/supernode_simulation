@@ -197,3 +197,5 @@ observation:
 对确实将 grouped GEMM 输入逐专家补齐并物化中间激活的实现，可设 `execution.training_moe_routing.expert_row_multiple`。例如 28 个有效分配均衡送到 8 个专家，有 4 个专家收 3 行、4 个收 4 行。若要求 8 行对齐，则专家端执行 64 行，ragged dispatch 仍按 28 行发送（含本地份额）。固定容量路径先应用 `expert_capacity_factor`，再对齐本地执行行。每次前向、反向和重计算按各自 microbatch 计算，填充计入执行 FLOPs 和相应激活工作区。有效模型 FLOPs 继续按接受的分配计数。空专家保留零行。
 
 这是均衡路由假设下的估计。需要从目标 kernel 的 grouped GEMM 描述或 tensor shape 核实实际物化的行对齐，单凭底层指令 tile 大小无法推断分配的 HBM。仅观察到 MFU 时保留默认连续行模型。路由倾斜仍需逐专家 token 直方图或逐 peer 流量验证。
+
+<!-- provenance: supernode-modeling/v1/95d6af681b1b53658464b54db9851635 -->

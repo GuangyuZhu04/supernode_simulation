@@ -1,0 +1,170 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>盘古 200B-VL · 训练时延与方向形状</title>
+<style>
+:root{--ink:#132c38;--dim:#516772;--line:#d7e0df;--blue:#136783;--green:#0b7366;--orange:#b7531b;--cream:#f6f7f2;--paper:#fff;--dark:#112e3d}
+*{box-sizing:border-box}body{margin:0;color:var(--ink);background:var(--cream);font:15px/1.65 "Segoe UI","Microsoft YaHei",system-ui,sans-serif;font-variant-numeric:tabular-nums}h1,h2,h3,p{margin:0}h1{font-size:clamp(25px,3.1vw,43px);letter-spacing:-.025em;line-height:1.28;margin:.32em 0}h2{font-size:21px;line-height:1.42}h3{font-size:16px}a{color:var(--blue);text-decoration:none}a:hover{text-decoration:underline}.wrap{width:min(1380px,94vw);margin:auto}header{background:var(--dark);color:#fff;padding:30px 0 35px}header p{color:#c7dbdf;max-width:850px}.over{color:#94ded3;font-size:12px;letter-spacing:.20em;font-weight:600}.between{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px}header a{color:#d5efed;font-size:14px}nav{display:flex;flex-wrap:wrap;gap:16px}section,.panel{background:var(--paper);border:1px solid var(--line);border-radius:10px;padding:clamp(15px,2vw,26px);margin:16px 0}.stick{position:sticky;top:0;z-index:4;background:#f6f7f2f7;padding:13px 0;border-bottom:1px solid var(--line)}.filters{display:flex;align-items:end;gap:12px;flex-wrap:wrap}label,.minor,small{font-size:13px;color:var(--dim)}select,input,button{font:inherit;border:1px solid #bccacb;border-radius:6px;background:white;padding:8px 12px;color:var(--ink);max-width:100%}select,button{cursor:pointer}select:focus-visible,input:focus-visible,button:focus-visible,a:focus-visible{outline:3px solid #40bdac;outline-offset:2px}button:hover{background:#eef7f6}button.on,.primary{background:var(--blue);color:white;border-color:var(--blue)}.primary:hover{background:#10546b}button:disabled{opacity:.5;cursor:default}.toggle{display:flex}.toggle button{border-radius:0}.toggle button:first-child{border-radius:6px 0 0 6px}.toggle button:last-child{border-radius:0 6px 6px 0;margin-left:-1px}.form{display:flex;flex-direction:column;gap:3px}.form select{min-width:210px}.nums{display:grid;grid-template-columns:repeat(4,1fr);gap:13px;margin:18px 0}.tile{border:1px solid var(--line);background:white;padding:15px 18px;border-radius:9px}.tile b{display:block;font-size:clamp(23px,2.6vw,36px);font-weight:650;letter-spacing:-.03em;line-height:1.4}.tile b em{font-size:16px;font-style:normal;font-weight:500}.tile h3{font-weight:500;font-size:14px;color:var(--dim)}.tile small{display:block}.super{background:var(--dark);color:white;border-color:var(--dark)}.super h3,.super small{color:#b9dfdb}.dim{color:var(--dim)}.note{border-left:4px solid #d27534;padding:10px 14px;background:#fff6e9;color:#733716;margin-top:18px}.statement{border-left:4px solid var(--green);background:#eef7f3;padding:11px 14px;margin-top:18px}section p{margin-top:7px;max-width:1000px}.legend{display:flex;gap:18px;align-items:center;color:var(--dim);font-size:13px;flex-wrap:wrap}.legend i{display:inline-block;width:11px;height:11px;margin-right:6px;border-radius:2px}.bar{display:grid;align-items:center;gap:14px;grid-template-columns:110px minmax(10px,1fr) 108px;margin:15px 0}.bar strong{text-align:right}.stack{background:#edf2f1;display:flex;border-radius:4px;overflow:hidden;height:33px}.seg{height:100%;display:flex;justify-content:center;align-items:center;text-wrap:nowrap;color:white;font-size:13px;overflow:hidden}.local{background:#235c7b}.exp{background:#b9541d}.cover{background:#0a7c70}.two{display:grid;grid-template-columns:1fr 1fr;gap:18px}.two section{margin:0;min-width:0}.matrix{display:grid;grid-template-columns:1fr 1fr 1fr;gap:14px;margin:22px 0}.matrix article{background:#f4f8f8;padding:15px;border-radius:7px;min-width:0}.matrix b{display:block;font:600 clamp(14px,1.48vw,20px)/1.7 Consolas,monospace;color:var(--blue);overflow-wrap:anywhere}.matrix strong{font-size:19px}.track{height:9px;border-radius:3px;background:#dfe7e7;margin:10px 0;overflow:hidden}.track i{display:block;background:var(--green);height:100%}.matrix small{display:block}.scroll{overflow:auto;margin-top:13px;border:1px solid var(--line);border-radius:6px}.scroll.big{max-height:560px}table{border-collapse:separate;border-spacing:0;width:100%;font-size:14px;text-align:right;white-space:nowrap}th,td{border-bottom:1px solid #e6eceb;padding:9px 12px}th{background:#edf3f2;color:#425a64;font-weight:600;position:sticky;top:0;z-index:1}th:first-child,td:first-child{text-align:left}tbody tr:last-child td{border-bottom:0}tbody tr:hover{background:#edf6f5}td:first-child{font-weight:550}tr.chosen{background:#dff3ed}tr.sel{cursor:pointer}.pos{color:#a74115}.good{color:var(--green)}.dash{color:#839397}.tags{display:flex;gap:6px;flex-wrap:wrap;margin:16px 0}.tags button{padding:5px 12px}.detail-head{margin:12px 0}.rlabel{text-align:left}.divider{border-top:1px solid var(--line);margin:16px 0}.nums .minor{color:inherit}.filelinks{display:flex;flex-wrap:wrap;gap:9px 20px}summary{cursor:pointer;font-weight:600}details{padding:10px 0}footer{padding:12px 0 35px;color:var(--dim);font-size:13px}.snum{font-family:Consolas,monospace;color:var(--green);margin-right:10px;font-size:15px;vertical-align:2px}.charthead{margin-bottom:14px}.hit{color:var(--green);font-weight:600}.subtle{padding:8px 0;font-size:13px;color:var(--dim)}
+@media(max-width:1000px){.two{grid-template-columns:1fr}.nums{grid-template-columns:1fr 1fr}.stick{position:static}.bar{grid-template-columns:90px 1fr 80px;gap:8px}.matrix{gap:6px}.matrix article{padding:10px}}
+@media(max-width:640px){header{padding:19px 0}nav{gap:12px}.form{width:100%}.form select{min-width:0}.filters{gap:8px}.bar{font-size:12px;grid-template-columns:65px 1fr 69px}.stack{height:25px}.seg{font-size:0}.matrix{grid-template-columns:1fr}.nums{gap:7px}.tile{padding:9px 11px}.tile h3,.tile small{font-size:12px}h2{font-size:18px}th,td{padding:8px 10px}.over{font-size:10px}.filelinks{font-size:13px}.toggle{max-width:100%}}
+@media print{.stick,.tags,.detail-head,button{display:none}.scroll,.scroll.big{max-height:none;overflow:visible}body{font-size:12px}section{break-inside:avoid}header,.tile,.seg{print-color-adjust:exact}th,td{font-size:10px;padding:3px}}
+</style>
+</head>
+<body>
+<header><div class="wrap"><div class="between"><div class="over">TRAINING FIDELITY　 /　 PANGU 200B-VL</div><nav><a href="#steps">逐步验证</a><a href="#shape">方向形状</a><a href="#browse">算子明细</a><a href="report.md">复核说明 ↗</a></nav></div><h1>训练时延与算子精度</h1><p>256 卡 · MGraph 多流调度 · 逐桶集合通信 · 逐方向矩阵计算</p></div></header>
+<main class="wrap">
+<div class="stick"><div class="between">
+<div class="filters"><div class="form"><label for="dataset">训练结构</label><select id="dataset"><option value="matched">历史实验　DP64 / CP4</option><option value="issue6">最新训练　DP32 / CP8</option></select></div>
+<div class="form" id="obs"><label>设备实测参照</label><div class="toggle"><button id="nine" class="on">实验 9</button><button id="eight">实验 8</button></div></div>
+<div class="form"><label for="model">L4 仿真场景</label><select id="model"></select></div>
+<button id="reset">恢复主方案</button></div>
+<a href="comparison.csv">下载主方案对照表 ↓</a></div></div>
+<div id="scope" class="subtle"></div>
+<div class="nums" id="nums"></div>
+<section><div class="between charthead"><h2><span class="snum">01</span>设备活动分解</h2>
+<div class="legend"><span><i class="local"></i>仅本地</span><span><i class="cover"></i>通算重叠</span><span><i class="exp"></i>暴露通信</span></div></div>
+<div id="bars"></div><div id="delta" class="note"></div><p class="minor">每条取同一卡的时间并集。本地活动包含融合专家内部 EP。控制、等待、通信主体已包含在对应调用窗口，不能再次叠加。</p></section>
+<div class="two">
+<section><h2><span class="snum">02</span>通信与并发</h2><div id="comm"></div><p class="minor">可见全交换包括 CP、查表和边界操作。交集用时间并集统计，不含融合内核的推测发包。</p></section>
+<section><h2><span class="snum">03</span>计算与融合算子</h2><div id="compute"></div><p class="minor">MegaMoE 为整步，输出头为第 2 微批，mHC 和 Engram 按限定层窗合计。不同范围不可相加。</p></section>
+</div>
+<section id="steps"><div class="between"><h2><span class="snum">04</span>逐步验证</h2><div class="toggle"><button id="ablation" class="on">主路径</button><button id="more">全部场景</button></div></div>
+<p class="dim" id="stepnote"></p><div id="progress"></div>
+<p class="minor">点选任意一行查看对应场景。WAPE 以各项绝对差之和除以实测值之和。通信按 22 类累计窗口，GEMM 按 31 组矩阵单次时延的中位数。</p></section>
+<section id="shape"><div class="between"><h2><span class="snum">05</span>同一投影，三个方向</h2><select id="matrix" aria-label="矩阵投影"></select></div>
+<p class="dim">历史第 2 微批的逐波结果，固定用原分块候选集。Y = XW，dX = dY Wᵀ，dW = Xᵀ dY。矩阵有效乘加量相同，时延受 K 轴、尾波与输出字节影响。</p>
+<div id="matrices" class="matrix"></div><div id="shapeTable"></div>
+<p class="minor">本节独立展示历史对照，始终使用两组真实数据。第四微批的尾窗有 18 组签名，与第二微批样本组成不同。<a href="gemm-study/directions.csv">查看所有分块、驻留与写回字节 ↗</a></p>
+<div class="statement">分组专家中，每个专家的有效 token 数决定前向和输入梯度的 M 轴，也决定权重梯度的 K 轴。额外的 K 分区需要归并部分和。零负载专家跳过矩阵工作和权重读取。</div></section>
+<section id="browse"><div class="between"><h2><span class="snum">06</span>算子明细</h2><button id="download" class="primary">导出筛选结果 ↓</button></div>
+<div class="tags" id="tabs"></div><div class="between detail-head"><div class="filters">
+<input id="q" placeholder="查找算子、形状或层窗" aria-label="查找算子">
+<select id="order" aria-label="排序"><option value="error">按绝对差降序</option><option value="pred">按预测时延降序</option><option value="gain">按误差改善降序</option><option value="loss">优先看退步</option></select></div>
+<span id="count" class="minor"></span></div><div id="grid"></div>
+<p class="minor">正偏差表示预测时延较长。改善量为绝对百分比误差的减少，单位为百分点。空白或横线表示无对应值、边界不一致或分母为零。</p></section>
+<section><div class="between"><h2><span class="snum">07</span>主方案的五级验证</h2><a href="levels.csv">下载分级校验 ↓</a></div>
+<div id="levels"></div><p class="minor">L0 是代表卡资源下界。L2 假设冷面板访问，L3 和 L4 加入复用与控制器。时钟复核只证明调度自洽。表中的等待并集与暴露通信有交集。</p>
+<div id="links" class="filelinks"></div>
+<details><summary>配置假设和证据边界</summary><p>实验 8 和实验 9 各只有 rank 0 的一次更新。QoS 配置不同，模拟未按两组实测分别拟合。两份轨迹曾用于问题定位，数据属于同任务复核。最新训练的设备采集资料缺失，仅将主机 P50 作为跨边界参照。</p>
+<p>历史主方案对四类代表卡循环轮转 2、5、12、33 段的文档结构，保留本地行数。最新主方案比较 51 与 47 段的两类卡。未观测的对端分段、BF16 权重梯度乘法、窗口内数据搬运和控制命令吞吐均为假设。场景对照不构成真实接线、算法选择和慢卡根因的证据。</p>
+<p>控制处理器参考配置为两路 1 GHz、每命令 2048 周期。切换单条跨域通道只限制权重相关发送和接收的通道掩码，保持总容量不变。通信曝光包含启动等待。硬件、程序、结果和脚本见旁边的 CSV、JSON 与压缩包。</p></details>
+</section>
+<footer class="between"><span>PanGu 200B-VL　 /　 仿真预测与测量分离</span><nav><a href="checks.json">守恒检查</a><a href="scores/details.csv">完整明细</a><a href="https://github.com/GuangyuZhu04/supernode_simulation/issues/6">Issue 6 ↗</a></nav></footer>
+</main>
+<script id="payload" type="application/json">__DATA__</script>
+<script>
+"use strict";
+const $=id=>document.getElementById(id),D=JSON.parse($('payload').textContent);
+const esc=t=>String(t??'—').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const num=(n,d=2)=>n==null||n===''?'—':Number(n).toLocaleString('zh-CN',{minimumFractionDigits:d,maximumFractionDigits:d});
+const signed=n=>n==null?'—':(n>0?'+':'')+num(n);
+const pct=n=>n==null?'—':signed(n)+'%';
+const name=k=>D.names[k]||k, active=(id,on)=>$(id).classList.toggle('on',!!on);
+const tbl=(headers,rows,big=false)=>'<div class="scroll'+(big?' big':'')+'"><table><thead><tr>'+headers.map(x=>'<th>'+esc(x)+'</th>').join('')+'</tr></thead><tbody>'+rows.join('')+'</tbody></table></div>';
+const row=(values,attr='')=>'<tr '+attr+'>'+values.map(x=>'<td>'+x+'</td>').join('')+'</tr>';
+let exp='9',dataset='matched',variant=D.primary.matched,more=false,tab=0,filtered=[];
+const subject=()=>D.summary.find(x=>x.dataset===dataset&&x.step===variant);
+const match=(cat,key,metric='window',step=variant)=>D.details.find(d=>d.dataset===dataset&&d.step===step&&d.kind===cat&&d.key===key&&d.metric===metric)||{};
+const observed=key=>match('step',key)['real'+exp];
+const delta=d=>d['err'+exp+'_pct'];
+const card=(title,n,unit,note)=>'<div class="tile"><h3>'+esc(title)+'</h3><b>'+num(n)+' <em>'+esc(unit)+'</em></b><small>'+esc(note)+'</small></div>';
+function menu(){
+ const options=D.summary.filter(x=>x.dataset===dataset);
+ $('model').innerHTML=options.map(s=>'<option value="'+esc(s.step)+'">'+esc(name(s.step))+(s.step===D.primary[dataset]?' · 主方案':'')+'</option>').join('');
+ $('model').value=variant;
+}
+function bars(label,local,cover,exposed,total,max){
+ const vs=[local-cover,cover,exposed];
+ return '<div class="bar"><span>'+esc(label)+'</span><div class="stack">'+vs.map((v,i)=>'<span class="seg '+['local','cover','exp'][i]+'" style="width:'+100*v/max+'%" title="'+num(v)+' ms">'+(v/max>.072?num(v,0):'')+'</span>').join('')+'</div><strong>'+num(total)+'</strong></div>'
+}
+function compact(id,list){
+ let rows=list.map(([kind,key,title])=>{
+ const metric=kind==='pair'?'overlap':'window', d=match(kind,key,metric),old=match(kind,key,metric,'base');
+ if(!d.name)return '';
+ return row([esc(title||d.name),num(old.pred),num(d.pred),...(dataset==='matched'?[num(d['real'+exp]),pct(delta(d))]:[])])
+ });
+ $(id).innerHTML=tbl(['单位 ms','原模拟','所选模拟',...(dataset==='matched'?['实测 '+exp,'偏差']:[])],rows)
+}
+function draw(){
+ const m=subject(), base=D.summary.find(x=>x.dataset===dataset&&x.step==='base'),h=dataset==='matched';
+ $('obs').hidden=!h;$('obs').style.display=h?'flex':'none';active('nine',exp==='9');active('eight',exp==='8');
+ $('scope').textContent=h?'4 微批 · 4092 / 4096 / 4096 / 4060 本地行 · 单卡设备活动 · 实验 '+exp+(exp==='9'?' 基线组':' QoS 组'):'2 微批 · 8192 名义本地行 · 只有主机日志，无设备逐核实测';
+ $('nums').innerHTML=h?card('设备活动',m.device_ms,'ms','实测 '+num(observed('device'))+' ms · '+pct(m['device_err'+exp+'_pct']))+
+ card('暴露通信',m.exposed_ms,'ms','实测 '+num(observed('exposed'))+' ms · '+pct(m['exposed_err'+exp+'_pct']))+
+ card('22 类通信 WAPE',m['comm_wape'+exp+'_pct'],'%','原模拟 '+num(base['comm_wape'+exp+'_pct'])+'%')+
+ card('31 组 GEMM WAPE',m['gemm_wape'+exp+'_pct'],'%','原模拟 '+num(base['gemm_wape'+exp+'_pct'])+'%'):
+ card('模拟全局步时',m.global_step_ms,'ms','与主机 P50 相差 '+pct(m.host_err_pct))+card('主机步时 P50',m.host_p50_ms,'ms','第 2–50 步 · 49 个样本')+
+ card('代表卡本地活动',m.compute_ms,'ms','模拟 · 含内部 EP')+card('代表卡暴露通信',m.exposed_ms,'ms','模拟 · 无实测分项');
+ $('nums').firstElementChild.classList.add('super');
+ const max=Math.max(base.device_ms,m.device_ms,h?observed('device'):0)*1.018;
+ $('bars').innerHTML=(h?bars('实测 '+exp,observed('compute'),observed('overlap'),observed('exposed'),observed('device'),max):'')+
+ [base,m].map((a,i)=>bars(i?'所选模拟':'原模拟',a.compute_ms,a.overlap_ms,a.exposed_ms,a.device_ms,max)).join('');
+ $('delta').textContent=h?'相对实验 '+exp+'，本地活动差 '+signed(m.compute_ms-observed('compute'))+' ms，暴露通信差 '+signed(m.exposed_ms-observed('exposed'))+' ms。两项合计 '+signed(m.device_ms-observed('device'))+' ms。':'主机经过时间与模拟设备活动边界不同。日志差额无法分摊给各算子，表中只显示预测值。';
+ compact('comm',[['step','aw','权重 × 可见全交换'],['pair','cp|expert_ag','CP × 专家 AG'],['pair','cp|expert_rs','CP × 专家 RS'],...['expert_ag','expert_rs','dense_ag','dense_rs','counts_ar','router_ar','vis_ar'].map(k=>['comm',k])]);
+ compact('compute',['moe_f','moe_b','mhc_f','mhc_b','engram_f','engram_b','router_f','router_b','head'].map(k=>['compute',k,k==='head'?'分块输出头':null]));
+ $('stepnote').textContent=h?'同一训练结构逐步启用机制，最后一步扩展到四类卡。切到全部场景可看控制周期、权重梯度精度、预取深度和通道路由对照。':'主机 P50 仅作总时长参照。初期负载监控场景覆盖 S0–S11，不能据此推断稳态。';
+ active('ablation',!more);active('more',more);
+ const rs=D.summary.filter(s=>s.dataset===dataset&&(more||D.main.includes(s.step)));
+ if(!more)rs.sort((a,b)=>D.main.indexOf(a.step)-D.main.indexOf(b.step));
+ $('progress').innerHTML=tbl(['方案 · ms','设备活动',h?'设备偏差':'主机差异','本地活动','暴露通信','权重×全交换','专家反向','汇合等待并集',...(h?['通信 WAPE','GEMM WAPE']:[])],
+ rs.map(s=>row([esc(name(s.step)),num(s.device_ms),pct(h?s['device_err'+exp+'_pct']:s.host_err_pct),num(s.compute_ms),num(s.exposed_ms),num(s.aw_ms),num(s.moe_b_ms),num(s.waiting_ms),...(h?[num(s['comm_wape'+exp+'_pct'])+'%',num(s['gemm_wape'+exp+'_pct'])+'%']:[])],
+ 'tabindex="0" data-step="'+esc(s.step)+'" class="sel '+(s.step===variant?'chosen':'')+'"')),more);
+ $('levels').innerHTML=tbl(['级别','全局 ms','本地 ms','暴露 ms','等待并集 ms','仅等待 ms','HBM TB','时钟复核 ns'],D.verified.filter(r=>r.dataset===dataset).map(r=>row([r.level,num(r.global_ms),num(r.compute_ms),num(r.exposed_ms),num(r.waiting_ms),num(r.wait_only_ms),num(r.hbm_bytes/1e12,3),num(r.mgraph_error_ns,4)])));
+ const path=dataset+'/'+D.primary[dataset]+'/L4/dag/';
+ $('links').innerHTML=[['L4/events.csv','事件'],['L4/rank_events.csv','跨卡到达'],['L4/mgraph_path.csv','关键路径'],['L4/matrix_shapes.csv','矩阵形状'],['L4/ports/pairs.csv','并发与端口'],['traces/L4.trace.json','Perfetto Trace']].map(([p,t])=>'<a href="'+path+p+'">'+t+' ↗</a>').join('');
+ grid();
+}
+const modes=[['计算与融合','compute','window'],['通信累计','comm','window'],['独占暴露','comm','only_exposed'],['通信配对','pair','overlap'],['GEMM 单次','gemm','service'],['通信单次','comm','mean_us'],['整步','step','window']];
+function grid(){
+ const [,kind,metric]=modes[tab], h=dataset==='matched', q=$('q').value.trim().toLowerCase(),ord=$('order').value;
+ $('tabs').innerHTML=modes.map(([t],i)=>'<button data-tab="'+i+'" class="'+(i===tab?'on':'')+'">'+t+'</button>').join('');
+ const oldRows=new Map(D.details.filter(x=>x.dataset===dataset&&x.step==='base'&&x.kind===kind&&x.metric===metric).map(x=>[x.key,x]));
+ filtered=D.details.filter(x=>x.dataset===dataset&&x.step===variant&&x.kind===kind&&x.metric===metric).map(x=>{
+  let old=oldRows.get(x.key)||{}, diff=x['delta'+exp],gain=delta(x)==null||delta(old)==null?null:Math.abs(delta(old))-Math.abs(delta(x));
+  let title=x.name+(x.phase?' · '+x.phase+' '+[x.m,x.n,x.k].join('×'):'');
+  return {title,scope:x.scope,calls:x.calls,unit:x.unit,base:old.pred,pred:x.pred,real:x['real'+exp],diff,err:delta(x),gain}
+ }).filter(x=>!q||(x.title+' '+x.scope).toLowerCase().includes(q));
+ let key=r=>ord==='pred'||!h?r.pred:ord==='error'?(r.diff==null?null:Math.abs(r.diff)):r.gain==null?null:r.gain*(ord==='gain'?1:-1);
+ filtered.sort((a,b)=>(key(b)??-Infinity)-(key(a)??-Infinity));
+ $('count').textContent=filtered.length+' 项';$('download').disabled=!filtered.length;
+ $('grid').innerHTML=tbl(['算子','范围','数量','单位','原模拟','所选模拟',...(h?['实测 '+exp,'差值','相对偏差','改善（百分点）']:[])],
+ filtered.map(r=>row([esc(r.title),esc(r.scope),num(r.calls,0),r.unit==='us'?'µs':'ms',num(r.base,3),num(r.pred,3),...(h?[num(r.real,3),signed(r.diff),pct(r.err),'<span class="'+(r.gain==null?'dash':r.gain<0?'pos':'good')+'">'+signed(r.gain)+'</span>']:[])])),true);
+}
+const dirs={forward:'前向',recompute:'重算',dgrad:'输入梯度 dX',wgrad:'权重梯度 dW',all:'合计'};
+function matrix(){
+ let rs=D.directions.filter(r=>r.mb==='MB2'&&r.mode==='replay'&&r.implementation===$('matrix').value);
+ const max=Math.max(...rs.map(r=>Number(r.service_us)));
+ $('matrices').innerHTML=['forward','dgrad','wgrad'].map(p=>{
+  const r=rs.find(z=>z.phase===p);if(!r)return '';
+  return '<article><h3>'+dirs[p]+'</h3><b>'+[r.m,r.n,r.k].join(' × ')+'</b><strong>'+num(r.service_us)+' µs</strong><div class="track"><i style="width:'+100*Number(r.service_us)/max+'%"></i></div><small>实测 8 / 9　'+num(r.reference8_us)+' / '+num(r.reference9_us)+' µs</small><small>'+esc(r.tile)+' 块 · '+esc(r.waves)+' 波 · '+esc(r.resident)+' 常驻</small><small>'+esc(r.dtype)+' → '+esc(r.output)+' · 写回 '+num(Number(r.output_B)/1048576)+' MiB</small></article>'
+ }).join('');
+ let rows=[];
+ for(const mb of ['MB2','MB4'])for(const ph of ['all','forward','recompute','dgrad','wgrad']){
+  if(mb==='MB4'&&ph!=='all')continue;
+  let items=D.phases.filter(r=>r.mb===mb&&r.phase===ph&&r.experiment===exp);
+  if(!items.length)continue;
+  rows.push(row([mb+' · '+dirs[ph],items[0].shapes,items[0].calls,...['estimate','replay','search'].map(k=>num(items.find(r=>r.mode===k)?.wape_pct)+'%')]));
+ }
+ $('shapeTable').innerHTML=tbl(['实验 '+exp+' · 方向','签名数','调用数','原估算 WAPE','逐波 WAPE','扩大候选 WAPE'],rows)
+}
+$('matrix').innerHTML=[...new Set(D.directions.filter(r=>r.mb==='MB2'&&r.mode==='replay').map(r=>r.implementation))].filter(k=>['forward','dgrad','wgrad'].every(p=>D.directions.some(r=>r.mb==='MB2'&&r.implementation===k&&r.phase===p))).map(k=>'<option>'+esc(k)+'</option>').join('');
+$('matrix').value='KV 上投影';if(!$('matrix').value)$('matrix').selectedIndex=0;
+$('matrix').onchange=matrix;
+$('model').onchange=e=>{variant=e.target.value;if(!D.main.includes(variant))more=true;draw()};
+$('dataset').onchange=e=>{dataset=e.target.value;variant=D.primary[dataset];more=false;menu();draw()};
+$('reset').onclick=()=>{variant=D.primary[dataset];more=false;$('q').value='';tab=0;menu();draw()};
+for(let [id,x]of [['nine','9'],['eight','8']])$(id).onclick=()=>{exp=x;draw();matrix()};
+$('ablation').onclick=()=>{more=false;if(!D.main.includes(variant))variant=D.primary[dataset];menu();draw()};
+$('more').onclick=()=>{more=true;draw()};
+function selectRow(e){let t=e.target.closest('tr[data-step]');if(t){variant=t.dataset.step;menu();draw()}}
+$('progress').onclick=selectRow;$('progress').onkeydown=e=>{if(e.key==='Enter')selectRow(e)};
+$('tabs').onclick=e=>{if(e.target.dataset.tab!=null){tab=Number(e.target.dataset.tab);$('q').value='';grid()}};
+$('q').oninput=grid;$('order').onchange=grid;
+$('download').onclick=()=>{if(!filtered.length)return;const keys=Object.keys(filtered[0]),str=v=>'"'+String(v??'').replaceAll('"','""')+'"';
+ const text=['dataset,scenario,reference,'+keys.join(','),...filtered.map(r=>[dataset,variant,dataset==='matched'?exp:'',...keys.map(k=>r[k])].map(str).join(','))].join('\r\n');
+ const a=document.createElement('a');a.href=URL.createObjectURL(new Blob(['\ufeff',text],{type:'text/csv;charset=utf-8'}));a.download='pangu-'+variant+'-'+tab+'.csv';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),3000)};
+menu();draw();matrix();
+</script>
+</body>
+</html>

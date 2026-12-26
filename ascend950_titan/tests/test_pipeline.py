@@ -13,7 +13,7 @@ import uuid
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import run
 from experiment import ROOT, Workload, token_window
-from tools import project, simulate, trace_fit, weights
+from tools import probe_expert_step, project, simulate, trace_fit, weights
 
 
 def read(path):
@@ -21,6 +21,24 @@ def read(path):
 
 
 class PipelineTests(unittest.TestCase):
+    def test_issue5_expert_probe(self):
+        spec = probe_expert_step.plan()
+        self.assertEqual(sum(math.prod(shape) for shape in spec["shapes"]), spec["numel"])
+        self.assertEqual(spec["numel"], simulate.inventory(Workload(1))["routed"] // 8)
+        self.assertEqual(spec["one_fp32_buffer_gib"], 6.328125)
+        traffic = spec["logical_gb"]
+        self.assertAlmostEqual(traffic["divide_one_copy"] - traffic["copy_only"], 13.58954496)
+        self.assertEqual(probe_expert_step.plan(1)["numel"] * 48, spec["numel"])
+        with self.assertRaises(ValueError):
+            probe_expert_step.plan(0)
+
+    def test_probe_excludes_warmup_and_drains_each_sample(self):
+        events = []
+        result = probe_expert_step.measure(lambda: events.append("run"), lambda: events.append("sync"), 2, 3)
+        self.assertEqual(events, ["run", "run", "sync"] + ["run", "sync"] * 3)
+        self.assertEqual(len(result["wall_ms"]), 3)
+        self.assertEqual(result["median_ms"], sorted(result["wall_ms"])[1])
+
     def setUp(self):
         root = ROOT / "outputs"
         root.mkdir(exist_ok=True)

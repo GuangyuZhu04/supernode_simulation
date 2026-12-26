@@ -118,3 +118,5 @@ python -m supernode_sim simulate outputs/operator-traces/inference.operators.con
 此前按上下文分片 Attention/KV 的独立 CP 预算实验，可用 `scripts/run_scaling_cp_fine.py` 接入原生子算子 trace，实际重跑 QK/softmax/AV、KDA、索引及专家 gate/up/activation/down 链。报告入口为 `scripts/report_scaling_cp_fine.py`；范围、前置数据、API、输出与验证见 [SP/CP 细粒度说明](../../../docs/cp-fine-operator-study.md)。
 
 该路径是上下文并行实验扩展，不是把 `execution.sequence_parallel` 开关改名。共享 D 与非整数专家预算仍明确保留未知形状；网络启动不随 kernel 启动假设缩放。默认 0/1 μs kernel 启动对照是工程敏感性，不能称作实机校准或实际 megakernel 收益。
+
+<!-- provenance: supernode-modeling/v1/c68ee0a0832d5689aff4841404051bc5 -->

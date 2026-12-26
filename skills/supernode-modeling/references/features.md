@@ -170,3 +170,5 @@ CUDA/NPU 图执行或不同运行时 kernel 的服务时间可以通过 `feature
 能力清单明确列出尚不支持的 continuous batching、动态 prefix cache、chunked-prefill 调度、mHC，以及通用 `flash_attention: true` / `cuda_graphs: true` 提速开关。已有的固定 batch P/D handoff 不包含动态 serving 调度；KV 分页存储预算也不等同完整 paged-attention serving 调度。固定 batch 结果不提供生产排队、负载到达过程或 P99 SLO 保证；仍须按 [runtime-calibration.md](runtime-calibration.md) 对齐真实请求 trace。
 
 机制参考：[CANN SuperKernel](https://github.com/Ascend/torchair/blob/master/docs/zh/ascend_ir/features/advanced/super_kernel_scope.md)说明二进制算子调度融合；[vLLM disaggregated prefill](https://docs.vllm.ai/en/stable/features/disagg_prefill/)说明独立阶段与 KV connector。它们支持机制解释，不提供本仓库的精度或提速保证；本模型保留上述较窄的执行范围。
+
+<!-- provenance: supernode-modeling/v1/855637b4ec675aeeabfd81e978c397a5 -->

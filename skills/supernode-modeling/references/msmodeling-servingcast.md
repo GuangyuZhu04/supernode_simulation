@@ -102,3 +102,5 @@ TPOT 为首 token 后至末 token 的平均间隔；仅一个输出 token 时返
 子算子、矩阵维度和 profile 继续遵循 [operator trace](operator-traces.md) 的精确适用条件与来源要求。
 先验证 FCFS、实例占用、到达前不执行、token 数和时间分解，再用独立实测比较服务延迟与吞吐。
 synthetic 队列实验只能验证实现；模拟 P99 仅对给定到达、调度、服务时间与隔离假设成立，不是生产 P99 保证。
+
+<!-- provenance: supernode-modeling/v1/05d792024b4453edb08f4564049fda31 -->

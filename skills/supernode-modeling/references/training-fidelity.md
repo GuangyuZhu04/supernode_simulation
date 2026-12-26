@@ -1,12 +1,23 @@
 # 十万卡与二十万卡分级训练推算
 
-对大规模、规则、均衡的 FP8 MoE 训练，使用独立清单和普通 CLI。原生逐事件 `simulate` 仍用于小规模逐卡明细。需要真实数据集分桶、故障与恢复策略时选 [training-weak-study](training-weak-study.md)。
+对规则 MoE 训练，使用独立清单和普通 CLI。需要真实数据集分桶、故障与恢复策略时选 [training-weak-study](training-weak-study.md)。原生 `simulate` 处理小规模自定义逐卡事件。
 
 ```powershell
 python -m supernode_sim training-fidelity examples/training_fidelity.yaml --levels L0 -o outputs/levels/L0
 ```
 
 省略 `--levels` 可执行全部支持的级别。查看 `report.md`、`cases.csv` 和 `result.json`。在结果的 `config` 中核对所有输入，在 `cases[].expansion` 中核对实际展开量。各级共用一份逻辑工作量与容量账本。
+
+## 选择时序和服务模型
+
+L1–L4 都由 MGraph 调度，局部探针只改变服务时间。需要解释慢卡、跨层预取、通信等待或单点扰动时，先加 `--mgraph` 跑无扰动整图，再用 [MGraph 配置与对照](mgraph.md#逐层跨卡预测)。只求均衡布局的快速估计时省略开关。L0 保持资源下界，不生成执行图。
+
+| 时序 | 使用的依赖和结果 |
+|---|---|
+| `bounded`，默认 | 保留分块重叠预算和预取假设，调度 17 个等价阶段。看 `phase_graph`、`traffic_by_axis`、`mgraph_critical_path.csv`。不能推断某张卡的等待。 |
+| `global`，加 `--mgraph` 或配置顶层 `mgraph` | 编译逐层操作、流序和跨卡通信组。按实际汇合和区间交集计算步时与暴露。看 `mgraph_events.csv`、`mgraph_rank_states.csv` 和 `mgraph_critical_path.csv`。 |
+
+全局模式的算子轨道来自最晚结束卡，计算与通信主体都不活动的时间单列为 `idle_s`。用“仅计算 + 仅通信主体 + 重叠 + 空闲”核对步时。跨卡关键路径单独解释阻塞源。下文的等价阶段、三项分解和固定展开量均指默认压缩模式。
 
 ## Ascend 多机训练
 
@@ -27,7 +38,7 @@ python scripts/benchmark_training_fidelity.py $study --ascend-profile $chip --re
 | 级别 | 芯片参数怎样进入多机步时 | 检查位置 |
 | --- | --- | --- |
 | L0 | FP8 额定峰值取清单与参考整片上限的较小值，作为 MFU 分母。有效速率再受参与 AIC 数 × 时钟 × 单核 ops/cycle 和计算效率约束。Adam 另受 FP32 上限限制。HBM 带宽取清单与 OUT 约束的较小值后乘效率。保持四资源下界，不导入 CA 时间 | `ascend`、`resource_bounds_s`。SO 限速时计算下界变化可以不改变步时 |
-| L1 | 以有效计算和 HBM 速率估算算子服务。可替换已匹配的本地 GEMM 工作份额，再算 CP、EP、FSDP 重叠、通信暴露和步时 | `operator_service_s`、`ascend.calibrated_families`、`overlap_s`、`phase_graph` |
+| L1 | 以有效计算和 HBM 速率估算算子服务。可替换已匹配的本地 GEMM 工作份额，再算 CP、EP、FSDP 重叠、通信暴露和步时 | `operator_service_s`、`ascend.calibrated_families`、`overlap_s`、`mgraph.critical_path` |
 | L2 | 对 FP8 输入和 FP32 累加检查 L1、L0A/B/C 容量。按满波、边界块和尾波调度 MTE2 → MTE1 → Cube → FixPipe。读写同时受单核路径与整片带宽限制 | `compute_probes.*.stage_diagnostics`、`required_buffer_bytes`、`pipeline_cycles` |
 | L3 | 样本 L2 命中折算整片读流量。按 L0C → UB → SIMD/SIMT → UB → MTE3 写出，检查每个 AIV 的 UB 容量、端口和冲突。双 AIV 取较慢一侧 | `cache`、`vector.aivs`、`ub_required_bytes_per_aiv`、`bank_conflict_cycles`。输出通道标为 `MODELED_MTE3_OUT` |
 | L4 | 加入矩阵流水的下发间隔、槽复用、向量寄存器依赖、在途限制、每波同步和末波核间拖尾。HBM 控制器、跨 Die、网络信用流控和能耗随实际调度计算 | `issue_wait_cycles`、`slot_wait_cycles`、`sync_cycles`、`tail_cycles`、`vector.outstanding_wait_cycles`。等待已进入调度，不再与步时相加 |
@@ -98,9 +109,9 @@ GROUP BY p.pid, p.name, state ORDER BY p.pid, state;
 
 - [清单](../../../examples/training_fidelity.yaml) 保留弱扩展研究的模型假设，10T、20T 是标称量，按形状推得约 9.649T、19.844T。精确参训 100000、200000 卡，采用合成 SU1000、FSDP4000、EP32，外层 DP 为 25、50。换成其他 SU 时须同时核对卡数和 `su_rtt_us`。不自动取整。单卡 2048 token，完整序列 8192，CP4。固定每卡负载，卡数翻倍时全局 batch 也翻倍。
 - 所有层的 MHA/GQA、MoE 结构相同。TP=PP=1、整层重算、BF16 激活和梯度、FP32 Adam，梯度累积为 1。所有设备均衡，路由均匀。优先检查 HBM 准入，失败时保留原因，不给步时。替换硬件假设和来源后，用独立实测检验。
-- 固定候选数、硬件参数和采样预算时，每个点只计算一个代表卡和最多三个层模板。输入嵌入、末层输出及中间层按重数合并。完整 SU 与组的同域通信比例按周期和整数求和计算，不遍历卡、专家或层。对数级的几何计算与输入整数位宽有关。候选数、不同模型数和输出行数仍会影响主机成本。不能用此模式还原每个 rank 的事件、无规则拓扑或长尾。
+- 默认压缩模式下，固定候选数、硬件参数和采样预算时，每个点只计算一个代表卡和最多三个层模板。输入嵌入、末层输出及中间层按重数合并。完整 SU 与组的同域通信比例按周期和整数求和计算，不遍历卡、专家或层。对数级的几何计算与输入整数位宽有关。候选数、不同模型数和输出行数仍会影响主机成本。不能用此模式还原每个 rank 的事件、无规则拓扑或长尾。
 - **L0** 取整步计算、HBM、SU 和 SO 的服务时间最大值。计算含重算和 Adam，MFU 分子只计有效前反向。忽略启动与依赖，用于筛除明显不可行的目标。输出是给定假设下的乐观估算。
-- **L1** 复用弱扩展健康步的算子与通信公式。每卡有稠密及共享参数、因果 Attention、路由专家、Adam 四类工作。七类集合通信按组大小、步幅和域内比例计费，启动轮数为组大小以 2 为底的对数向上取整。分块重叠按 `overlap_efficiency` 折算，预取只能占用 CP/EP 尚未使用的计算窗口。梯度分片与外层归约完成后执行 Adam。检查 `phase_graph` 的等价阶段依赖和 `traffic_by_axis` 的暴露时间。各阶段合并了重复层，不代表某一层的物理时间线。
+- **L1** 复用弱扩展健康步的算子与通信公式。每卡有稠密及共享参数、因果 Attention、路由专家、Adam 四类工作。七类集合通信按组大小、步幅和域内比例计费，启动轮数为组大小以 2 为底的对数向上取整。压缩模式的分块重叠按 `overlap_efficiency` 折算，预取只能占用 CP/EP 尚未使用的计算窗口。梯度分片与外层归约完成后执行 Adam。检查 `phase_graph` 的等价阶段依赖和 `traffic_by_axis` 的暴露时间。各阶段合并了重复层，不代表某一层的物理时间线。
 
 ## L2 分块与分包
 
@@ -137,7 +148,7 @@ network: {payload_bytes: 4096, header_bytes: 64, su_hops: 2, so_hops: 4, sample_
 
 命令行回放、合成样例、单卡实测配对与留出评分见[训练 Trace 对照与校准](training-fit.md)。以下是直接构造依赖图的 Python 接口。
 
-需要对照多条 HCCL 流、异步预取与梯度归约时，可在分级探针后使用 Python 接口 [fidelity_contention.replay](../../../supernode_sim/fidelity_contention.py)。原生 `training-fidelity` 聚合清单没有逐流下发依赖，默认行为不变。L0 仍用资源下界。L1–L4 需要从实际模型或调度 trace 构造代表卡依赖图。以下示例的 RS 先发，AG 晚 1 ms 开始传输，二者共享同一个方向的 100 GB/s。
+需要对照多条 HCCL 流、异步预取与梯度归约时，可在分级探针后使用 Python 接口 [fidelity_contention.replay](../../../supernode_sim/fidelity_contention.py)。`training-fidelity --mgraph` 的每卡通信流串行，无法表示多条 HCCL 流争用同一端口。L0 仍用资源下界。L1–L4 需要从实际模型或调度 trace 构造代表卡依赖图。以下示例的 RS 先发，AG 晚 1 ms 开始传输，二者共享同一个方向的 100 GB/s。
 
 ```python
 from supernode_sim.fidelity_contention import replay
@@ -166,4 +177,6 @@ python scripts/benchmark_training_fidelity.py examples/training_fidelity.yaml --
 
 在相同环境下比较固定模型翻倍卡数、固定卡数增加参数规模两个方向。先核对展开计数与容量状态，确认比较的是同一级别的完整计算，再读中位耗时、Python 新增分配峰值和比例。计时不含清单解析与报告导出。固定上限来自算法及采样预算，墙钟数据用于发现实现回退。
 
-单个候选最多 3 个 GEMM 形状和 7 类集合通信 × 2 个域。每种形状最多 65536 次样本缓存行访问、2048 组向量微操作。每个域路径的包与 Flit 均先检查网络事件预算，再进入调度。每卡处理量、活跃卡数、参数总量、等效调用次数和逻辑网络总量均可增长，CPU 和内存主要由样本预算及种类数决定。固定预算不能同时提供任意规模的逐卡、逐包、逐指令完整轨迹。
+在默认压缩模式且未启用逐算子配置时，单个候选最多 3 个 GEMM 形状和 7 类集合通信 × 2 个域。每种形状最多 65536 次样本缓存行访问、2048 组向量微操作。每个域路径的包与 Flit 均先检查网络事件预算，再进入调度。每卡处理量、活跃卡数、参数总量、等效调用次数和逻辑网络总量均可增长，CPU 和内存主要由样本预算及种类数决定。固定预算不能同时提供任意规模的逐卡、逐包、逐指令完整轨迹。
+
+<!-- provenance: supernode-modeling/v1/5ffaddf71f0a51639fa134b4d0b4a372 -->

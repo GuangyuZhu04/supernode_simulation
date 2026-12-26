@@ -143,6 +143,8 @@ python3 -m unittest discover -s tests -v
 
 ## 资料与排错
 
+**单卡分离专家更新开销**　进入原训练环境，用 `python3 tools/probe_expert_step.py` 查看单层 48 个本地专家的形状和逻辑字节。用 `--npu 0 --experts 1` 检查可用性，再在空闲卡上用 `--npu 0 --experts 48` 测本地转换、梯度打包、除 1 与复制、梯度裁剪和 fused AdamW。完整测试仅参数、梯度和矩状态就需要约 25.31 GiB，另需临时空间。结果为独立同步的单卡耗时，不含分布式归约和 TorchTitan 训练调度。
+
 官方[模型配置](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash/blob/314113f8a7dadb388215396ba5fbee2c610a04d6/config.json)、[TorchTitan-NPU 配方与限制](https://github.com/cann-framework/torchtitan-npu/blob/c787b59ed6e3bb33f8c85a4d28cac0c659606e39/examples/deepseek_v4_1/readme.md)、[CANN BF16 转换参考](https://github.com/hicann/cann-recipes-train/blob/master/llm_pretrain/deepseek_v4_1/utils/convert_bf16.py)、[TorchTitan 0.3.0](https://pypi.org/project/torchtitan/0.3.0/)。
 
 - 若未生成 `trace_view.json`，检查 `train.log` 中 profiler 的采集 rank、绝对步窗口、解析报错和磁盘余量。保留原始 `*_ascend_pt` 目录，可在同一镜像内调用 `torch_npu.profiler.profiler.analyse` 离线解析后重跑 `tools/trace_fit.py`。

@@ -8,7 +8,7 @@ of arbitration. A send completes only when its last bundle reaches the peer.
 from __future__ import annotations
 
 from collections import Counter, defaultdict
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from heapq import heappop, heappush
 from itertools import count
 from math import inf, isfinite, ulp
@@ -326,8 +326,8 @@ class _Replay:
                     port_sl=[dict(port=key, sl=sl, **v) for (key, sl), v in sorted(self.sl_ledger.items())])
 
 
-def run_l4_replay(study, cases, window):
-    """Bind a separate window to one feasible L4 baseline, preserving its step estimate."""
+def run_l4_replay(study, cases, window, *, compute_scales: dict[tuple[str, int], float] | None = None):
+    """Bind one L4 window. Optional (operation, rank) factors scale only local core service."""
     if isinstance(window, (str, Path)):
         window = read_data(window)
     elif isinstance(window, ReplaySpec):
@@ -340,7 +340,33 @@ def run_l4_replay(study, cases, window):
         raise ValueError('l4_replay requires one matching L4 case; specify model, cards and include L4')
     if matches[0]['status'] != 'feasible':
         raise ValueError('l4_replay requires a feasible L4 baseline')
+    if compute_scales is not None and (not isinstance(compute_scales, dict) or any(
+            not isinstance(k, tuple) or len(k) != 2 or not isinstance(k[0], str)
+            or type(k[1]) is not int for k in compute_scales)):
+        raise ValueError('Expected compute scales keyed by (operation name, integer rank)')
     try:
-        return _Replay(study, matches[0], spec).run()
+        replay = _Replay(study, matches[0], spec)
+        if not compute_scales:
+            return replay.run()
+        # Tasks belong to this invocation. Preserve the source kernel estimates,
+        # payloads and HBM demand, then let the packet scheduler recompute waits.
+        changes = []
+        for i, task in enumerate(replay.tasks):
+            key = task.op, task.rank
+            if task.kind != 'compute' or key not in compute_scales:
+                continue
+            factor = compute_scales[key]
+            if type(factor) not in (int, float) or factor <= 0:
+                raise ValueError(f'Expected a positive compute scale for {key}')
+            duration = task.duration_s * factor
+            if not isfinite(duration) or duration <= 0:
+                raise ValueError(f'Invalid scaled compute service for {key}')
+            replay.tasks[i] = replace(task, duration_s=duration)
+            changes.append(dict(op=task.op, rank=task.rank, factor=factor,
+                                original_s=task.duration_s, scaled_s=duration,
+                                hbm_floor_s=task.hbm_bytes / replay.fabric.hbm))
+        if len(changes) != len(compute_scales):
+            raise ValueError('Every compute scale must identify a local L4 compute operation')
+        return dict(replay.run(), compute_changes=changes)
     except ArithmeticError as exc:
         raise ValueError(f'L4 replay arithmetic out of range: {exc}') from exc

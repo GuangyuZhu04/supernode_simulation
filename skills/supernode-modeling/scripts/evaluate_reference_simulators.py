@@ -21,6 +21,7 @@ from supernode_sim.config import Config, load_config, read_data
 from supernode_sim.report import write_report
 from supernode_sim.serving import simulate_serving
 from supernode_sim.serving_report import write_serving_report
+from skill_watermark import stamp
 
 
 def main(argv=None):
@@ -36,7 +37,8 @@ def main(argv=None):
         data = deepcopy(base)
         data['execution']['features']['activation_checkpointing'] = checkpoint
         result = run(Config.model_validate(data))
-        write_report(result, args.output / f'training-checkpoint-{int(checkpoint)}')
+        directory = write_report(result, args.output / f'training-checkpoint-{int(checkpoint)}')
+        stamp(directory / 'report.md')
         comparison['training'].append({'checkpoint': checkpoint, 'status': result['status'],
             'step_time_s': result['metrics'].get('step_time_s'),
             'accounting': result['metrics'].get('training_accounting')})
@@ -46,7 +48,8 @@ def main(argv=None):
         workload = deepcopy(serving)
         workload['instance_count'] = instances
         result = simulate_serving(config, workload)
-        write_serving_report(result, args.output / f'serving-{instances}-instances')
+        directory = write_serving_report(result, args.output / f'serving-{instances}-instances')
+        stamp(directory / 'report.md')
         comparison['serving'].append({key: result[key] for key in
             ('status', 'hardware', 'metrics', 'throughput', 'goodput', 'time_window_s')})
     (args.output / 'comparison.json').write_text(json.dumps(comparison,

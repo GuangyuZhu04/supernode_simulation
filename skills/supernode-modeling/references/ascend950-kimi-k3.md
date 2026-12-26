@@ -47,3 +47,5 @@ CPU/DDR、每 host NPU 数、H2D/D2H、SO、FP16/BF16 FLOPs、效率、runtime/w
 先用组件账本对齐参数和精度，再用同硬件同负载的 kernel、HBM/H2D 带宽与 collective 实测校准。至少区分计算效率、有效带宽、启动时间和 host 内存；不能用一个总体系数同时校准所有误差。
 
 真实 K3 训练还使用 virtual PP、MoonEP 动态冗余专家、Pipeline ZeRO-2、FP8 activation offload/remote offload、AttnRes checkpoint 和 P2P Muon 正交化。通用 FSDP2/非交错 1F1B/CPU optimizer baseline 与该生产实现不同；没有端到端实测数据时，交付资料驱动的预测与敏感性，不能声称绝对误差已被校准。
+
+<!-- provenance: supernode-modeling/v1/69b665c5dd8f5d3ba9c91df8fd35afdf -->

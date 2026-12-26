@@ -1,0 +1,3 @@
+# Reference defaults for issue #5 v2. The general ascend-v100.yaml example
+# adds synthetic L4 sync and tail costs that change the reported step times.
+profile: npusim_v100

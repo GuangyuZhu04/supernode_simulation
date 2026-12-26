@@ -58,3 +58,5 @@ TTR = 净保留 token 折合的健康训练秒数 / 总墙钟秒数。墙钟包�
 交付入口是 `report.html`。原始 `study.json` 记录获选配置、各 FSDP 档、失败原因、算子与通信时延、HBM 构成、故障事件和时间账本。`candidates.csv` 保留逐候选结果。输入快照、源码指纹和 `reproduce.py` 随报告保存。用对照表给出优化前后 Effective MFU 与百分点差，说明实际峰值、布局是否重选、是否改变批量。没有价格时给出装机资源与等峰值有效性能。具备购置、电耗或卡时价格时再计算每单位成本保留的 token。
 
 50T、100T 的 `trend_activation_fractions` 给出可替换的激活比例区间。`trend_projections` 先算参数矩阵 FLOPs/token 和一份训练状态字节，再以本次 10T 获选布局为锚。保持密集/路由参数份额和分片不变时，FSDP/DP 字节按参数规模比放大；保持上下文、层数、宽度和 Top-k 时，CP/EP 字节保持锚点值。SO 字节除以锚点步时得到平均带宽下界。固定装机与单元故障率时，根因事件率沿用锚点，保存时间按相同存储带宽外推。若远期路由扇出或结构有依据，应分别扰动这些假设。该表不预测远期 MFU。
+
+<!-- provenance: supernode-modeling/v1/1a115697daa75c59a04fe53a2ebeac71 -->

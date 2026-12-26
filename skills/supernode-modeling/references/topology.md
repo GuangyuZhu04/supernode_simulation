@@ -93,3 +93,5 @@ python -m supernode_sim size-su path/to/scenario.yaml --mode multi --output outp
 实测校准应覆盖链路有效带宽、启动延迟、共享 uplink、host/remote 内存访问和实际 communicator。缓存层次容量和 MTE 通道数还需要 kernel tile、访存局部性及通道模型；架构级字节/带宽输出只能提供设计约束。
 
 多 NIC 主机的配置例子、默认 SO uplink 的推导、explicit 图边界和 NCCL algbw/busbw 口径见 [公开数据对比](public-benchmark-validation.md#已修正的网络表达缺口)。该参数只表达聚合能力，不表示已经模拟 GPU↔NIC 亲和性、rail 或 ECMP。
+
+<!-- provenance: supernode-modeling/v1/7b51154e9a7558e89783213b6dd7646d -->

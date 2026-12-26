@@ -13,6 +13,7 @@ if (ROOT / 'supernode_sim').is_dir():
 from supernode_sim.analysis import run
 from supernode_sim.config import Config, load_config
 from supernode_sim.report import write_report
+from skill_watermark import stamp
 
 
 def main():
@@ -34,6 +35,7 @@ def main():
     for name, config in configs.items():
         result = run(config)
         write_report(result, args.output / name)
+        stamp(args.output / name / 'report.md')
         rows[name] = {'status': result['status'], 'metrics': result['metrics'],
                       'memory_peaks_bytes': result.get('simulation', {}).get('memory_peaks_bytes'),
                       'report': str(args.output / name / 'report.md')}

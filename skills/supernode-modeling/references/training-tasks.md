@@ -132,3 +132,5 @@ python skills/supernode-modeling/scripts/evaluate_training_tasks.py --output out
 - 一项与任务相关的敏感性对照及剩余支持边界；不同监督/样本预算不能只比较原始吞吐。
 
 `throughput_tokens_s` 为 actor **处理 token/s**，effective/supervised/rollout 吞吐单列。RL `step_time_s` 是整轮平均迭代时间，不是单次 optimizer 时间。估算或执行失败时不补造阶段耗时和吞吐；预算外推不表示完整训练已模拟，更不表示达到某种质量。
+
+<!-- provenance: supernode-modeling/v1/8be0f4e920a75603b0c8dbb3d8cf191d -->

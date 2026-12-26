@@ -67,3 +67,5 @@ token trace 半开窗口上界取最后完成的下一个浮点数，包含末 t
 独立 trace 工具要求 TTFT、TPOT 两个阈值同时提供；服务只设置一个阈值时，导出 metadata 保留 `serving_slo` 并标 `slo_exported=false`，联合 SLO 结果以服务 `result.json` 为准。
 
 CLI 返回码：0 为完成且适用 SLO 全满足；3 为存在失败或 SLO 不满足；2 为输入错误。模拟 P99 只对声明到达与调度成立，不能承诺生产尾延迟。实测验证必须同时对齐到达 trace、批策略、实例硬件数、长度分布和计时边界。
+
+<!-- provenance: supernode-modeling/v1/190a850bc5875c509327df1e0fb2db66 -->

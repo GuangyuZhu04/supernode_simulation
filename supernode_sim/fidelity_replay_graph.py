@@ -161,7 +161,10 @@ class Task:
 
 def _compute(op, case):
     if op.family is not None:
-        duration = case['operator_service_s'][op.family] * op.fraction
+        # Window ranks have their own schedule. Do not copy a disturbance
+        # on the global finishing rank into every participant's kernel.
+        services = case.get('mgraph', {}).get('modeled_operator_s', case['operator_service_s'])
+        duration = services[op.family] * op.fraction
         hbm = case['operator_work_per_rank'][op.family]['hbm_bytes'] * op.fraction
     else:
         duration, hbm = op.duration_us * 1e-6, op.hbm_bytes or 0

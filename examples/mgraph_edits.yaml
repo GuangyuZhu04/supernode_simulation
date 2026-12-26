@@ -1,0 +1,6 @@
+# Each scenario is independent. 0.5 means half the original execution time.
+candidates:
+  early_half:
+    - {ids: [expert1@1], duration_scale: 0.5}
+  late_half:
+    - {ids: [expert0@0], duration_scale: 0.5}

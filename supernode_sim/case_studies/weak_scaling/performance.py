@@ -72,9 +72,20 @@ def local_peer_fraction(size, stride, su, cards):
     return same / (cards * (size - 1))
 
 
+def overlap_budget(schedule, layers, tile, chunks, operator, services):
+    """Hidden service in the bounded homogeneous approximation only."""
+    qos = schedule.overlap_efficiency
+    cp = qos*(1-1/tile)*min(services['cp_kv_and_dkv'], operator['causal_attention'])
+    ep = qos*(1-1/chunks)*min(services['ep_dispatch_combine'], operator['routed_experts'])
+    ag = sum(value for key, value in services.items() if key.startswith('fsdp_ag'))
+    window = max(0., sum(operator.values())-operator['adam']-cp-ep)
+    fsdp = qos*(1-1/layers)*min(ag, window) if schedule.prefetch_layers else 0.
+    return dict(cp=cp, ep=ep, fsdp=fsdp)
+
+
 def healthy(model, inv, hw, assumptions, schedule, work, *, cards, su, rtt_us, ep, fsdp,
             mapping, ddr=False, hbm_limit=None, aggregate_only=False, describe_templates=False, probes=None,
-            weight_dtype='fp8', gradient_dtype='bf16'):
+            weight_dtype='fp8', gradient_dtype='bf16', scheduler=None):
     """Useful model FLOPs, roofline operators, collective service and simultaneous reserved buffers."""
     layers, h = model.layers, model.hidden
     cp = work['cp']
@@ -192,23 +203,17 @@ def healthy(model, inv, hw, assumptions, schedule, work, *, cards, su, rtt_us, e
         else:
             services = {key: t['startup_s'] + t['su_bytes']/su_rate + t['so_bytes']/so_rate
                         for key, t in traffic.items()}
-        # For n equal chunks the two-stage pipeline hides (n-1)/n of the shorter service.
-        qos = schedule.overlap_efficiency
-        cp_hidden = qos*(1-1/tile)*min(services['cp_kv_and_dkv'], operator['causal_attention'])
-        ep_hidden = qos*(1-1/chunks)*min(services['ep_dispatch_combine'], operator['routed_experts'])
-        ag = sum(value for key, value in services.items() if key.startswith('fsdp_ag'))
+        if scheduler is not None:
+            return scheduler(operator, services, traffic, tile, chunks)
+        overlap = overlap_budget(schedule, layers, tile, chunks, operator, services)
         compute = sum(operator.values())
-        # A homogeneous layer pipeline has one cold gather per pass. With finite lookahead the
-        # next layer can consume only an unused compute window. RS and the final AR stay exposed.
-        window = max(0., compute-operator['adam']-cp_hidden-ep_hidden)
-        ag_hidden = (qos*(1-1/layers)*min(ag, window) if schedule.prefetch_layers else 0.)
         service = sum(services.values())
-        exposed = service-cp_hidden-ep_hidden-ag_hidden
+        exposed = service-overlap['cp']-overlap['ep']-overlap['fsdp']
         step = compute+exposed+host_time
         return dict(step_time_s=step, compute_service_s=compute, comm_service_s=service,
                     comm_exposed_s=exposed, comm_exposed_fraction=exposed/step,
                     comm_service_by_collective_s=services,
-                    overlap_s={'cp': cp_hidden, 'ep': ep_hidden, 'fsdp': ag_hidden})
+                    overlap_s=overlap)
 
     result.update(timing())
     traffic_by_axis = {}
@@ -223,7 +228,8 @@ def healthy(model, inv, hw, assumptions, schedule, work, *, cards, su, rtt_us, e
                   su_transfer_s=su_total/(hw.su_Bps*assumptions.su_efficiency),
                   so_transfer_s=so_total/(hw.so_Bps*assumptions.so_efficiency),
                   comm_service_over_step=result['comm_service_s']/result['step_time_s'])
-    result['operator_compute_shares'] = {key: value/result['compute_service_s'] for key, value in operator.items()}
+    result['operator_compute_shares'] = {key: value/result['compute_service_s']
+                                         for key, value in result['operator_service_s'].items()}
     result['mfu'] = useful_flops/(hw.fp8_flops*result['step_time_s'])
     # Re-evaluate the same operator schedule under a common SO bandwidth impairment.
     return result, timing

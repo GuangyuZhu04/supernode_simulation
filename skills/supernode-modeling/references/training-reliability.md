@@ -328,3 +328,5 @@ trace:
 **FT-HSDP** 算例复现论文 §6.1 的 18 分钟记账窗口。12 个完整副本各占 8,192 张 H100，全局策略停 600 秒，副本策略停 180 秒，再用 11 个副本工作 420 秒。用 `effective_training_fraction` 核对 `8/18` 和 `(8+7×11/12)/18`。此例的 token 单位归一化，目标设得大于窗口产出，检验的是窗口内的有效训练占比。[论文](https://arxiv.org/html/2602.00277) · [复现配置](../../../examples/training_reliability_ft_hsdp.yaml)
 
 **生产校准**可参考 Aegis 的单卡统计与 Llama 3 的作业中断统计。AIReSim 提供了服务器、备机和维修队列的离散事件参考实现。[Aegis](https://www.usenix.org/system/files/nsdi25-dong.pdf) · [Llama 3 §3.3.4](https://arxiv.org/html/2407.21783v3#S3.SS3.SSS4) · [AIReSim](https://github.com/karthikp-ubc/airesim)
+
+<!-- provenance: supernode-modeling/v1/722bee1df1295cc0b36fd2e277298dc4 -->

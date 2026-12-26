@@ -1,4 +1,4 @@
-"""Operator accounting for a single homogeneous training step.
+"""Operator accounting for a bounded schedule or the last rank to finish.
 
 The bounded phase graph represents totals over repeated layers. A segment on
 the attribution track owns wall time exactly once. Other tracks can overlap.
@@ -41,6 +41,7 @@ RESOURCES = {'compute': '计算', 'hbm': 'HBM', 'su': 'SU', 'so': 'SO'}
 GATHER = ('fsdp_ag_dense', 'fsdp_ag_expert')
 SCATTER = ('fsdp_rs_dense', 'fsdp_rs_expert')
 ACTIVITY = {'compute_only': '仅计算', 'communication_only': '仅通信', 'overlap': '计算与通信重叠'}
+IDLE = {'idle': '等待与启动间隙'}
 
 
 def _detail_weights(case):
@@ -108,65 +109,131 @@ def _scheduled_segments(case):
                        stage=stage, start_s=left, end_s=right, overlap=hidden)
 
 
-def _activity(case, segments):
-    """Partition the step by lane intersection, independently of cost attribution.
+def _partition(step, segments, *, finish_rank=False):
+    """Intersect two serial lanes. Keep uncovered time only on the finishing rank."""
+    # Close before opening a new range on the same lane. Coalesce numerical
+    # roundoff from the two separately accumulated prefetch/compute clocks.
+    boundaries = []
+    for index, s in enumerate(segments):
+        if s['end_s'] > s['start_s']:
+            boundaries.append((s['start_s'], True, index))
+            boundaries.append((s['end_s'], False, index))
+    active = {}
+    intervals = []
+    start = 0.
+    tolerance = 0. if finish_rank else 8 * ulp(step)
+    if finish_rank:
+        boundaries.append((step, False, -1))
+    for time, opening, index in sorted(boundaries):
+        if time - start > tolerance:
+            if not active and not finish_rank:
+                raise ValueError('Training schedule contains an unaccounted gap')
+            if len(active) == 1:
+                state = next(iter(active)) + '_only'
+            else:
+                state = 'overlap' if active else 'idle'
+            span = dict(start_s=start, end_s=time, state=state,
+                        compute_operator=active.get('compute', {}).get('operator'),
+                        communication_operator=active.get('communication', {}).get('operator'))
+            if finish_rank:
+                span.update(compute_stage=active.get('compute', {}).get('stage'),
+                            communication_stage=active.get('communication', {}).get('stage'))
+            intervals.append(span)
+            start = time
+        if index == -1:
+            continue
+        segment = segments[index]
+        lane = segment['lane']
+        if opening:
+            if finish_rank and lane in active:
+                raise ValueError(f'MGraph finish rank has simultaneous operations on the {lane} lane')
+            active[lane] = segment
+        elif active.get(lane) is segment:
+            del active[lane]
+    if not intervals or abs(intervals[-1]['end_s']-step) > tolerance:
+        raise ValueError('Training schedule does not span the step')
+    intervals[-1]['end_s'] = step
+    states = {**ACTIVITY, **IDLE} if finish_rank else ACTIVITY
+    totals = {state: fsum(i['end_s'] - i['start_s'] for i in intervals if i['state'] == state)
+              for state in states}
+    return dict(totals_s=totals, share_pct={key: 100*t/step for key, t in totals.items()},
+                compute_total_s=totals['compute_only'] + totals['overlap'],
+                communication_total_s=totals['communication_only'] + totals['overlap'], intervals=intervals)
 
-    Each lane is serial in the bounded phase graph. A pair of half-open
-    intervals meeting at a common boundary has zero overlap.
+
+def finish_activity(finish_events, step_time_s):
+    """Keep the body ledger, and also report full collective windows.
+
+    The two ledgers have the same elapsed time. Exposed rendezvous is the
+    share of non-compute idle in the body view covered by an arrived call.
     """
+    segments = []
+    windows = []
+    for event in finish_events:
+        left, right = event['service_start_s'], event['end_s']
+        if not 0 <= event['start_s'] <= left <= right <= step_time_s:
+            raise ValueError('MGraph service falls outside its operation or training step')
+        segments.append(dict(start_s=left, end_s=right, lane=event['kind'],
+                             operator=event['op'], stage=event['id']))
+        start = event['start_s'] if event['kind'] == 'communication' else left
+        windows.append(dict(segments[-1], start_s=start))
+    body = _partition(step_time_s, segments, finish_rank=True)
+    whole = _partition(step_time_s, windows, finish_rank=True)
+    exposed = whole['totals_s']['communication_only']
+    waits = max(0., exposed - body['totals_s']['communication_only'])
+    return dict(basis='finish_rank_intersection', **body, windows=dict(
+        communication_s=whole['communication_total_s'], exposed_s=exposed,
+        overlap_s=whole['totals_s']['overlap'], idle_s=whole['totals_s']['idle'],
+        exposed_rendezvous_s=waits,
+        covered_rendezvous_s=max(0., whole['totals_s']['overlap'] - body['totals_s']['overlap'])))
+
+
+def _finish_segments(events, activity):
+    """Keep compute calls whole and split communication only at overlap boundaries."""
+    segments = [
+        dict(operator=e['op'], lane='compute', stage=e['id'], start_s=e['service_start_s'],
+             end_s=e['end_s'], overlap=False)
+        for e in events if e['kind'] == 'compute' and e['end_s'] > e['service_start_s']
+    ]
+    for span in activity['intervals']:
+        if span['state'] == 'compute_only':
+            continue
+        idle = span['state'] == 'idle'
+        segments.append(dict(operator='idle' if idle else span['communication_operator'],
+                             lane='idle' if idle else 'communication',
+                             stage='idle' if idle else span['communication_stage'],
+                             start_s=span['start_s'], end_s=span['end_s'], overlap=span['state'] == 'overlap'))
+    return sorted(segments, key=lambda s: s['start_s'])
+
+
+def _activity(case, segments=None):
     step = case['step_time_s']
-    bound = case['level'] == 'L0'
-    if bound:
-        # L0 assumes perfect concurrency. Its independent budget bars have
-        # no temporal ordering and cannot identify a pair of operators.
+    if case['level'] == 'L0':
+        # Only resource lower bounds exist, without operator ordering.
         limits = case['resource_bounds_s']
         compute = max(limits['compute'], limits['hbm'])
         communication = max(limits['su'], limits['so'])
         expected = min(compute, communication)
         segments = [dict(start_s=0., end_s=duration, lane=lane, operator=None)
                     for lane, duration in [('compute', compute), ('communication', communication)]]
+        activity = dict(basis='ideal_full_overlap', **_partition(step, segments))
     else:
         compute = case['compute_service_s']
         communication = case['comm_service_s']
         expected = fsum(case['overlap_s'].values())
-
-    # Close before opening a new range on the same lane. Coalesce numerical
-    # roundoff from the two separately accumulated prefetch/compute clocks.
-    boundaries = []
-    for s in segments:
-        if s['end_s'] > s['start_s']:
-            boundaries.append((s['start_s'], True, s['lane'], s['operator']))
-            boundaries.append((s['end_s'], False, s['lane'], s['operator']))
-    active = {}
-    intervals = []
-    start = 0.
-    tolerance = 8 * ulp(step)
-    for time, opening, lane, op in sorted(boundaries):
-        if time - start > tolerance:
-            if not active:
-                raise ValueError('Training schedule contains an unaccounted gap')
-            state = 'overlap' if len(active) == 2 else next(iter(active)) + '_only'
-            intervals.append(dict(start_s=start, end_s=time, state=state,
-                                  compute_operator=active.get('compute'),
-                                  communication_operator=active.get('communication')))
-            start = time
-        if opening:
-            active[lane] = op
-        elif active.get(lane) == op:
-            del active[lane]
-    if not intervals or abs(intervals[-1]['end_s']-step) > tolerance:
-        raise ValueError('Training schedule does not span the step')
-    intervals[-1]['end_s'] = step
-    totals = {state: fsum(i['end_s'] - i['start_s'] for i in intervals if i['state'] == state)
-              for state in ACTIVITY}
-    overlap = totals['overlap']
-    for actual, target in [(totals['compute_only']+overlap, compute),
-                           (totals['communication_only']+overlap, communication), (overlap, expected)]:
-        if not isclose(actual, target, rel_tol=1e-10, abs_tol=64*ulp(step)):
+        if case.get('mgraph', {}).get('mode') == 'global':
+            activity = finish_activity(case['mgraph']['finish_events'], step)
+        else:
+            activity = dict(basis='schedule_intersection', **_partition(step, segments))
+    checks = [(activity['compute_total_s'], compute), (activity['communication_total_s'], communication),
+              (activity['totals_s']['overlap'], expected)]
+    if 'idle' in activity['totals_s']:
+        checks.append((activity['totals_s']['idle'], case['idle_s']))
+    for actual, target in checks:
+        if not isclose(actual, target, rel_tol=1e-10, abs_tol=max(64, len(activity['intervals']))*ulp(step)):
             raise ValueError('Activity intervals disagree with training service budgets')
-    return dict(basis='ideal_full_overlap' if bound else 'schedule_intersection',
-                totals_s=totals, share_pct={key: 100*t/step for key, t in totals.items()},
-                compute_total_s=compute, communication_total_s=communication, intervals=intervals)
+    activity.update(compute_total_s=compute, communication_total_s=communication)
+    return activity
 
 
 def step_trace(case):
@@ -176,10 +243,18 @@ def step_trace(case):
     step = case['step_time_s']
     bound = case['level'] == 'L0'
     limiting = max(RESOURCES, key=case['resource_bounds_s'].get) if bound else None
-    segments = list(_bound_segments(case) if bound else _scheduled_segments(case))
+    global_schedule = case.get('mgraph', {}).get('mode') == 'global'
+    if global_schedule:
+        activity = _activity(case)
+        segments = _finish_segments(case['mgraph']['finish_events'], activity)
+    else:
+        segments = list(_bound_segments(case) if bound else _scheduled_segments(case))
+        activity = _activity(case, segments)
     for seg in segments:
         seg['attributed'] = seg['lane'] == limiting if bound else not seg['overlap']
-    details = _detail_weights(case)
+    # The operation graph already contains individual calls. Re-splitting every
+    # chunk by whole-step weights would invent sub-operations within each call.
+    details = {} if global_schedule else _detail_weights(case)
     rows = []
     for key, label in LABELS.items():
         local = key in COMPUTE
@@ -207,11 +282,18 @@ def step_trace(case):
                     fraction=ratio, service_s=service*ratio, attributed_s=attributed*ratio,
                     overlap_s=None if bound else overlap*ratio, share_pct=row['share_pct']*ratio))
         rows.append(row)
+    if global_schedule:
+        idle = activity['totals_s']['idle']
+        rows.append(dict(operator='idle', label=IDLE['idle'], kind='idle', service_s=0., attributed_s=idle,
+                         overlap_s=0., share_pct=100*idle/step, resource_s={}, parts=[]))
     if not isclose(fsum(row['attributed_s'] for row in rows), step, rel_tol=1e-10):
         raise ValueError('Operator attribution does not cover the modeled step')
-    return dict(available=True, step_time_s=step, limiting_resource=limiting,
-                basis='resource_lower_bound' if bound else 'representative_schedule',
-                operators=rows, segments=segments, activity=_activity(case, segments))
+    trace = dict(available=True, step_time_s=step, limiting_resource=limiting,
+                 basis='resource_lower_bound' if bound else 'representative_schedule',
+                 operators=rows, segments=segments, activity=activity)
+    if global_schedule:
+        trace.update(basis='mgraph_finish_rank', finish_rank=case['mgraph']['finish_rank'])
+    return trace
 
 
 def trace_lanes(trace):

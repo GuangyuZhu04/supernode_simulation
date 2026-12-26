@@ -92,3 +92,23 @@ operations:
 - `messages.csv` 每条分块消息列出允许入队、首跳开始和最后交付时刻。`hops.csv` 展示逐跳等待、发送和交付，可按操作、源、目标、轮次、分块、包号和跳号关联。以 `trace_truncated` 判断是否完整。
 - `ports.csv` 为各有向端口的忙时、最大积压、预留和阻塞。`port_sl.csv` 为每个端口的各 SL 工作量和等待。端口空闲、队首因缺信用无法发送的区间计入信用阻塞。它与排队时间重叠，不应加到步时。核对有效载荷守恒、端口预留不超过窗口和逐跳字节总量。
 - 全量逐卡成本随操作、rank、分块、包数和同时活跃资源增加。大规模训练先选关键窗口，保留相关通信组及背景流量，逐包与合并调度交叉检查。窗口之外的队列和信用初态按空闲处理。
+
+## 将通信主体回填到整步
+
+用[算子清单](../../../examples/training_fidelity_operators.yaml)和[双环窗口](../../../examples/l4_replay_operators.yaml)检查到达差。保留 `l4_reference` 作为全步基线，查看 `l4_replay.step_feedback.calls[]` 和调整后的 `cases[].replay_feedback`。
+
+```powershell
+python -m supernode_sim training-fidelity examples/training_fidelity_operators.yaml --levels L4 --l4-replay examples/l4_replay_operators.yaml -o outputs/l4-body
+```
+
+默认 `step_feedback.mode: collective_body`。每次调用取有收发的参与者中最晚的本地开始时刻 `rendezvous_s`，到最后完成的差值为 `body_s`。对互不重叠的主体求和并乘 `repeats` 得到 `replacement_s`。覆盖量、SU/SO 字节、包数与逐跳字节取组内每卡均值，再乘次数。只替换对应比例的原服务并重新调度。稀疏 AllToAllV 中，零收发成员仍计入每卡均值，其释放时刻不约束其他卡。
+
+逐卡查 `participants[]`。每张卡的 `rank_window_s` 可拆成三段时间之和。
+
+- `early_inflight_s` 是汇合前与该卡相关的收发消息从 `first_tx_s` 到最后交付的区间并集，包括传播和途中排队。跨越汇合点的区间只取汇合前的部分。提前发送消息数看 `pre_rendezvous_messages`，统计不依赖 `trace_limit`。
+- `wait_s` 是汇合前本卡窗口中未被上述消息覆盖的时间，可能含首跳排队。不能全算成慢卡造成的空等。
+- `body_s` 是本卡窗口在汇合后的部分。异步操作在汇合前已结束时记零。全组取最长尾部，逐包回放仍依赖实际收发端点，未插入额外屏障。主体估计只适用于相近的到达与提前传输条件，改变依赖或端口时应重跑窗口。
+
+示例中 rank 4 在 28 µs 到达，之前已有 6 条消息开始传输。rank 0 的 33.1641 µs 包含约 4.6651 µs 提前在途、21.5895 µs 未覆盖时间与 6.9096 µs 主体。将 `step_feedback.rank` 从 0 改成 4，均回填 6.9096 µs，覆盖 25%。复现历史选卡口径时显式设 `mode: rank_window`，此时用本卡完整窗口和本卡发送量，结果随采样卡变化。
+
+<!-- provenance: supernode-modeling/v1/cc54e1f084735350ab3ffdd94e880c0b -->

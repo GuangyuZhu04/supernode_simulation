@@ -66,3 +66,5 @@ python -m supernode_sim simulate "$out/joint.json" -o "$out/joint"
 绑定时核对父算子 FLOPs 守恒、HBM 不少算、硬件和 dtype 一致、phase 与实现匹配。相同 FLOPs 可能对应不同矩阵，必须另核对本地 M/N/K。多 GEMM 或含向量、归约的组件先构造完整[子算子列表](operator-traces.md)，按实际路径描述 UB、向量、Scalar 或同步需求，避免用单个 GEMM 覆盖整个组件。
 
 流水回放在输出里标为假设，未实现指令模拟、缓存命中推断、bank 冲突、跨波预取或 split-K。用留出的尺寸、尾块和单双缓冲组合逐项核对周期、字节和端到端误差。参阅 [DavidV100 微基准适用范围](david-v100-microarchitecture.md) 和 [NPUSim 报告](npu-simulator.md)，不要跨芯片沿用常数或给同一段设备执行重复计时。
+
+<!-- provenance: supernode-modeling/v1/0d1f7d5585bf5d7c92008239cf11ed91 -->

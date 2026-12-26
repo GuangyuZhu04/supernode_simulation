@@ -1,14 +1,18 @@
 # 超节点通信与资源需求建模
 
+[MGraph 全局时序](skills/supernode-modeling/references/mgraph.md#逐层跨卡预测) 将 L1 的算子、流序、通信组和启动间隙用于 L1–L4 的整步调度。运行 `python -m supernode_sim training-fidelity examples/training_fidelity_operators.yaml --mgraph examples/mgraph_training.yaml --levels L1 L2 L3 L4 -o outputs/mgraph-slow` 查看单卡延迟如何传到其他 rank。用 `mgraph_critical_path.csv` 查阻塞源，`mgraph_events.csv` 查等待与通信主体。只写 `--mgraph` 运行无扰动逐层基线。
+
+[MGraph 训练图回放](skills/supernode-modeling/references/mgraph.md) 用同一份带时长的图对比局部优化前后，分开看启动间隙、集合通信等待和通信主体。运行 `python skills/supernode-modeling/scripts/run_mgraph.py --trace examples/mgraph_window.yaml --edits examples/mgraph_edits.yaml -o outputs/mgraph-demo`，查看 `summary.json`、`critical_path.csv` 和 `timeline.trace.json`。有原始 L4 窗口时可重新调度分包与 HBM 核对收益。
+
 [按形状拟合训练算子并把多卡窗口接回整步](skills/supernode-modeling/references/training-operators.md) 可运行 `python -m supernode_sim training-fidelity examples/training_fidelity_operators.yaml --l4-replay examples/l4_replay_operators.yaml -o outputs/typed-training`。示例按精度和阶段选择 GEMM 参数，单独建模融合注意力、分组专家与辅助算子，并保留替换前的 L4 结果。
 
 [L4 多卡通信离散事件仿真](skills/supernode-modeling/references/l4-replay.md) 可用 `python -m supernode_sim training-fidelity examples/training_fidelity_multirank.yaml --levels L4 --l4-replay examples/l4_replay.yaml -o outputs/l4-demo` 运行。打开 `outputs/l4-demo/l4_replay/replay.html` 查看逐卡依赖、端口排队和信用阻塞。[8 卡单因素对照](docs/examples/l4-replay/report.md) 比较环序、参与者到达、SL、信用和 HBM。未指定回放窗口时，原整步预测路径保持不变。
 
-[分级训练仿真](skills/supernode-modeling/references/training-fidelity.md) 可用 `python -m supernode_sim training-fidelity examples/training_fidelity.yaml -o outputs/levels` 比较 10T/20T MoE 在 10 万、20 万卡上的步时、MFU 和 HBM。该入口使用均衡代表卡与重复层数量，避免按全机器和全部参数展开执行图。
+[分级训练仿真](skills/supernode-modeling/references/training-fidelity.md) 可用 `python -m supernode_sim training-fidelity examples/training_fidelity.yaml -o outputs/levels` 比较 10T/20T MoE 在 10 万、20 万卡上的步时、MFU 和 HBM。默认以 MGraph 调度代表卡的压缩阶段图，适合均衡初筛。`--mgraph` 按层展开，复用时序等价的 rank 状态。
 
 **[下载 Chrome Trace 示例](docs/examples/training-fidelity/timeline.json)**，在 `chrome://tracing` 选择 **Load** 导入。汇总文件按模型、卡数和级别划分为 20 个独立进程。运行上面的命令后，也可以打开 `outputs/levels/operator_trace.html` 离线查看算子排行、放大时间线并下载单场景 JSON。[离线 HTML 示例](docs/examples/training-fidelity/operator_trace.html) · [算子占比图](docs/examples/training-fidelity/operator_breakdown.svg) · [Trace 轨道与分母说明](skills/supernode-modeling/references/training-fidelity.md#单步算子-trace)
 
-查看[仅计算、仅通信和 Overlap 的整步占比](docs/examples/training-fidelity/step_activity.svg)时，在 Perfetto 或 Chrome 中展开“时间构成”轨道。三项合计 100%。L1–L4 的“Overlap · 重叠配对”轨道列出同时执行的计算和通信算子，`step_activity.csv` 保存起止时间。L0 只展示完全重叠假设下的理论分解。
+查看[仅计算、仅通信和 Overlap 的整步占比](docs/examples/training-fidelity/step_activity.svg)时，在 Perfetto 或 Chrome 中展开“时间构成”轨道。压缩模式三项合计 100%。逐层全局模式还要加上最晚结束卡的空闲时间。L1–L4 的“Overlap · 重叠配对”轨道列出同时执行的计算和通信算子，`step_activity.csv` 保存起止时间。L0 只展示完全重叠假设下的理论分解。
 
 通过 `--levels L0 L1 L2 L3 L4` 选择整步下界、算子与集合通信、分块与分包、缓存与拥塞控制、微操作与信用流控。L2–L4 在固定窗口内模拟局部机制，按工作量推算全步。详见 [L0–L4 仿真实现方案](docs/training-fidelity/README.md)、[五级训练结果](docs/examples/training-fidelity/report.md)和[仿真主机开销](docs/examples/training-fidelity/benchmark.md)。后者可用 `python scripts/benchmark_training_fidelity.py --repeats 11` 重跑。规模上限针对规则布局的 `training-fidelity`，原生 `simulate` 仍用于小规模完整事件追踪。
 
@@ -373,6 +377,24 @@ python -m supernode_sim simulate outputs/scenario.topology.yaml -o outputs/topol
 
 `topology.hardware.yaml` 仅为硬件/来源/假设片段。SO 域成员是编译器输入，不能直接添加到严格的引擎配置中；编译器展开完整有向链路并使用 `routing_policy: su_so`，同 SU 仅走 SU 边、跨 SU 仅走 SO 边。生成图绑定卡数与域成员，改变域划分的搜索候选需逐个重新编译。子 skill 也可整目录单独安装后以 `$supernode-topology` 调用；仅随父 skill 安装时，由父 skill 读取其入口。
 
+
+### 检查 Skill 来源
+
+主技能、拓扑子技能和各自的 Markdown 参考文档带有独立的来源注释。正常渲染时注释不可见，读取文件源码的 AI 和本地脚本可以识别。拿到待查原文件或目录后，从仓库根目录运行下方命令，将路径换成待查材料的位置。
+
+```powershell
+python skills/supernode-modeling/scripts/skill_watermark.py check "path/to/candidate"
+```
+
+- `watermarks` 给出已知标记所在文件、行号及对应的原文路径。`report` 代表技能交付物的通用标记。
+- `text_matches` 列出需要人工比对的原文和待查行号。脚本忽略大小写、空白和标点，要求同一篇文档中至少有两个不同且不重叠的 24 字符片段，每段至少含 8 个汉字。重复一个片段不累计。
+- `scanned` 记录已检查的文件数。退出码 0 表示有线索，1 表示未命中，2 表示出错。目录扫描递归读取常见的 UTF-8 文档、图形源码、Python 和 YAML 文件，检查 `errors` 了解未读成功的文件。
+
+技能自带的运行时校准、DeepEP 拟合、硬件拓扑评估、参考仿真器对照和训练任务评估脚本会自动标记新生成的 `report.md`。单独运行仿真引擎不添加技能标记。
+
+通过技能交付其他新报告时可运行 `python skills/supernode-modeling/scripts/skill_watermark.py stamp outputs/demo-inference/report.md`。此命令只给明确列出的 Markdown、HTML、SVG 或 Mermaid 文件追加注释，重复运行不会重复添加。保留原始配置、数值结果和已有签名文件。
+
+检测只在本地进行，无联网回传或使用者标识。公开标记可以被复制或删除，文本重合也可能来自正常引用。请结合原文件和版本记录复核。只读过资料、完全改写或只提供截图时，可能没有可检测的线索。
 
 ## Kimi K3 组件存储与 Ascend 950DT 样例
 

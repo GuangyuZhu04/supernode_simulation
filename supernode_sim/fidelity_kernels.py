@@ -11,11 +11,13 @@ from math import isfinite
 from statistics import median
 from typing import Annotated, Literal
 
-from pydantic import Field, StrictInt, StrictStr, model_validator
+from pydantic import Field, StrictBool, StrictInt, StrictStr, model_validator
 
 from .config import Source, Spec
 from .fidelity_ascend import resolve_rates
 from .fidelity_compute import ComputeSpec, compute_probe
+from .fidelity_gemm import dataflow_probe, fp32_matrix_peak
+from .fidelity_shapes import linear_axes
 from .training_attention import causal_pairs
 
 Count = Annotated[StrictInt, Field(gt=0)]
@@ -56,6 +58,7 @@ class MatrixObservation(Matrix):
 
 class Gemm(Matrix):
     kind: Literal['gemm'] = 'gemm'
+    dtype: Literal['fp8', 'bf16', 'fp32']
 
 
 class Flash(Spec):
@@ -119,7 +122,17 @@ class FlashOptions(Spec):
     softmax_ops_per_pair: Nonnegative = 5
 
 
+class ExpertBackward(Spec):
+    """Local algorithm choices. No EP sends or elapsed-time corrections."""
+    schedule: Literal['pipelined', 'phased'] = 'phased'
+    wgrad_dtype: Literal['input', 'bf16'] = 'input'
+    split_k: Count = 1
+    accumulate: StrictBool = False
+
+
 class MoEOptions(Spec):
+    projection_policy: Literal['pooled', 'grouped', 'dataflow'] = 'pooled'
+    gate_cache: Literal['save', 'checkpoint', 'recompute'] = 'save'
     rows_per_tile: Count = 128
     weight_reuse: Count = 1
     efficiency: Efficiency | None = None
@@ -127,10 +140,14 @@ class MoEOptions(Spec):
     spill_bytes_per_element: Nonnegative = 0
     launch_us: Delay = 0.0
     rows: list[Nonnegative] | None = Field(default=None, min_length=1, max_length=65536)
+    backward: ExpertBackward | None = None
 
 
 class OperatorModel(Spec):
     source: Source
+    fused_policy: Literal['aggregate', 'staged'] = 'aggregate'
+    gemm_policy: Literal['fixed', 'dataflow'] = 'fixed'
+    gemm_schedule: Literal['estimate', 'replay', 'search'] = 'estimate'
     calibration_scope: dict | None = None
     weight_dtype: Precision = 'fp8'
     gradient_dtype: Literal['bf16', 'fp32'] = 'bf16'
@@ -148,7 +165,7 @@ class OperatorModel(Spec):
             'flash',
             'megamoe',
         ],
-        Precision,
+        Literal['fp8', 'bf16', 'fp32'],
     ] = Field(default_factory=dict)
     rules: list[MatrixRule] = Field(default_factory=list, max_length=4096)
     tile: tuple[Count, Count, Count] | None = None
@@ -164,6 +181,17 @@ class OperatorModel(Spec):
 
     @model_validator(mode='after')
     def no_duplicate(self):
+        if self.gemm_schedule != 'estimate' and self.gemm_policy != 'dataflow':
+            raise ValueError('GEMM wave scheduling requires gemm_policy=dataflow')
+        if self.moe.backward and self.fused_policy != 'staged':
+            raise ValueError('Explicit expert backward requires fused_policy=staged')
+        if self.moe.projection_policy != 'pooled' and self.fused_policy != 'staged':
+            raise ValueError('Grouped expert projections require fused_policy=staged')
+        if self.gemm_policy == 'dataflow' and (self.rules or self.calibration_scope is not None):
+            raise ValueError('GEMM dataflow cannot use fitted rules or calibration_scope')
+        for role, dtype in self.role_dtype.items():
+            if dtype == 'fp32' and (role != 'moe.router' or self.gemm_policy != 'dataflow'):
+                raise ValueError('Strict fp32 role requires moe.router and gemm_policy=dataflow')
         if len({r.identity() for r in self.rules}) != len(self.rules):
             raise ValueError('Duplicate matrix tuning identity')
         return self
@@ -221,6 +249,12 @@ class KernelEstimator:
             raise ValueError('Expected a level from 0 to 4')
         hw, rates, chip = resolve_rates(study)
         self.options = study.operator_model or OperatorModel(source=study.source)
+        if self.options.gemm_policy == 'dataflow' and (
+            self.options.rules or self.options.calibration_scope is not None
+        ):
+            # Study objects can also be constructed via model_copy(update=...)
+            # without running Pydantic validation.
+            raise ValueError('GEMM dataflow cannot use fitted rules or calibration_scope')
         if self.options.calibration_scope is not None and self.options.calibration_scope != calibration_scope(
             study
         ):
@@ -235,6 +269,8 @@ class KernelEstimator:
         if chip:
             self.efficiency = rates.compute_efficiency * chip['mfu_peak_flops'] / rated
         self.peak = {'fp8': rated, 'bf16': min(rated / 2, self.options.bf16_peak_flops or rated / 2)}
+        if self.options.gemm_policy == 'dataflow':
+            self.peak['fp32'] = fp32_matrix_peak(study, hw, rates)
         self.vector = (
             self.options.vector_flops or hw.fp8_flops * rates.fp32_to_fp8_peak * rates.compute_efficiency
         )
@@ -247,6 +283,8 @@ class KernelEstimator:
         The achieved throughput is an effective rate proxy. Respect peak,
         capacity, padding and HBM bounds, and flag impossible observations.
         """
+        if self.options.gemm_policy == 'dataflow':
+            raise ValueError('GEMM dataflow does not support calibration')
         grouped = defaultdict(list)
         for sample in samples:
             if sample.run == fit_run:
@@ -345,13 +383,20 @@ class KernelEstimator:
         raise TypeError('Expected a validated training kernel')
 
     def gemm(self, g: Gemm):
+        dataflow = self.options.gemm_policy == 'dataflow'
+        if self.options.gemm_schedule != 'estimate' and not dataflow:
+            raise ValueError('GEMM wave scheduling requires gemm_policy=dataflow')
+        if g.dtype == 'fp32' and not dataflow:
+            raise ValueError('Strict fp32 GEMM requires gemm_policy=dataflow')
         key = g.identity()
         if key in self.cache:
             return self.cache[key]
         rule = self.rules.get(key)
         tile = (rule and rule.tile) or self.options.tile
         reuse = (rule and rule.reuse) or self.options.reuse
-        eff = rule.efficiency if rule else self.efficiency
+        # The dataflow policy derives utilization from occupancy, traffic and
+        # pipeline hazards. Its rate is an issue ceiling, not an achieved rate.
+        eff = 1.0 if dataflow else (rule.efficiency if rule else self.efficiency)
         rate = self.peak[g.dtype] * eff
         spec = self.compute
         if tile:
@@ -361,8 +406,10 @@ class KernelEstimator:
         compulsory = (g.m + g.n) * g.k * width + g.m * g.n * out
         hbm, executed, pipeline = compulsory, logical, 0.0
         extra = {}
+        selected_tile = [spec.tile_m, spec.tile_n, spec.tile_k]
         if self.level >= 2:
-            probe = compute_probe(
+            probe_fn = dataflow_probe if dataflow else compute_probe
+            probe = probe_fn(
                 spec,
                 level=self.level,
                 m=g.m,
@@ -374,6 +421,7 @@ class KernelEstimator:
                 input_bytes=width,
                 output_bytes=out,
                 reuse=reuse,
+                **(dict(fixed_tile=tile is not None, schedule=self.options.gemm_schedule) if dataflow else {}),
             )
             if len(self.probes) < 2048:
                 self.probes[key] = probe
@@ -390,6 +438,10 @@ class KernelEstimator:
                 sampled_instructions=probe['sampled_instructions'],
                 effective_read_Bps=(probe['controller'] or {}).get('effective_read_Bps'),
             )
+            if dataflow:
+                extra.update(probe['dataflow'])
+                selected_tile = extra.pop('selected_tile')
+                reuse = probe['dataflow']['core_group']
         empirical = rule.floor_us * 1e-6 if rule and self.level else 0.0
         result = _result(
             'gemm',
@@ -403,12 +455,18 @@ class KernelEstimator:
             matched=bool(rule),
             efficiency=eff,
             effective_flops=rate,
-            tile=[spec.tile_m, spec.tile_n, spec.tile_k],
+            tile=selected_tile,
             reuse=list(reuse) if reuse and self.level >= 3 else None,
             requested_floor_s=empirical,
             **g.model_dump(exclude={'kind'}),
             **extra,
         )
+        if dataflow:
+            result.update(gemm_policy='dataflow', rate_basis='active_cube_peak',
+                          default_compute_efficiency=self.efficiency,
+                          modeled_utilization=logical / (rate * result['service_s']))
+            if self.options.gemm_schedule != 'estimate':
+                result['gemm_schedule'] = self.options.gemm_schedule
         # Bound a long-running trace importer's cache without global state.
         if len(self.cache) < 2048:
             self.cache[key] = result
@@ -451,7 +509,7 @@ class KernelEstimator:
         flops = 2 * pairs * g.heads * (g.qk_dim + g.v_dim) * (2 if back else 1) / g.partitions
         vector = pairs * g.heads * opt.softmax_ops_per_pair * (2 if back else 1) / g.partitions
         rate = self.peak[g.dtype] * (opt.efficiency or self.efficiency)
-        return _result(
+        result = _result(
             'flash',
             flops,
             hbm,
@@ -468,6 +526,11 @@ class KernelEstimator:
             dtype=g.dtype,
             kv_rows=reads,
         )
+        if self.options.fused_policy == 'staged':
+            from .fidelity_fused import flash
+
+            return flash(self, g, result)
+        return result
 
     def moe(self, hidden, intermediate, counts, phase, dtype):
         """Grouped gated MLP; input rows describe the whole local dispatch.
@@ -522,7 +585,7 @@ class KernelEstimator:
             raise ValueError('Expert weight reuse exceeds L2 capacity')
         vector = rows * intermediate * 6 * passes
         rate = self.peak[dtype] * (opt.efficiency or self.efficiency)
-        return _result(
+        result = _result(
             'megamoe',
             flops,
             hbm,
@@ -543,6 +606,11 @@ class KernelEstimator:
             phase=phase,
             dtype=dtype,
         )
+        if self.options.fused_policy == 'staged':
+            from .fidelity_fused import moe
+
+            return moe(self, hidden, intermediate, counts, phase, dtype, result)
+        return result
 
     def auxiliary(self, g: Auxiliary):
         n, width = g.elements, WIDTH[g.dtype]
@@ -604,12 +672,8 @@ def training_services(study, name, level, work, adam_service):
         ('moe.shared.down', h, mid, layers * model.shared),
         ('output', model.vocab, h, 1),
     ]:
-        for phase, axes in [
-            ('forward', (local, n, k)),
-            ('recompute', (local, n, k)),
-            ('dgrad', (local, k, n)),
-            ('wgrad', (k, n, local)),
-        ]:
+        for phase in ('forward', 'recompute', 'dgrad', 'wgrad'):
+            axes = linear_axes(local, k, n, phase)
             add(
                 dense,
                 role,
@@ -621,7 +685,7 @@ def training_services(study, name, level, work, adam_service):
                     n=axes[1],
                     k=axes[2],
                     dtype=opt.role_dtype.get(role, opt.weight_dtype),
-                    output='fp32' if phase == 'wgrad' else 'bf16',
+                    output='fp32' if phase == 'wgrad' or opt.role_dtype.get(role) == 'fp32' else 'bf16',
                 ),
             )
     active = model.inventory(include_operator_weights=True)['active_params_by_operator'][dense]

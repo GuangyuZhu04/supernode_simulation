@@ -108,3 +108,5 @@ MLA 的 `architecture.mla.cache_layout` 可设 `compressed` / `expanded`。导�
 `hardware.kernel_profiles` 的条目按 kernel 名、FLOPs、HBM bytes 及可选 dtype/phase 匹配；`duration_s` 不含启动，新增可选 `startup_s` 显式替换原启动时间。检查实际匹配覆盖率与 prefill/decode 分项，不以配置了 profile 作为校准成功证明。实测数据契约、缓存命中口径及校准限制见 [runtime-calibration.md](runtime-calibration.md)。
 
 `hardware.kernel_traces` 可在校准前把匹配的组件展开为串行子算子，显式声明矩阵维度、FLOPs/HBM、启动和局部工作区；FLOPs 守恒、访存不得低估原事件，必填阶段/精度/硬件与元数据约束。使用 `scripts/build_operator_trace.py` 从真实编译事件绑定来源明确的算子列表；字段、命令与普通/流式报告口径见 [operator-traces.md](operator-traces.md)。这不是任意 profiler 文件的直接导入器。
+
+<!-- provenance: supernode-modeling/v1/32d2bdce65d7570fbd447c63bb12a292 -->

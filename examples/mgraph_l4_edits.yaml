@@ -1,0 +1,6 @@
+# Pair with l4_replay_operators.yaml and training_fidelity_operators.yaml.
+candidates:
+  faster_experts:
+    - {op: experts, duration_scale: 0.8}
+  slow_rank_4:
+    - {op: experts, ranks: [4], duration_scale: 2}

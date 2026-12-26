@@ -1,0 +1,60 @@
+# Companion study for training_dag_synthetic.yaml and training_dag_schedule.yaml.
+# The graph, not the homogeneous validation model, owns workload and groups.
+source: {status: assumed, description: 8 卡双框示例。逐波矩阵服务、按方向分组的专家和混合精度反向。}
+cards: [8]
+su_size: 4
+fsdp: 8
+ep: 2
+sequence_length: 1024
+local_sequence_length: 512
+models:
+  example:
+    layers: 2
+    hidden: 256
+    head_dim: 64
+    kv_heads: 2
+    experts: 8
+    shared: 1
+    top_k: 2
+    intermediate: 128
+    vocab: 2048
+    reported_total: 2700000
+    reported_active: 1500000
+hardware:
+  fp8_flops: 1.0e+15
+  hbm_bytes: 144000000000
+  hbm_Bps: 4.0e+12
+  su_Bps: 2.0e+11
+  so_Bps: 2.0e+11
+  su_rtt_us: {4: 4.2}
+ascend: {profile: npusim_v100}
+compute: {dies: 2, inter_die_Bps: 4.0e+12, sample_k_slices: 8}
+network: {su_hops: 4, so_hops: 4, sample_packets: 128, credit_flits: 512}
+schedule: {prefetch_layers: 1, attention_tiles: 4, moe_chunks: 2, overlap_efficiency: 0.75}
+assumptions:
+  compute_efficiency: 0.5
+  hbm_efficiency: 0.8
+  su_efficiency: 0.8
+  so_efficiency: 0.8
+  so_rtt_us: 4.2
+  hbm_limit: 0.9
+  runtime_bytes: 8.0e+9
+  ddr_bytes_per_card: 1.28e+11
+  ddr_Bps_per_card: 8.0e+9
+  fp32_to_fp8_peak: 0.05
+  source: {status: assumed, description: 使用参考时钟与带宽，不含实测服务时长。}
+operator_model:
+  source: {status: assumed, description: 逐波计算，按专家 K 轴分块，分阶段执行两组梯度。}
+  weight_dtype: bf16
+  gradient_dtype: fp32
+  gemm_policy: dataflow
+  gemm_schedule: replay
+  fused_policy: staged
+  reuse: [2, 4]
+  flash: {query_tile: 128, key_tile: 128, kv_reuse: 2}
+  moe:
+    weight_reuse: 4
+    rows_per_tile: 128
+    gate_cache: save
+    projection_policy: grouped
+    backward: {schedule: phased, wgrad_dtype: bf16, split_k: 2, accumulate: false}

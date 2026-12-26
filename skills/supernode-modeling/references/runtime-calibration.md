@@ -120,3 +120,5 @@ python skills/supernode-modeling/scripts/analyze_inference_trace.py path/to/meas
 - [vLLM 优化指南](https://docs.vllm.ai/en/v0.20.0/configuration/optimization/)：KV preemption/recompute 与 chunked prefill 调度会影响真实延迟。
 - [vLLM 前缀缓存边界](https://docs.vllm.ai/en/v0.10.1/features/automatic_prefix_caching.html#limits)：APC 加速 prefill，不直接缩短生成新 token 的 decode。
 - [Vidur profiling](https://github.com/microsoft/vidur/blob/main/docs/profiling.md)：分开采集计算、attention、通信和 CPU 成本；其论文的精度结论不能移作本仓库的精度保证。
+
+<!-- provenance: supernode-modeling/v1/e879fa6cf405535dbff3394f81484c52 -->

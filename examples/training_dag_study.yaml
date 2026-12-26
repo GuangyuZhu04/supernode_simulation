@@ -1,0 +1,52 @@
+# Synthetic resources for training_dag_synthetic.yaml. No duration samples.
+source: {status: assumed, description: 8 卡两框的合成训练资源。图中每个节点的工作量由配套图单独给出。}
+cards: [8]
+su_size: 4
+fsdp: 8
+ep: 2
+sequence_length: 1024
+local_sequence_length: 512
+models:
+  example:
+    layers: 2
+    hidden: 256
+    head_dim: 64
+    kv_heads: 2
+    experts: 8
+    shared: 1
+    top_k: 2
+    intermediate: 128
+    vocab: 2048
+    reported_total: 2700000
+    reported_active: 1500000
+# Each 200 GB/s post-convergence link carries 160 GB/s at the assumed efficiency.
+hardware:
+  fp8_flops: 1.0e+15
+  hbm_bytes: 144000000000
+  hbm_Bps: 4.0e+12
+  su_Bps: 2.0e+11
+  so_Bps: 2.0e+11
+  su_rtt_us: {4: 4.2}
+ascend: {profile: npusim_v100}
+compute: {dies: 2, inter_die_Bps: 4.0e+12, sample_k_slices: 8}
+network: {su_hops: 4, so_hops: 4, sample_packets: 128, credit_flits: 512}
+schedule: {prefetch_layers: 1, attention_tiles: 4, moe_chunks: 2, overlap_efficiency: 0.75}
+assumptions:
+  compute_efficiency: 0.5
+  hbm_efficiency: 0.8
+  su_efficiency: 0.8
+  so_efficiency: 0.8
+  so_rtt_us: 4.2
+  hbm_limit: 0.9
+  runtime_bytes: 8.0e+9
+  ddr_bytes_per_card: 1.28e+11
+  ddr_Bps_per_card: 8.0e+9
+  fp32_to_fp8_peak: 0.05
+  source: {status: assumed, description: 效率、时钟、互联与调度均为示例假设。}
+operator_model:
+  source: {status: assumed, description: BF16 权重与 FP32 梯度，两个 EP 通信块合计为一次分组专家工作量。}
+  weight_dtype: bf16
+  gradient_dtype: fp32
+  reuse: [2, 4]
+  flash: {query_tile: 128, key_tile: 128, kv_reuse: 2}
+  moe: {weight_reuse: 4, rows_per_tile: 128, gate_cache: save}
