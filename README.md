@@ -128,6 +128,20 @@ python -m pytest -q
 
 10T 示例采用假设的巨容量设备，以较小 rank 数验证全局容量与流量。示例中的 2/4 TB HBM 和 64 TB 主机 DRAM **不是产品规格**；用于真实选型前应替换硬件和负载配置。大 FSDP communicator 的 ring 展开事件数随 rank 数平方增长，先用小规模案例验证配置，再逐步扩大事件仿真。
 
+## PR 回归检查
+
+[Supernode regression](.github/workflows/supernode-regression.yml) 在 PR 更新、合并队列和推送到 `main` 时运行。分支规则要求 `Supernode regression gate` 通过并与最新的 `main` 一起验证。该检查汇总 Linux / Python 3.11、Windows / Python 3.14 的全套 pytest，以及 Node 24 前端测试。任一组失败、取消或跳过都会阻止通过。使用 PR 提交后续变更。
+
+流水线还会安装项目，检查主技能、拓扑子技能和本地文档链接，用安装后的 `snmodel` 校验训练配置、运行推理和 L0–L4 报告导出。复现时先安装上方测试依赖，再运行以下命令。
+
+```powershell
+python scripts/check_skill.py
+python -m pytest -q -ra
+node --test (Get-ChildItem tests/test_*.cjs).FullName
+```
+
+[分级训练数值基线](tests/fixtures/training_fidelity.csv) 来自提交 `008986e`，覆盖 10T / 20T 模型、10 万 / 20 万卡和五个级别。测试核对步时、MFU、HBM、暴露通信、链路流量和采样量。若建模公式有意变化，在 PR 中说明数值变化的依据并复核基线差异。主机耗时受运行环境影响，性能对照见[分级训练指南](skills/supernode-modeling/references/training-fidelity.md)。需本地归档材料的测试在材料缺失时会跳过，可在 pytest 摘要查看原因。
+
 ## 预训练故障与故障恢复
 
 | 想回答的问题 | 建议入口 | 主要能力 |
