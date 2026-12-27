@@ -4,6 +4,7 @@ from pathlib import Path
 
 import pytest
 
+from supernode_sim import fidelity_replay
 from supernode_sim.cli import main
 from supernode_sim.config import read_data
 from supernode_sim.fidelity_replay import run_l4_replay
@@ -55,6 +56,32 @@ def test_same_sl_fifo_nonpreemption_and_priority(base):
     assert ordered['summary']['window_s'] == pytest.approx(3e-6)
     assert sum(x['wire_bytes'] for x in ordered['port_sl']) == 3000
     assert fifo['ports'][0]['peak_backlog_bytes'] == 3000
+
+
+def test_repeated_service_matches_uncached_replay_across_windows(base, monkeypatch):
+    # Repeat full packets, then vary the tail, endpoint and port capacity.
+    ops = [send(size=4123), send('b', 2, 3, size=2301)]
+    routes = [dict(src=r, dst=r+1, path=['shared']) for r in (0, 2)]
+
+    def replay(rate):
+        return run(base, *ops, ports={'shared': dict(PORT, rate_Bps=rate)}, routes=routes)
+
+    calls = []
+    solve = fidelity_replay.max_min_rates
+
+    def record(work, capacities):
+        calls.append(work)
+        return solve(work, capacities)
+
+    monkeypatch.setattr(fidelity_replay, 'max_min_rates', record)
+    first, second = replay(1e9), replay(2e9)
+    assert first['summary']['window_s'] > second['summary']['window_s']
+    cached_calls = len(calls)
+    calls.clear()
+    monkeypatch.setattr(fidelity_replay, '_MAX_CACHED_FLOWS', 0)
+    assert first == replay(1e9)
+    assert second == replay(2e9)
+    assert cached_calls < len(calls)
 
 
 def test_returned_credit_outlives_first_message_not_final_window(base):

@@ -127,8 +127,9 @@ def list_npusim_targets(manifest, *, ascend_profile=None):
 class _Probes:
     """Replace services before applying the same overlap schedule as L1."""
 
-    def __init__(self, study, name, level):
+    def __init__(self, study, name, level, network_cache=None):
         self.study, self.name, self.level = study, name, level
+        self.network_cache = {} if network_cache is None else network_cache
         self.kernels, self.paths = {}, {}
         self.calibration = None
         self.details = []
@@ -180,10 +181,21 @@ class _Probes:
                 if not amount:
                     continue
                 latency = rtt*0.5e-6
-                probe = network_probe(self.study.network, level=self.level, domain=domain,
-                                      payload_bytes=amount/rounds, bandwidth_Bps=rate,
-                                      latency_s=latency, peers=t['group']-1)
-                probe.update(rounds=rounds, payload_bytes=amount/rounds, latency_s=latency)
+                payload, peers = amount/rounds, t['group']-1
+                # L4 keeps L3's FIFO in domains without credit flow control.
+                # All network settings are fixed over one study. Only scalar
+                # probe fields are cached, never the per-collective metadata.
+                spec = self.study.network
+                mode = 3 if self.level == 4 and domain not in spec.l4_credit_domains else self.level
+                signature = (mode, domain, payload, rate, latency, peers)
+                sample = self.network_cache.get(signature)
+                if sample is None:
+                    sample = network_probe(spec, level=self.level, domain=domain,
+                                           payload_bytes=payload, bandwidth_Bps=rate,
+                                           latency_s=latency, peers=peers)
+                    if len(self.network_cache) < 256:
+                        self.network_cache[signature] = sample
+                probe = dict(sample, level=self.level, rounds=rounds, payload_bytes=payload, latency_s=latency)
                 self.paths[key+'.'+domain] = probe
                 services[key] += (probe['service_s']-latency)*rounds
         for key, (fraction, replacement_s) in self.replacements.items():
@@ -229,7 +241,8 @@ def phase_graph(perf):
                           perf['overlap_s'])['phase_graph']
 
 
-def run_case(study: FidelityStudy, name: str, cards: int, level: str, *, _feedback=None, _plans=None) -> dict:
+def run_case(study: FidelityStudy, name: str, cards: int, level: str, *, _feedback=None, _plans=None,
+             _network_cache=None) -> dict:
     if level not in LEVELS or cards not in study.cards or name not in study.models:
         raise ValueError('Choose a supported level and a model/card count in the manifest')
     if study._captures and study._capture_scope != study.capture_scope():
@@ -242,7 +255,7 @@ def run_case(study: FidelityStudy, name: str, cards: int, level: str, *, _feedba
     if study.ascend and len(study._captures) != len(study.ascend.kernels):
         raise ValueError('Use load_fidelity_study to verify Ascend capture files before running cases')
     probe_level = int(level[1:])
-    probes = (_Probes(study, name, probe_level)
+    probes = (_Probes(study, name, probe_level, _network_cache)
               if probe_level >= 2 or (probe_level == 1 and (chip or study.operator_model)) else None)
     if _feedback:
         if level != 'L4':
@@ -310,6 +323,7 @@ def run_case(study: FidelityStudy, name: str, cards: int, level: str, *, _feedba
                   for r in perf['kernel_details'] if r['kind']=='gemm'}
         for key in ('sampled_tiles','sampled_accesses','sampled_instructions'):
             counters[key] += sum(r.get(key, 0) for r in unique.values())
+    finish = perf.pop('_finish_activity', None)
     result = dict(model=name, cards=cards, level=level, inventory=inv, workload=work,
                   outer_dp=cards//study.fsdp, su_count=cards//study.su_size,
                   expansion=dict(rank_templates=1, layer_templates=min(model.layers, 3),
@@ -322,7 +336,7 @@ def run_case(study: FidelityStudy, name: str, cards: int, level: str, *, _feedba
         reconcile_traffic(study, result, _feedback)
     if level == 'L4' and study.energy is not None and perf['status'] == 'feasible':
         result['energy'] = project_energy(study.energy, result)
-    result['operator_trace'] = step_trace(result)
+    result['operator_trace'] = step_trace(result, _finish_activity=finish)
     return result
 
 
@@ -333,9 +347,13 @@ def run_training_fidelity(manifest, levels=None, *, ascend_profile=None, operato
     levels = list(LEVELS) if levels is None else list(levels)
     if not levels or len(set(levels)) != len(levels) or set(levels) - LEVELS.keys():
         raise ValueError(f'Choose distinct levels from {list(LEVELS)}')
-    plans = {}
-    cases = [run_case(study, name, n, level, _plans=plans)
-             for name in study.models for n in study.cards for level in levels]
+    cases, network_cache = [], {}
+    for name in study.models:
+        for n in study.cards:
+            # Keep at most one potentially large per-layer plan across levels.
+            plans = {}
+            for level in levels:
+                cases.append(run_case(study, name, n, level, _plans=plans, _network_cache=network_cache))
     feasible = sum(c['status'] == 'feasible' for c in cases)
     result = dict(status='complete' if feasible == len(cases) else 'partial' if feasible else 'infeasible',
                   levels={k: LEVELS[k] for k in levels}, config=study.model_dump(), cases=cases)
@@ -351,8 +369,10 @@ def run_training_fidelity(manifest, levels=None, *, ascend_profile=None, operato
                          c['model']==window['model'] and c['cards']==window['cards'])
             reference = cases[index]
             feedback = aggregate_binding(reference, window)
+            if (reference['model'], reference['cards']) not in plans:
+                plans.clear()
             cases[index] = run_case(study, reference['model'], reference['cards'], 'L4',
-                                    _feedback=feedback, _plans=plans)
+                                    _feedback=feedback, _plans=plans, _network_cache=network_cache)
             result['l4_reference'] = reference
             window['step_feedback'] = cases[index]['replay_feedback']
     return result

@@ -1,4 +1,5 @@
 """Scaling invariants use structural bounds, never CI wall-time thresholds."""
+import csv
 import json
 from pathlib import Path
 
@@ -9,6 +10,35 @@ from supernode_sim.training_fidelity import FidelityStudy, LEVELS, run_training_
 
 
 EXAMPLE = Path(__file__).resolve().parents[1] / 'examples/training_fidelity.yaml'
+
+
+def test_reference_matrix_keeps_timing_traffic_and_sample_sizes():
+    # Generated from 008986e using the checked-in training_fidelity.yaml.
+    # Allow cross-version float summation differences, never coarsen the window.
+    with Path(__file__).with_name('fixtures').joinpath('training_fidelity.csv').open(encoding='utf8') as file:
+        expected = list(csv.DictReader(file))
+    cases = run_training_fidelity(EXAMPLE)['cases']
+    for case, row in zip(cases, expected, strict=True):
+        assert (case['model'], case['cards'], case['level']) == (row['model'], int(row['cards']), row['level'])
+        for key in ('sampled_events', 'sampled_accesses'):
+            assert case['expansion'][key] == int(row[key])
+        for key in ('step_time_s', 'mfu', 'hbm_peak_bytes', 'hbm_access_bytes',
+                    'comm_exposed_s', 'projected_wire_bytes'):
+            if row[key]:
+                assert case[key] == pytest.approx(float(row[key]), rel=1e-12), (case['model'], case['level'], key)
+            else:
+                assert key not in case
+
+
+def test_network_reuse_preserves_level_specific_results_and_independent_records():
+    from supernode_sim.training_fidelity import load_fidelity_study, run_case
+
+    study = load_fidelity_study(EXAMPLE)
+    cases = run_training_fidelity(study, ['L4', 'L3'])['cases']
+    for case in cases:
+        assert case == run_case(study, case['model'], case['cards'], case['level'])
+    paths = [case['network_probes']['ep_dispatch_combine.SO'] for case in cases]
+    assert len({id(probe) for probe in paths}) == len(paths)
 
 
 def test_exact_matrix_and_bounds(tmp_path):

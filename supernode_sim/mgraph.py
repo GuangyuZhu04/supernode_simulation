@@ -251,7 +251,11 @@ class _Topology:
             members = self.groups[key]
             for n in members:
                 k = n.id
-                blocker = max(deps[k], key=lambda p: events[p]['end'], default=None)
+                upstream = deps[k]
+                if len(upstream) < 2:
+                    blocker = upstream[0] if upstream else None
+                else:
+                    blocker = max(upstream, key=lambda p: events[p]['end'])
                 ready = events[blocker]['end'] if blocker else 0.0
                 start = ready + gaps[k]
                 if isinstance(n, Operation) and n.notify:
@@ -269,7 +273,11 @@ class _Topology:
                 events[k] = dict(id=k, rank=n.rank, stream=n.stream, op=n.op, kind=n.kind,
                                  collective=n.collective, ready=ready, start=start,
                                  gap=start - ready, blocker_id=blocker, deps=deps[k])
-            last, rho = last_arrival((n.id, events[n.id]['start']) for n in members)
+            if len(members) == 1:
+                last = members[0].id
+                rho = events[last]['start']
+            else:
+                last, rho = last_arrival((n.id, events[n.id]['start']) for n in members)
             for n in members:
                 row = events[n.id]
                 duration = service[n.id]
@@ -280,15 +288,15 @@ class _Topology:
         return Schedule(events, _critical(events))
 
 
-def schedule(operations: Iterable[Operation]) -> Schedule:
-    """Schedule modeled calls with start = max(ready + gap, absolute release).
+def _check_time(key, value):
+    if type(value) not in (float, int) or not isfinite(value) or value < 0:
+        raise ValueError(f'Expected finite nonnegative times for {key}')
 
-    Input order fixes each rank-local stream. Dependencies may refer forward
-    across streams. A collective ID denotes one synchronous call and its
-    supplied ranks, which may be a single representative of symmetric peers.
-    """
+
+def _compile_prediction(operations: Iterable[Operation]):
+    """Validate a static prediction graph once, including releases and stream order."""
     operations = tuple(operations)
-    services, gaps, releases = {}, {}, {}
+    gaps, releases = {}, {}
     for n in operations:
         if not isinstance(n, Operation):
             raise ValueError('Expected an Operation')
@@ -304,13 +312,36 @@ def schedule(operations: Iterable[Operation]) -> Schedule:
         if n.kind not in ('compute', 'communication', 'wait') or (n.collective and n.kind != 'communication'):
             raise ValueError(f'Invalid operation or collective kind for {n.id}')
         for value in (n.service, n.gap, n.notify, n.release if n.release is not None else 0.0):
-            if type(value) not in (float, int) or not isfinite(value) or value < 0:
-                raise ValueError(f'Expected finite nonnegative times for {n.id}')
-        services[n.id], gaps[n.id] = n.service, n.gap
+            _check_time(n.id, value)
+        gaps[n.id] = n.gap
         if n.release is not None:
             releases[n.id] = (None, n.release)
-    graph = _Topology(operations, releases)
-    return graph._solve(services, gaps, graph.deps)
+    return _Prediction(_Topology(operations, releases), gaps)
+
+
+@dataclass(slots=True)
+class _Prediction:
+    graph: _Topology
+    gaps: dict[str, float]
+
+    def run(self, services=None) -> Schedule:
+        """Reprice services without carrying times or critical paths between runs."""
+        if services is None:
+            services = {key: n.service for key, n in self.graph.nodes.items()}
+        else:
+            for key, value in services.items():
+                _check_time(key, value)
+        return self.graph._solve(services, self.gaps, self.graph.deps)
+
+
+def schedule(operations: Iterable[Operation]) -> Schedule:
+    """Schedule modeled calls with start = max(ready + gap, absolute release).
+
+    Input order fixes each rank-local stream. Dependencies may refer forward
+    across streams. A collective ID denotes one synchronous call and its
+    supplied ranks, which may be a single representative of symmetric peers.
+    """
+    return _compile_prediction(operations).run()
 
 
 _MICROSECONDS = {k: k + '_us' for k in ('ready', 'start', 'gap', 'wait', 'service_start', 'service', 'end', 'delay')}

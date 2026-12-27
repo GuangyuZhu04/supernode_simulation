@@ -168,17 +168,21 @@ def finish_activity(finish_events, step_time_s):
     share of non-compute idle in the body view covered by an arrived call.
     """
     segments = []
-    windows = []
+    windows = None
     for event in finish_events:
         left, right = event['service_start_s'], event['end_s']
         if not 0 <= event['start_s'] <= left <= right <= step_time_s:
             raise ValueError('MGraph service falls outside its operation or training step')
         segments.append(dict(start_s=left, end_s=right, lane=event['kind'],
                              operator=event['op'], stage=event['id']))
-        start = event['start_s'] if event['kind'] == 'communication' else left
-        windows.append(dict(segments[-1], start_s=start))
+        if event['kind'] == 'communication' and event['start_s'] != left:
+            if windows is None:
+                windows = segments[:-1]
+            windows.append(dict(segments[-1], start_s=event['start_s']))
+        elif windows is not None:
+            windows.append(segments[-1])
     body = _partition(step_time_s, segments, finish_rank=True)
-    whole = _partition(step_time_s, windows, finish_rank=True)
+    whole = body if windows is None else _partition(step_time_s, windows, finish_rank=True)
     exposed = whole['totals_s']['communication_only']
     waits = max(0., exposed - body['totals_s']['communication_only'])
     return dict(basis='finish_rank_intersection', **body, windows=dict(
@@ -206,7 +210,7 @@ def _finish_segments(events, activity):
     return sorted(segments, key=lambda s: s['start_s'])
 
 
-def _activity(case, segments=None):
+def _activity(case, segments=None, *, finish=None):
     step = case['step_time_s']
     if case['level'] == 'L0':
         # Only resource lower bounds exist, without operator ordering.
@@ -222,7 +226,7 @@ def _activity(case, segments=None):
         communication = case['comm_service_s']
         expected = fsum(case['overlap_s'].values())
         if case.get('mgraph', {}).get('mode') == 'global':
-            activity = finish_activity(case['mgraph']['finish_events'], step)
+            activity = finish if finish is not None else finish_activity(case['mgraph']['finish_events'], step)
         else:
             activity = dict(basis='schedule_intersection', **_partition(step, segments))
     checks = [(activity['compute_total_s'], compute), (activity['communication_total_s'], communication),
@@ -236,7 +240,7 @@ def _activity(case, segments=None):
     return activity
 
 
-def step_trace(case):
+def step_trace(case, *, _finish_activity=None):
     if case['status'] != 'feasible':
         return dict(available=False, reason=case.get('reason', 'step_unavailable'),
                     operators=[], segments=[])
@@ -245,7 +249,7 @@ def step_trace(case):
     limiting = max(RESOURCES, key=case['resource_bounds_s'].get) if bound else None
     global_schedule = case.get('mgraph', {}).get('mode') == 'global'
     if global_schedule:
-        activity = _activity(case)
+        activity = _activity(case, finish=_finish_activity)
         segments = _finish_segments(case['mgraph']['finish_events'], activity)
     else:
         segments = list(_bound_segments(case) if bound else _scheduled_segments(case))

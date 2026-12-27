@@ -10,7 +10,7 @@ from pydantic import Field, StrictBool, StrictInt, model_validator
 
 from .case_studies.weak_scaling.performance import overlap_budget
 from .config import Source, Spec
-from .mgraph import Label, Nonnegative, Operation, Rank, schedule
+from .mgraph import Label, Nonnegative, Operation, Rank, _compile_prediction, schedule
 
 
 class Adjustment(Spec):
@@ -282,6 +282,7 @@ class TrainingPlan:
                     leader = min(self.color(r) for r in _members(rank, *geometry))
                 self.leaders[rank, geometry] = leader
         self.witnesses = {}
+        self._predictions = {}
 
     def color(self, rank):
         return self.colors[rank] if self.colors is not None else 0
@@ -312,6 +313,20 @@ class TrainingPlan:
                                 edit.gap_us * 1e-6 if edit else 0.,
                                 edit.release_us * 1e-6 if edit and edit.release_us is not None else None,
                                 notify=self.notify[kind])
+
+    def _schedule(self, services, *, baseline=False):
+        # All levels share the program, rank edits and stream dependencies. The
+        # unedited comparison uses a separate single-rank graph, even with edits.
+        if baseline not in self._predictions:
+            prediction = _compile_prediction(self._operations(services, baseline=baseline))
+            self._predictions[baseline] = prediction
+            return prediction.run()
+        prediction = self._predictions[baseline]
+        durations = {node: services[node.rsplit('@', 1)[0]] for node in prediction.graph.nodes}
+        if not baseline:
+            for (rank, key), edit in self.edits.items():
+                durations[f'{key}@{rank}'] = services[key] * edit.service_scale
+        return prediction.run(durations)
 
     def _path(self, result, finish):
         rank = finish
@@ -361,7 +376,7 @@ class TrainingPlan:
         services = {c.key: (comm[c.family] if c.family in comm else
                             op[c.family] * weights[c.family].get(c.phase, 1.)) / self.counts[c.family]
                     for c in self.calls.values()}
-        result = schedule(self._operations(services))
+        result = self._schedule(services)
         finish = result.critical_path[-1]['rank']
         events = self._trace(result, finish)
         path = self._path(result, finish)
@@ -383,14 +398,14 @@ class TrainingPlan:
                                body_s=body, raw_comm_s=wait+body,
                                compute_s=fsum(e['service'] for e in rows if e['kind'] == 'compute')))
         info = _summary(result, 'global', finish_rank=finish, finish_events=events,
-                        finish_windows=activity['windows'], notify_s=self.notify,
+                        finish_windows=activity['windows'].copy(), notify_s=self.notify,
                         logical_nodes=len(self.calls)*self.cards, template_nodes=len(self.calls),
                         modeled_operator_s=op, modeled_collective_s=comm,
                         rank_states=states, critical_path=path,
                         edited_nodes=sum(self.weights[r] for r, _ in self.edits),
                         traces=[self._trace(result, r) for r in self.spec.trace_ranks if r != finish])
         if self.edits:
-            base = schedule(self._operations(services, baseline=True))
+            base = self._schedule(services, baseline=True)
             info['comparison'] = dict(baseline_step_s=base.step, delta_s=result.step-base.step,
                                       reduction_pct=100*(base.step-result.step)/base.step,
                                       edited_service_delta_s=fsum((edit.service_scale-1) * services[k]
@@ -399,7 +414,7 @@ class TrainingPlan:
                                       baseline_critical_comm_s=fsum(p['service'] for p in base.critical_path
                                                                    if p['kind'] == 'communication'))
         return _timing(result, {k: fsum(by_op[k]) for k in op}, {k: fsum(by_op[k]) for k in comm},
-                       overlap, info, idle_s=activity['totals_s']['idle'])
+                       overlap, info, idle_s=activity['totals_s']['idle'], _finish_activity=activity)
 
 
 def training_scheduler(study, name, cards, probes, plans):

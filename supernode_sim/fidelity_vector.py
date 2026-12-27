@@ -189,10 +189,15 @@ def ascend_epilogue(spec, *, level: int, elements: int, vector: AscendVector, ou
     active = min(groups, vector.aiv_per_core)
     share, remainder = divmod(groups, active)
     aivs = []
+    # For a fixed tile, equal partitions have the same local UB layout,
+    # instruction timing and conflicts. Keep a distinct record for each AIV.
+    partitions = {}
     remaining = elements
     for index in range(active):
         count = min(remaining, (share + (index < remainder)) * width)
-        aivs.append(dict(aiv=index, **_aiv(spec, vector, level, count, width, output_bytes)))
+        if count not in partitions:
+            partitions[count] = _aiv(spec, vector, level, count, width, output_bytes)
+        aivs.append(dict(aiv=index, **partitions[count]))
         remaining -= count
     fill = max(_cycles(elements * 4, vector.l0c_read_bytes_per_cycle),
                _cycles(aivs[0]['elements'] * 4, vector.l0c_to_ub_bytes_per_cycle))

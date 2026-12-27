@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field, replace
+from functools import lru_cache, partial
 from heapq import heappop, heappush
 from itertools import count
 from math import inf, isfinite, ulp
@@ -59,6 +60,14 @@ class _Port:
                     max_queue_s=self.max_wait, events=self.events)
 
 
+# Bound both the number and width of retained service configurations.
+_MAX_CACHED_FLOWS = 256
+
+
+def _solve_rates(capacities, items):
+    return max_min_rates({key: dict(demands) for key, demands in items}, capacities)
+
+
 class _Replay:
     def __init__(self, study, case, spec):
         self.spec, self.case = spec, case
@@ -95,6 +104,10 @@ class _Replay:
             if not task.deps:
                 self._alarm(task.ready_s, 'admit', i)
 
+        # Capacities are fixed for this window. Only rates repeat between packets,
+        # never the remaining work, arrival order or clock.
+        self._cached_rates = lru_cache(maxsize=32)(partial(_solve_rates, self.capacities))
+
     def _alarm(self, at, label, value):
         if not isfinite(at) or at < self.clock:
             raise ValueError('L4 replay time outside representable range')
@@ -111,8 +124,8 @@ class _Replay:
         self.begun[i] = self.clock
         task = self.tasks[i]
         if task.kind == 'compute':
-            self.active[i] = {('core', task.rank): task.duration_s,
-                              ('hbm', task.rank): task.hbm_bytes}
+            self.active[i] = ((('core', task.rank), task.duration_s),
+                              (('hbm', task.rank), task.hbm_bytes))
             self.remaining[i] = 1.
         elif task.kind == 'send':
             size = self.fabric.net.payload_bytes
@@ -163,7 +176,7 @@ class _Replay:
             work['hbm', task.rank] = work['tx', task.rank] = unit.payload
         if unit.hop == len(self.fabric.paths[unit.message]) - 1:
             work['hbm', task.dst] = work['rx', task.dst] = unit.payload
-        self.active[key] = work
+        self.active[key] = tuple(work.items())
         self.remaining[key] = 1.
         self.transfers[key] = unit
 
@@ -186,9 +199,15 @@ class _Replay:
         busy = self.clock - unit.start
         port.busy_s += busy
         port.max_wait = max(port.max_wait, wait)
-        self.ledger.update(events=1, packet_hops=unit.count, wire_byte_hops=unit.wire)
+        self.ledger['events'] += 1
+        self.ledger['packet_hops'] += unit.count
+        self.ledger['wire_byte_hops'] += unit.wire
         lane = self.sl_ledger[key, task.sl]
-        lane.update(events=1, packets=unit.count, wire_bytes=unit.wire, busy_s=busy, queue_sum_s=wait)
+        lane['events'] += 1
+        lane['packets'] += unit.count
+        lane['wire_bytes'] += unit.wire
+        lane['busy_s'] += busy
+        lane['queue_sum_s'] += wait
         lane['max_queue_s'] = max(lane['max_queue_s'], wait)
         delivery = self.clock + port.link.latency
         if len(self.hops) < self.spec.trace_limit:
@@ -210,15 +229,20 @@ class _Replay:
             self._enqueue(unit)
             return
         self._release(path[-1], unit)
-        self.ledger.update(payload_bytes=unit.payload, packets=unit.count)
+        self.ledger['payload_bytes'] += unit.payload
+        self.ledger['packets'] += unit.count
         self.outstanding[i] -= 1
         if not self.outstanding[i]:
             self.ledger['messages'] += 1
             self._complete(i)
 
     def _advance(self):
-        # Recompute fractional service on every arrival, dispatch and completion.
-        rates = max_min_rates(self.active, self.capacities)
+        # Keep both insertion orders for floating-point sums and simultaneous
+        # completions. Include endpoint work and actual tail sizes in the key.
+        if len(self.active) <= _MAX_CACHED_FLOWS:
+            rates = self._cached_rates(tuple(self.active.items()))
+        else:
+            rates = _solve_rates(self.capacities, self.active.items())
         if any(not isfinite(v) or v <= 0 for v in rates.values()):
             raise ValueError('L4 replay needs finite, positive service rates')
         times = {k: self.remaining[k] / v for k, v in rates.items()}

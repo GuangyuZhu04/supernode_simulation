@@ -132,12 +132,17 @@ def _finite_switch(spec, hops, packets, sources, rate, latency):
 
     while True:
         # A paused port cannot inject, but its in-flight packets still arrive.
-        sender = None
+        send_at = None
         if not paused:
-            sender = min(((max(now, next_send[i]), i) for i, q in enumerate(units)
-                          if q and not blocked[i]), default=None)
-        if sender and (not pending or sender[0] < pending[0][0]):
-            now, port = sender
+            # Ascending port order breaks ties. No candidate can precede now.
+            for i, q in enumerate(units):
+                if q and not blocked[i] and (send_at is None or next_send[i] < send_at):
+                    send_at, sender = next_send[i], i
+                    if send_at <= now:
+                        send_at = now
+                        break
+        if send_at is not None and (not pending or send_at < pending[0][0]):
+            now, port = send_at, sender
             size = units[port].popleft()
             # ECN changes the spacing of future injections, not the line rate.
             tx = round((size/rate)/tick)
@@ -184,20 +189,25 @@ def _credit_switch(spec, hops, packets, sources, rate, latency):
     stats.update(sampled_events=(hops+1)*n, sampled_flits=n, credit_returns=n)
     slots = min(spec.credit_flits, spec.buffer_bytes // flit)
     returned, releases = deque(), deque()
-    free = [0] * sources
+    # (ready time, source) preserves the lowest-port tie break. Discard
+    # drained sources instead of scanning every lane for each flit.
+    free = [(0, i) for i, count in enumerate(units) if count]
     tick = math.ulp(flit/rate)
     tx = round((flit/rate)/tick)
     prop = round((latency/hops)/tick)
     reverse = round(spec.credit_return_s/tick)
     egress = 0
     for _ in range(n):
-        ready, source = min((free[i], i) for i, count in enumerate(units) if count)
+        ready, source = free[0]
         units[source] -= 1
         # One slot is reserved from injection until its credit returns.
         if len(returned) == slots:
             ready = max(ready, returned.popleft())
-        free[source] = ready + tx
-        arrival = free[source] + prop
+        if units[source]:
+            heapq.heapreplace(free, (ready + tx, source))
+        else:
+            heapq.heappop(free)
+        arrival = ready + tx + prop
         while releases and releases[0] <= arrival:
             releases.popleft()
         start = max(arrival, egress)

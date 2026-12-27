@@ -107,3 +107,20 @@ def test_l4_controller_counts_only_misses_and_bounds_drain():
     assert slow['service_s'] > ref['service_s']
     noc = probe(4, noc_Bps=1e9)
     assert noc['service_s'] >= noc['l2_bytes'] / 1e9
+
+
+@pytest.mark.parametrize('level', [3, 4])
+@pytest.mark.parametrize('shape,sets,channels,dies', [
+    ((256, 512, 256), 16384, 16, 2),
+    ((192, 320, 160), 32, 12, 3),  # groups straddle die boundaries
+    ((128, 256, 64), 2, 16, 4),    # fewer lanes than dies
+    ((129, 255, 65), 13, 12, 3),   # unaligned tail, scalar fallback
+])
+def test_grouped_lru_and_bank_histories_match_per_line_replay(monkeypatch, level, shape, sets, channels, dies):
+    from supernode_sim import fidelity_compute
+
+    settings = dict(l2_sets=sets, l2_ways=2, hbm_channels=channels, dies=dies,
+                    active_cores=24, inter_die_Bps=2e12)
+    grouped = probe(level, *shape, **settings)
+    monkeypatch.setattr(fidelity_compute, '_line_group', lambda *args: 1)
+    assert grouped == probe(level, *shape, **settings)

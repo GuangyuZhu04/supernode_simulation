@@ -8,6 +8,10 @@ python -m supernode_sim training-fidelity examples/training_fidelity.yaml --leve
 
 省略 `--levels` 可执行全部支持的级别。查看 `report.md`、`cases.csv` 和 `result.json`。在结果的 `config` 中核对所有输入，在 `cases[].expansion` 中核对实际展开量。各级共用一份逻辑工作量与容量账本。
 
+比较同一清单的多个级别时，建议一次运行 `--levels L1 L2 L3 L4`。同次调用可以复用输入相同的网络探针。逐层模式还会在同一模型和卡数下复用静态依赖图，各级仍单独求解事件时刻、等待和关键路径。L4 多卡回放只在本次窗口内复用完全相同的活动流带宽分配。切换清单或再次调用时会重新计算。
+
+评估仿真器速度时，分别记录整批主机耗时与 `step_time_s` 所表示的预测训练步时。用 `python scripts/benchmark_training_fidelity.py --repeats 11` 检查单场景开销和输出摘要。该脚本逐点计时，跨级复用的收益需要对同一份清单计时整个 `run_training_fidelity` 调用。对比前后版本时保持级别、采样窗口、硬件假设和输出范围一致。
+
 ## 选择时序和服务模型
 
 L1–L4 都由 MGraph 调度，局部探针只改变服务时间。需要解释慢卡、跨层预取、通信等待或单点扰动时，先加 `--mgraph` 跑无扰动整图，再用 [MGraph 配置与对照](mgraph.md#逐层跨卡预测)。只求均衡布局的快速估计时省略开关。L0 保持资源下界，不生成执行图。

@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from collections import OrderedDict, defaultdict
 from heapq import heappop, heappush
-from math import ceil, isfinite, isqrt
+from math import ceil, gcd, isfinite, isqrt
 from typing import Annotated
 
 from pydantic import Field, StrictInt, model_validator
@@ -98,6 +98,22 @@ def _packed_lines(d, k, td, tk, line):
             + slices * _div(tail * tk, line) + _div(tail * final, line))
 
 
+def _line_group(spec, level, m, n, k, input_bytes):
+    """Adjacent lines can share one state if every panel touches them together.
+
+    Taking the GCD with the set count keeps each lane in a distinct LRU set
+    with an identical access history. At L4, also keep each group inside one
+    channel stripe, so bank and open-row histories agree across its lanes.
+    Include edge panels and the full pitches even for sub-tile matrices.
+    """
+    width = gcd(spec.l2_sets, spec.hbm_channels) if level == 4 else spec.l2_sets
+    for dim, tile in ((m, spec.tile_m), (n, spec.tile_n)):
+        for d in (tile, dim % tile):
+            for depth in (spec.tile_k, k % spec.tile_k):
+                width = gcd(width, _div(d * depth * input_bytes, spec.line_bytes))
+    return width
+
+
 def _memory(spec, level, m, n, k, rows, cols, slices, hbm_Bps, *, input_bytes=1, reuse=None):
     """Sample a two-dimensional block of adjacent output tiles, in K-major order."""
     tm, tn, tk = spec.tile_m, spec.tile_n, spec.tile_k
@@ -115,27 +131,34 @@ def _memory(spec, level, m, n, k, rows, cols, slices, hbm_Bps, *, input_bytes=1,
     if nr * nc * ns * (a_pitch + b_pitch) > 65536:
         raise ValueError('Typed GEMM sample exceeds 65536 cache accesses')
     b_base = rows * slices * a_pitch
+    width = _line_group(spec, level, m, n, k, input_bytes)
+    num_sets = spec.l2_sets // width
+    stripes = spec.hbm_channels // width
+    dies = spec.dies
 
     def panel(operand, base, size, requester):
         nonlocal row_hits, remote
-        for addr in range(base, base + _div(size, line)):
-            accesses[operand] += 1
-            bucket = sets[addr % spec.l2_sets]
+        count = _div(size, line)
+        accesses[operand] += count
+        for addr in range(base // width, (base + count) // width):
+            bucket = sets[addr % num_sets]
             if addr in bucket:
                 bucket.move_to_end(addr)
                 continue
-            misses[operand] += 1
+            misses[operand] += width
             if len(bucket) == spec.l2_ways:
                 bucket.popitem(last=False)
             bucket[addr] = None
             if level == 4:
                 # Stripe lines across channels, then contiguous columns within an open row.
-                pos, channel = divmod(addr, spec.hbm_channels)
-                remote += channel % spec.dies != requester
+                pos, channel = divmod(addr, stripes)
+                # The requesting die owns every dies-th line of the stripe.
+                first_local = (requester - channel * width) % dies
+                remote += width - _div(width - first_local, dies)
                 row, bank = divmod(pos // (spec.row_bytes // line), spec.banks_per_channel)
                 key = (channel, bank)
                 previous, busy = banks.get(key, (None, 0))
-                row_hits += previous == row
+                row_hits += width if previous == row else 0
                 busy += spec.column_interval_cycles + (0 if previous == row else spec.row_open_cycles)
                 banks[key] = row, busy
                 channels[channel] = channels.get(channel, 0) + 1
@@ -183,7 +206,7 @@ def _memory(spec, level, m, n, k, rows, cols, slices, hbm_Bps, *, input_bytes=1,
         controller = dict(row_hits=row_hits, row_opens=sum(misses) - row_hits,
                           remote_fills=remote, remote_fraction=remote/sum(misses),
                           bank_s=bank_s, channel_s=channel_s, inter_die_s=bridge_s,
-                          sampled_channels=len(channels), sampled_banks=len(banks),
+                          sampled_channels=len(channels) * width, sampled_banks=len(banks) * width,
                           effective_read_Bps=read_rate)
     return cache, controller
 
@@ -200,6 +223,8 @@ def _epilogue(spec, level, elements, output_bytes=1):
     inflight = []
     scalar = blocked = conflicts = 0
     registers = [0] * unroll
+    # The strided lane sequence repeats after visiting this many banks.
+    visited = spec.ub_banks // gcd(spec.ub_banks, spec.ub_stride_bytes // granule)
 
     def issue(pipe, ready, occupancy, latency):
         nonlocal scalar, blocked
@@ -221,11 +246,7 @@ def _epilogue(spec, level, elements, output_bytes=1):
         batch = range(min(unroll, groups - base))
         counts = [min(width // 4, elements - (base + i) * (width // 4)) for i in batch]
         for i in batch:
-            bank_load = {}
-            for lane in range(_div(4 * counts[i], granule)):
-                bank = lane * (spec.ub_stride_bytes // granule) % spec.ub_banks
-                bank_load[bank] = bank_load.get(bank, 0) + 1
-            cycles = _div(max(bank_load.values()), spec.ub_read_ports)
+            cycles = _div(4 * counts[i], granule * visited * spec.ub_read_ports)
             conflicts += cycles - 1
             registers[i] = issue('load', registers[i], cycles, cycles)
         for i in batch:

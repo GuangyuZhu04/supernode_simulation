@@ -1,10 +1,11 @@
 """Forward scheduling and aligned trace replay share the same timing rules."""
 
 from dataclasses import replace
+from pathlib import Path
 
 import pytest
 
-from supernode_sim.mgraph import Edit, Execution, Operation, Replay, schedule
+from supernode_sim.mgraph import Edit, Execution, Operation, Replay, _compile_prediction, schedule
 
 
 def test_forward_schedule_uses_the_last_arrival_and_each_participants_own_service():
@@ -60,6 +61,44 @@ def test_representative_rank_release_and_forward_reference_in_seconds():
     long = schedule([barrier, replace(work, service=6e-6)])
     assert long.step == 6e-6 + 1e-6
     assert long.events['sync']['blocker_id'] == 'work'
+
+
+def test_repricing_rechecks_service_and_keeps_previous_results_independent():
+    node = Operation('work', 0, 'core', 'Compute', 'compute', 1)
+    prediction = _compile_prediction([node])
+    previous = prediction.run()
+    for invalid in (True, -1, float('inf'), float('nan')):
+        with pytest.raises(ValueError, match='finite nonnegative'):
+            prediction.run({'work': invalid})
+    assert prediction.run({'work': 3}) == schedule([replace(node, service=3)])
+    assert previous == prediction.run() == schedule([node])
+
+
+def test_training_levels_reuse_graphs_but_match_independent_schedules(monkeypatch):
+    from supernode_sim import fidelity_mgraph
+    from supernode_sim.training_fidelity import load_fidelity_study, run_case, run_training_fidelity
+
+    profile = dict(trace_ranks=[0, 4, 5], compute_to_comm_cycles=16, comm_to_compute_cycles=64,
+                   adjustments=[dict(op='routed_experts', ranks=[4], phase='forward', chunk=3,
+                                     service_scale=2.5, gap_us=28),
+                                dict(op='dispatch', ranks=[5], phase='forward', chunk=1, release_us=120)])
+    manifest = Path(__file__).resolve().parents[1] / 'examples' / 'training_fidelity_operators.yaml'
+    study = load_fidelity_study(manifest, mgraph=profile)
+    levels = ['L3', 'L1', 'L4', 'L2']
+    reference = [run_case(study, 'example', 8, level) for level in levels]
+    compiled = []
+
+    def count_build(operations):
+        prediction = _compile_prediction(operations)
+        compiled.append(len(prediction.graph.nodes))
+        return prediction
+
+    monkeypatch.setattr(fidelity_mgraph, '_compile_prediction', count_build)
+    cases = run_training_fidelity(study, levels)['cases']
+    assert cases == reference
+    graph = cases[0]['mgraph']
+    assert compiled == [graph['materialized_nodes'], graph['template_nodes']]
+    assert graph['finish_windows'] is not cases[0]['operator_trace']['activity']['windows']
 
 
 def test_replay_new_root_stays_anchored_and_signal_release_replaces_gap():
