@@ -1,6 +1,6 @@
 # L0–L4 分级训练仿真
 
-[文档目录](../index.md) · [训练仿真实验](../training-experiments.md) · [项目首页](../../README.md)
+[文档目录](../README.md) · [训练仿真实验](../training/training-experiments.md) · [项目首页](../../README.md)
 
 ## 主要功能
 
@@ -18,7 +18,7 @@
 python -m supernode_sim training-fidelity examples/training_fidelity.yaml -o outputs/levels
 ```
 
-在 `outputs/levels/report.md` 比较各级结果，打开 `operator_trace.html` 查看计算和通信重叠的时间段。要定位某张卡引起的等待，可改用[逐层跨卡调度](../training-experiments.md#定位跨卡等待)。
+在 `outputs/levels/report.md` 比较各级结果，打开 `operator_trace.html` 查看计算和通信重叠的时间段。要定位某张卡引起的等待，可改用[逐层跨卡调度](../training/training-experiments.md#定位跨卡等待)。
 
 ## 案例展示
 

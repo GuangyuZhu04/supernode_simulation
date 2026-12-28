@@ -133,4 +133,4 @@ $py = '.\.venv\Scripts\python.exe'
 3. **回到共享资源。** 主机提交或排队看 `host.json`，卡内搬运看 `board.csv`，收发和共享上联看 `rank_legs.csv` 与 `ports/`。主卡的 `events.csv` 和 `timeline.json` 不能代表所有卡的链路占用。
 4. **把两种耗时分开。** `global_step_s` 表示模拟任务在所有参与卡上完成的时间。[性能基准](../../scripts/benchmark_training_dag.py)的 `median_s` 表示仿真器在本机花费的时间。比较实现速度之前，先确认事件、关键路径和端口统计都一致。
 
-原生路径详见[原生架构详解](../simulation-architecture.md)与[函数级流程图](../simulation-function-flows.md)。训练路径可依次查看[两种建模范围](02-training-fidelity.md)、[输入与复跑命令](03-implementation.md)、[控制变量实验](04-design-rationale.md)和 [TorchTitan 采集映射](05-torchtitan.md)。
+原生路径详见[原生架构详解](../architecture/simulation-architecture.md)与[函数级流程图](../architecture/simulation-function-flows.md)。训练路径可依次查看[两种建模范围](02-training-fidelity.md)、[输入与复跑命令](03-implementation.md)、[控制变量实验](04-design-rationale.md)和 [TorchTitan 采集映射](05-torchtitan.md)。

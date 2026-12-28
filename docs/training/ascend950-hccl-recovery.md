@@ -1,5 +1,7 @@
 # Ascend 950 通信域如何恢复，仿真如何计时
 
+[文档目录](../README.md) · [项目首页](../../README.md)
+
 **进程重启后，先恢复通信能力，再迁回模型状态。** 对固定逻辑 rank 的训练，关键问题是全局域句柄是否仍可用、新进程能否拿到匹配的通信快照，以及哪些邻居需要重新建链。通信快照保存拓扑、配置和传输上下文，模型权重、优化器状态和梯度桶输入仍由各自的恢复机制负责。
 
 ## 源码中的几条路径
@@ -29,9 +31,9 @@ HCCL 的[算子协商回调](https://gitcode.com/cann/hccl/blob/0550a18b358938f8
 
 ## 仿真差距和计时方法
 
-原来可指定固定 `rebuild_s`，或用[通用建组模型](../skills/supernode-modeling/references/control-plane.md)按组人数估算递归倍增和元数据交换。后者会给快速切分的子域计入额外交换，也可能漏算全局拓扑恢复、通道恢复和最后的等待。偏差方向取决于具体路径。
+原来可指定固定 `rebuild_s`，或用[通用建组模型](../../skills/supernode-modeling/references/control-plane.md)按组人数估算递归倍增和元数据交换。后者会给快速切分的子域计入额外交换，也可能漏算全局拓扑恢复、通道恢复和最后的等待。偏差方向取决于具体路径。
 
-新模型在 `policy.control_plane.communicator` 选择 `kind: hccl_950`，将相关动作的 `rebuild_s` 设为 0。未选择时原配置和计算方式保持不变。可直接打开[四卡配置](../examples/training_reliability_hccl950.yaml)或 Web 预设“预训练故障 · Ascend 950 HCCL 通信域重建”。
+新模型在 `policy.control_plane.communicator` 选择 `kind: hccl_950`，将相关动作的 `rebuild_s` 设为 0。未选择时原配置和计算方式保持不变。可直接打开[四卡配置](../../examples/training_reliability_hccl950.yaml)或 Web 预设“预训练故障 · Ascend 950 HCCL 通信域重建”。
 
 | 计时量 | 取值方法 |
 |---|---|
@@ -42,11 +44,11 @@ HCCL 的[算子协商回调](https://gitcode.com/cann/hccl/blob/0550a18b358938f8
 | 冷建路径 | `rank_table_load_s + W + S + T + wait_ready_s`。省略 `snapshot` 即选择该路径 |
 | 在途桶子域 | `subcomm_init_s + T + wait_ready_s`。仅按该桶的 DP 环计算，T 只计首次使用仍需准备的通道 |
 
-[通信组索引](../supernode_sim/control_groups.py)按有序成员去重。若训练图存在全员组，选其中一个代表全局域。否则隐含一个无额外传输的全局域。不同有序域分别计数，同域内反向发送、跨轮和跨层的相同邻接只算一次。局部恢复只取命中故障槽的组及与该槽相连的边。独立规模研究没有逐流图，按连续分组的环近似。两人环只有一个无向邻接对。
+[通信组索引](../../supernode_sim/control_groups.py)按有序成员去重。若训练图存在全员组，选其中一个代表全局域。否则隐含一个无额外传输的全局域。不同有序域分别计数，同域内反向发送、跨轮和跨层的相同邻接只算一次。局部恢复只取命中故障槽的组及与该槽相连的边。独立规模研究没有逐流图，按连续分组的环近似。两人环只有一个无向邻接对。
 
-[重建模型](../supernode_sim/hccl_recovery.py)把域内穿插的传输申请合并成单独的 T。各阶段取最忙进程并串行累加，隐含阶段间同步，可能高估不同进程能重叠的工作。邻接对是传输需求的代理，未逐层还原多路径、连接复用和 socket 报文。仅对已选择该模型的图建立邻接索引。
+[重建模型](../../supernode_sim/hccl_recovery.py)把域内穿插的传输申请合并成单独的 T。各阶段取最忙进程并串行累加，隐含阶段间同步，可能高估不同进程能重叠的工作。邻接对是传输需求的代理，未逐层还原多路径、连接复用和 socket 报文。仅对已选择该模型的图建立邻接索引。
 
-- 检测、告警、成员确认、维修与进程启动继续沿用[原控制流程](../supernode_sim/control_plane.py)。在此基础上用重建完成时刻约束 Host 读回、同代副本迁移、专家回归和桶输入恢复。健康侧专家补算仍可提前开始。
+- 检测、告警、成员确认、维修与进程启动继续沿用[原控制流程](../../supernode_sim/control_plane.py)。在此基础上用重建完成时刻约束 Host 读回、同代副本迁移、专家回归和桶输入恢复。健康侧专家补算仍可提前开始。
 - 换备后，仿真默认采用冷建。仅当本次换一张卡且已显式声明 `snapshot.verified_spare_mapping: true` 时按已验证的变更表估算。多卡同时换备保守走冷建，原因见 `hccl.fallback_reason`。预启动备卡全部接管时，已有的 `standby_rebuild_s` 覆盖整个计划。选备时计入这些成本差异，原地修复能更早完成时可保留备卡。以上为模拟器的策略选择。
 - 只模拟成功路径，假设已备好合法表、兼容上下文及相符的 step。未计入健康期通信快照的生成与保存，未执行 CRC、真实 Rank Table 校验、设备超时重试或新旧句柄切换。原有算子级模式仍限原地恢复，物理换备在按步模式评估。
 
@@ -56,7 +58,7 @@ HCCL 的[算子协商回调](https://gitcode.com/cann/hccl/blob/0550a18b358938f8
 python -m docs.examples.compare_hccl_recovery
 ```
 
-[对照脚本](examples/compare_hccl_recovery.py)固定四卡 DP 2 × TP 2、256 个有效 token 和 25、28 μs 两次故障，只替换建组模型。输出为 `outputs/hccl950/comparison.csv` 及三个方案各自的 `report.md`。以下均为合成时间，单位 μs。
+[对照脚本](../examples/compare_hccl_recovery.py)固定四卡 DP 2 × TP 2、256 个有效 token 和 25、28 μs 两次故障，只替换建组模型。输出为 `outputs/hccl950/comparison.csv` 及三个方案各自的 `report.md`。以下均为合成时间，单位 μs。
 
 | 方案 | 每次重建 | 首次故障的通信就绪时刻 | 首次状态加载完毕时刻 | 两次故障合计全停 | 工期 |
 |---|---:|---:|---:|---:|---:|
@@ -68,7 +70,7 @@ python -m docs.examples.compare_hccl_recovery
 
 ## 共享建链资源对大规模恢复的影响
 
-同一命令还会生成 `outputs/hccl950/scaling/input.json` 及 `training_reliability.csv`。复用[规模研究](../examples/training_reliability_control_scaling.yaml)的单卡退出轨迹和三套连续通信组（8、1,024、8,192 卡），每组按环估算。对照只有单卡并发限制的 `per_rank` 与一次恢复最多同时准备 128 个邻接对的 `shared`。下表仅列通信重建部分，单位 ms。
+同一命令还会生成 `outputs/hccl950/scaling/input.json` 及 `training_reliability.csv`。复用[规模研究](../../examples/training_reliability_control_scaling.yaml)的单卡退出轨迹和三套连续通信组（8、1,024、8,192 卡），每组按环估算。对照只有单卡并发限制的 `per_rank` 与一次恢复最多同时准备 128 个邻接对的 `shared`。下表仅列通信重建部分，单位 ms。
 
 | 在役卡 | 全组恢复的邻接对数 | 全组恢复，仅限单卡 | 全组恢复，加共享上限 | 单进程恢复，加共享上限 |
 |---:|---:|---:|---:|---:|

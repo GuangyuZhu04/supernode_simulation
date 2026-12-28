@@ -1,6 +1,6 @@
 # 交互式仿真示意
 
-[文档目录](../index.md) · [项目首页](../../README.md)
+[文档目录](../README.md) · [项目首页](../../README.md)
 
 ## 主要功能
 
@@ -14,7 +14,7 @@
 
 ## 使用方法
 
-下载仓库后，用浏览器打开本地 HTML 文件。页面内嵌脚本和仿真数据，无需启动服务。GitHub 文件页只显示源码。历史动画标注的函数位置对应当时的代码版本，当前实现可查[整体架构图](../simulation-architecture.md)和[函数流程图](../simulation-function-flows.md)。
+下载仓库后，用浏览器打开本地 HTML 文件。页面内嵌脚本和仿真数据，无需启动服务。GitHub 文件页只显示源码。历史动画标注的函数位置对应当时的代码版本，当前实现可查[整体架构图](../architecture/simulation-architecture.md)和[函数流程图](../architecture/simulation-function-flows.md)。
 
 ## 案例展示
 

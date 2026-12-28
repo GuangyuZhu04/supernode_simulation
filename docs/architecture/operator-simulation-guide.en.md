@@ -1,5 +1,7 @@
 # Operator-Level Simulation: Architecture, Workflow, and Reference Cases
 
+[Documentation](../README.md) · [Project home](../../README.md)
+
 This is the English counterpart of the operator-level explanation in the [Chinese architecture document](simulation-architecture.md) and [Chinese workflow document](simulation-function-flows.md). It includes the same six diagrams, input contracts, timing formulas, three reproducible cases, and verified numerical results. Section and figure numbers follow those source documents so that the two versions can be compared.
 
 Implementation baseline: the current repository. Updated: **2026-11-03**. Numerical values reuse the verified runs from that date. All three cases use **synthetic evidence**; they validate modeling and integration behavior, not predictive accuracy against real hardware.
@@ -12,7 +14,7 @@ In the diagrams, names ending in `()` refer to actual functions or methods. Othe
 
 The `supernode-modeling` skill, CLI/Python API, and local Web workbench use the same `supernode_sim` numerical engine. Model structure, workload, parallel layout, and SU/SO topology are compiled into resource events. Operator expansion and kernel calibration are part of that shared compilation path.
 
-Diagram source: [00-architecture.en.mmd](diagrams/00-architecture.en.mmd).
+Diagram source: [00-architecture.en.mmd](../diagrams/00-architecture.en.mmd).
 
 ```mermaid
 flowchart TB
@@ -69,7 +71,7 @@ This is a responsibility and data-flow view. Each entry point uses the branches 
 
 The core design is to **represent each operator invocation as an event with shape, work, dependencies, and resource requirements, then use a common execution engine to determine its completion time**. The Python engine does not execute real GEMMs or model weights. It executes a timing model of work and resources. Cycle information from external NPUSim reports can be imported as calibration evidence; system-level scheduling remains the responsibility of this project.
 
-Diagram source: [00a-operator-architecture.en.mmd](diagrams/00a-operator-architecture.en.mmd). Arrows represent data delivery and processing relationships. The streaming path skips megakernel fusion and uses the same expansion, calibration, and execution logic per chunk.
+Diagram source: [00a-operator-architecture.en.mmd](../diagrams/00a-operator-architecture.en.mmd). Arrows represent data delivery and processing relationships. The streaming path skips megakernel fusion and uses the same expansion, calibration, and execution logic per chunk.
 
 ```mermaid
 flowchart TB
@@ -197,17 +199,17 @@ Review results in this order:
 3. `simulation` and reports: conserved work, timely workspace release, capacity feasibility, and the reason for critical-path changes.
 4. Held-out observations under matching conditions: compare step time, TTFT, TPOT, and coverage separately. Finer traces, wider coverage, or synthetic consistency alone do not establish lower prediction error on hardware.
 
-The following workflow section provides complete training, inference, and NPUSim cases, including files, commands, results, and checks. All are synthetic. External-method mappings are documented in [reference-simulators.md](../skills/supernode-modeling/references/reference-simulators.md); pinned NPUSim sources are listed in [npu-simulator.md](../skills/supernode-modeling/references/npu-simulator.md).
+The following workflow section provides complete training, inference, and NPUSim cases, including files, commands, results, and checks. All are synthetic. External-method mappings are documented in [reference-simulators.md](../../skills/supernode-modeling/references/reference-simulators.md); pinned NPUSim sources are listed in [npu-simulator.md](../../skills/supernode-modeling/references/npu-simulator.md).
 
 ## 16. Suboperator expansion, fusion, and kernel calibration
 
-Source: [`apply_kernel_traces()`](../supernode_sim/operator_trace.py), [`kernel_workload.py`](../supernode_sim/kernel_workload.py), [`apply_megakernel()`](../supernode_sim/megakernel.py), and [`apply_kernel_profiles()`](../supernode_sim/calibration.py).
+Source: [`apply_kernel_traces()`](../../supernode_sim/operator_trace.py), [`kernel_workload.py`](../../supernode_sim/kernel_workload.py), [`apply_megakernel()`](../../supernode_sim/megakernel.py), and [`apply_kernel_profiles()`](../../supernode_sim/calibration.py).
 
 ### 16.1 From component events to system latency
 
 Here, operator execution means discrete-event simulation of declared work. The graph builder first emits components; a trace then expands supported components using an explicitly supplied decomposition. Profiles provide solo service times for some of the resulting events. Actual matrix multiplication is not performed. Dependencies, resources, and memory admission determine the modeled order and overlap of compute and communication. Resource formulas are given in [Section 5.7](#57-from-an-operator-to-time-traffic-and-memory-peaks).
 
-Diagram source: [16-operator-and-kernel-calibration.en.mmd](diagrams/16-operator-and-kernel-calibration.en.mmd).
+Diagram source: [16-operator-and-kernel-calibration.en.mmd](../diagrams/16-operator-and-kernel-calibration.en.mmd).
 
 ```mermaid
 flowchart TD
@@ -236,15 +238,15 @@ Trace matching first checks exact parent work, structure, and workload; expansio
 
 Added startup and memory accesses may increase latency. A trace alone is not timing calibration, and parent profiles do not propagate automatically. Kernel `duration_s` excludes `startup_s`; an explicit profile startup replaces the event's complete startup value. Ambiguous matches or service times below physical lower bounds raise errors. When guarded entries exist for the same work but the environment differs, a legacy profile cannot bypass the guard.
 
-Full-graph and streaming execution share expansion and calibration code; streaming does not support megakernel fusion. `operator_trace` coverage counts parent component events, while `kernel_calibration` coverage counts actual kernel events. These counts are not additive. Phase, M/N/K, workload_shape, and version guards must reflect their sources. Synthetic examples validate the interfaces. See [operator-traces.md](../skills/supernode-modeling/references/operator-traces.md) for the full input specification.
+Full-graph and streaming execution share expansion and calibration code; streaming does not support megakernel fusion. `operator_trace` coverage counts parent component events, while `kernel_calibration` coverage counts actual kernel events. These counts are not additive. Phase, M/N/K, workload_shape, and version guards must reflect their sources. Synthetic examples validate the interfaces. See [operator-traces.md](../../skills/supernode-modeling/references/operator-traces.md) for the full input specification.
 
 ### 16.2 Case A: decomposing Dense backward into six GEMMs
 
-This case explains how a parent component is replaced, why its successors remain correct, and how the added costs of refinement are accounted for. The input is [synthetic-training.yaml](../examples/features/synthetic-training.yaml), the decomposition is [operator-trace.synthetic.json](../skills/supernode-modeling/assets/operator-trace.synthetic.json), and the binding helper is [build_operator_trace.py](../skills/supernode-modeling/scripts/build_operator_trace.py).
+This case explains how a parent component is replaced, why its successors remain correct, and how the added costs of refinement are accounted for. The input is [synthetic-training.yaml](../../examples/features/synthetic-training.yaml), the decomposition is [operator-trace.synthetic.json](../../skills/supernode-modeling/assets/operator-trace.synthetic.json), and the binding helper is [build_operator_trace.py](../../skills/supernode-modeling/scripts/build_operator_trace.py).
 
 The scenario has one device, one layer, batch=1, sequence length 8, hidden dimension 16, Dense intermediate dimension 32, and BF16 precision. Activation checkpointing and CPU Adam offload remain enabled. The operator list decomposes only the Dense backward GEMM budget; it adds no nonlinear backward computation and does not represent a complete real autograd trace. All work values below are explicitly synthetic model inputs.
 
-Diagram source: [16a-training-dense-trace.en.mmd](diagrams/16a-training-dense-trace.en.mmd). The upper part describes offline binding and graph construction. The lower part shows runtime `Event.deps`. Dashed arrows indicate explanatory or generation relationships.
+Diagram source: [16a-training-dense-trace.en.mmd](../diagrams/16a-training-dense-trace.en.mmd). The upper part describes offline binding and graph construction. The lower part shows runtime `Event.deps`. Dashed arrows indicate explanatory or generation relationships.
 
 ```mermaid
 flowchart TB
@@ -302,9 +304,9 @@ In the **2026-11-03** run, only one backward parent event expanded into six subo
 
 ### 16.3 Case B: binding prefill and decode to their actual workloads
 
-The same [evaluate_operator_traces.py](../skills/supernode-modeling/scripts/evaluate_operator_traces.py) converts the baseline to fixed-batch inference on one device: batch=1, input length 8, output length 3, with checkpointing and optimizer offload disabled. Dense in each round expands into `up → gate → down`. Surrounding Attention, KV access/conversion, and token-completion dependencies remain intact.
+The same [evaluate_operator_traces.py](../../skills/supernode-modeling/scripts/evaluate_operator_traces.py) converts the baseline to fixed-batch inference on one device: batch=1, input length 8, output length 3, with checkpointing and optimizer offload disabled. Dense in each round expands into `up → gate → down`. Surrounding Attention, KV access/conversion, and token-completion dependencies remain intact.
 
-Diagram source: [16b-inference-operator-trace.en.mmd](diagrams/16b-inference-operator-trace.en.mmd). The upper solid arrows show inference rounds; dashed arrows show separate selector construction for each round. Full-graph and streaming execution are independent comparison runs.
+Diagram source: [16b-inference-operator-trace.en.mmd](../diagrams/16b-inference-operator-trace.en.mmd). The upper solid arrows show inference rounds; dashed arrows show separate selector construction for each round. Full-graph and streaming execution are independent comparison runs.
 
 ```mermaid
 flowchart TB
@@ -354,9 +356,9 @@ For this supported configuration, `run_streaming()` and full-graph execution dif
 
 ### 16.4 Case C: binding an NPUSim CA window to one suboperator
 
-This case imports one synthetic service window for `dense.down.dgrad` in the already expanded six-GEMM training chain. Inputs are in [examples/npu_sim/](../examples/npu_sim/), parsing and binding logic is in [npu_sim.py](../supernode_sim/npu_sim.py), and the command entry point is [build_npu_sim_calibration.py](../skills/supernode-modeling/scripts/build_npu_sim_calibration.py). The fixture requires no CANN installation. Collection instructions and pinned source references for actual external reports are in [npu-simulator.md](../skills/supernode-modeling/references/npu-simulator.md).
+This case imports one synthetic service window for `dense.down.dgrad` in the already expanded six-GEMM training chain. Inputs are in [examples/npu_sim/](../../examples/npu_sim/), parsing and binding logic is in [npu_sim.py](../../supernode_sim/npu_sim.py), and the command entry point is [build_npu_sim_calibration.py](../../skills/supernode-modeling/scripts/build_npu_sim_calibration.py). The fixture requires no CANN installation. Collection instructions and pinned source references for actual external reports are in [npu-simulator.md](../../skills/supernode-modeling/references/npu-simulator.md).
 
-Diagram source: [16c-npusim-calibration.en.mmd](diagrams/16c-npusim-calibration.en.mmd). The offline stage reads an existing report and generates a profile. Runtime consumes that profile; it does not rerun NPUSim for each simulation round.
+Diagram source: [16c-npusim-calibration.en.mmd](../diagrams/16c-npusim-calibration.en.mmd). The offline stage reads an existing report and generates a profile. Runtime consumes that profile; it does not rerun NPUSim for each simulation round.
 
 ```mermaid
 flowchart TB
@@ -414,10 +416,10 @@ The following mappings connect external methods to the runnable cases. Detailed 
 
 | Reference | What it helps explain here | Scope |
 |---|---|---|
-| [ASTRA-sim](../skills/supernode-modeling/references/reference-simulators.md) | Event dependencies, resource admission, and separate service-time modeling in Fig. 16 | This project uses its own Graph; there is no automatic Chakra import. |
-| [SimAI / AICB](../skills/supernode-modeling/references/reference-simulators.md) | Phases, microbatches, and training compute/communication work in Case A | The six GEMMs are a synthetic description, not a framework autograd trace. There is no automatic AICB workload conversion. |
-| [Vidur](../skills/supernode-modeling/references/reference-simulators.md) | Token/sequence features and prefill/decode distinctions in Case B | This project uses exact matching; it has no kernel regression predictor or continuous batching. |
-| [CANN NPUSim](../skills/supernode-modeling/references/npu-simulator.md) | Implementation identity, a single-launch CA window, and internal pipeline diagnostics in Case C | External simulation evidence is imported. It is not hardware measurement and does not replace system-wide communication simulation. |
+| [ASTRA-sim](../../skills/supernode-modeling/references/reference-simulators.md) | Event dependencies, resource admission, and separate service-time modeling in Fig. 16 | This project uses its own Graph; there is no automatic Chakra import. |
+| [SimAI / AICB](../../skills/supernode-modeling/references/reference-simulators.md) | Phases, microbatches, and training compute/communication work in Case A | The six GEMMs are a synthetic description, not a framework autograd trace. There is no automatic AICB workload conversion. |
+| [Vidur](../../skills/supernode-modeling/references/reference-simulators.md) | Token/sequence features and prefill/decode distinctions in Case B | This project uses exact matching; it has no kernel regression predictor or continuous batching. |
+| [CANN NPUSim](../../skills/supernode-modeling/references/npu-simulator.md) | Implementation identity, a single-launch CA window, and internal pipeline diagnostics in Case C | External simulation evidence is imported. It is not hardware measurement and does not replace system-wide communication simulation. |
 
 ## Validation scope
 

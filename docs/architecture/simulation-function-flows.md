@@ -1,12 +1,14 @@
 # 函数级仿真流程图
 
-配套说明：[超节点仿真架构](simulation-architecture.md)。依据仓库中的 [supernode-modeling skill](../skills/supernode-modeling/SKILL.md) 与当前源码整理，更新日期 2026-11-03。以下 18 张主流程图与图 16 的 3 张案例图覆盖 CLI/Web、训练/推理、请求级服务、拓扑通信、子算子与校准、完整图/流式执行、指标账本、搜索及恢复。
+[文档目录](../README.md) · [项目首页](../../README.md)
+
+配套说明：[超节点仿真架构](simulation-architecture.md)。依据仓库中的 [supernode-modeling skill](../../skills/supernode-modeling/SKILL.md) 与当前源码整理，更新日期 2026-11-03。以下 18 张主流程图与图 16 的 3 张案例图覆盖 CLI/Web、训练/推理、请求级服务、拓扑通信、子算子与校准、完整图/流式执行、指标账本、搜索及恢复。
 
 阅读约定：带 `()` 的节点标注源码中的真实函数/方法；标注“内部”的节点表示函数体内逻辑块，不是新函数。实线箭头表示调用顺序或控制流。完整图路径中的循环在 Python 中编译事件图，运行依赖由 `Event.deps` 表达；图 13 的 streaming 在结构屏障处交替构图与数值执行，均不执行真实模型算子。源码链接定位文件，函数/方法名用于检索，以免代码迭代使行号链接失效。
 
-新增图 15–18 分别展开 FCFS 服务调度、子算子/kernel 校准、collective 响应曲线和时延/训练账本。图 7、10、12–14 同步逐流 ECMP、I/O 共享、多进程候选、流式投机与 Web 双输入快照。特性组合见 [features.md](../skills/supernode-modeling/references/features.md)。
+新增图 15–18 分别展开 FCFS 服务调度、子算子/kernel 校准、collective 响应曲线和时延/训练账本。图 7、10、12–14 同步逐流 ECMP、I/O 共享、多进程候选、流式投机与 Web 双输入快照。特性组合见 [features.md](../../skills/supernode-modeling/references/features.md)。
 
-Mermaid 代码块可在支持 Mermaid 的 Markdown 预览器中显示；每张图另存为 [`diagrams/`](diagrams/) 下的 `.mmd` 源文件。总体分层图位于架构文档，并提供 [`00-architecture.mmd`](diagrams/00-architecture.mmd)。
+Mermaid 代码块可在支持 Mermaid 的 Markdown 预览器中显示；每张图另存为 [`diagrams/`](../diagrams/) 下的 `.mmd` 源文件。总体分层图位于架构文档，并提供 [`00-architecture.mmd`](../diagrams/00-architecture.mmd)。
 
 快速导航：图 1–6 为入口与模型构图，图 7–9 为通信/执行/导出，图 10–14 为搜索/恢复/流式/Web，图 15–18 为服务/子算子/通信校准/指标账本。
 
@@ -14,7 +16,7 @@ Mermaid 代码块可在支持 Mermaid 的 Markdown 预览器中显示；每张�
 
 ## 1. CLI 与单次仿真主链
 
-源码：[`cli.main()`](../supernode_sim/cli.py)、[`cli._main()`](../supernode_sim/cli.py)、[`load_config()`](../supernode_sim/config.py)、[`analysis.run()`](../supernode_sim/analysis.py)、[`compile_graph()`](../supernode_sim/analysis.py)。独立图：[01-entry-and-run.mmd](diagrams/01-entry-and-run.mmd)。
+源码：[`cli.main()`](../../supernode_sim/cli.py)、[`cli._main()`](../../supernode_sim/cli.py)、[`load_config()`](../../supernode_sim/config.py)、[`analysis.run()`](../../supernode_sim/analysis.py)、[`compile_graph()`](../../supernode_sim/analysis.py)。独立图：[01-entry-and-run.mmd](../diagrams/01-entry-and-run.mmd)。
 
 ```mermaid
 flowchart TD
@@ -67,7 +69,7 @@ flowchart TD
 
 ## 2. 参数预算版训练构图
 
-源码：[`pipeline_schedule()`](../supernode_sim/training.py)、[`_TrainingBuilder.build()`](../supernode_sim/training.py)、[`.phase()`](../supernode_sim/training.py)、[`.optimizer()`](../supernode_sim/training.py)。独立图：[02-training-budget.mmd](diagrams/02-training-budget.mmd)。
+源码：[`pipeline_schedule()`](../../supernode_sim/training.py)、[`_TrainingBuilder.build()`](../../supernode_sim/training.py)、[`.phase()`](../../supernode_sim/training.py)、[`.optimizer()`](../../supernode_sim/training.py)。独立图：[02-training-budget.mmd](../diagrams/02-training-budget.mmd)。
 
 ```mermaid
 flowchart TD
@@ -105,7 +107,7 @@ flowchart TD
 
 ## 3. 结构化训练构图
 
-源码：[`build_structured()`](../supernode_sim/structured.py)、[`Builder.training_graph()`](../supernode_sim/structured.py)、[`.gather()`](../supernode_sim/structured.py)、[`.recompute_layer()`](../supernode_sim/structured.py)。独立图：[03-training-structured.mmd](diagrams/03-training-structured.mmd)。
+源码：[`build_structured()`](../../supernode_sim/structured.py)、[`Builder.training_graph()`](../../supernode_sim/structured.py)、[`.gather()`](../../supernode_sim/structured.py)、[`.recompute_layer()`](../../supernode_sim/structured.py)。独立图：[03-training-structured.mmd](../diagrams/03-training-structured.mmd)。
 
 ```mermaid
 flowchart TD
@@ -146,7 +148,7 @@ flowchart TD
 
 ## 4. 训练优化器与 offload
 
-源码：[`_TrainingBuilder.optimizer()`](../supernode_sim/training.py)、[`Builder.optimizer()`](../supernode_sim/structured.py)、[`optimizer_states()`](../supernode_sim/components.py)。独立图：[04-optimizer-offload.mmd](diagrams/04-optimizer-offload.mmd)。
+源码：[`_TrainingBuilder.optimizer()`](../../supernode_sim/training.py)、[`Builder.optimizer()`](../../supernode_sim/structured.py)、[`optimizer_states()`](../../supernode_sim/components.py)。独立图：[04-optimizer-offload.mmd](../diagrams/04-optimizer-offload.mmd)。
 
 ```mermaid
 flowchart TD
@@ -172,7 +174,7 @@ flowchart TD
 
 ## 5. 结构化推理：prefill / decode、SP 与状态生命周期
 
-源码：[`Builder.inference()`](../supernode_sim/structured.py)、[`.kernel()`](../supernode_sim/structured.py)、[`attention_state()`](../supernode_sim/components.py)、[`attnres_state()`](../supernode_sim/components.py)。独立图：[05-inference-structured.mmd](diagrams/05-inference-structured.mmd)。
+源码：[`Builder.inference()`](../../supernode_sim/structured.py)、[`.kernel()`](../../supernode_sim/structured.py)、[`attention_state()`](../../supernode_sim/components.py)、[`attnres_state()`](../../supernode_sim/components.py)。独立图：[05-inference-structured.mmd](../diagrams/05-inference-structured.mmd)。
 
 ```mermaid
 flowchart TD
@@ -213,7 +215,7 @@ KDA recurrent/conv state 不随上下文线性增长；MLA cache 可用 compress
 
 ## 6. 参数预算版推理
 
-源码：[`build_inference()`](../supernode_sim/inference.py)、[`kv_layout_bytes()`](../supernode_sim/inference.py)。独立图：[06-inference-budget.mmd](diagrams/06-inference-budget.mmd)。
+源码：[`build_inference()`](../../supernode_sim/inference.py)、[`kv_layout_bytes()`](../../supernode_sim/inference.py)。独立图：[06-inference-budget.mmd](../diagrams/06-inference-budget.mmd)。
 
 ```mermaid
 flowchart TD
@@ -246,7 +248,7 @@ flowchart TD
 
 ## 7. Collective 与拓扑路由展开
 
-源码：[`Builder.collective()`](../supernode_sim/structured.py)、[`Topology.collective()`](../supernode_sim/topology.py)、[`.transfer()`](../supernode_sim/topology.py)、[`.path()`](../supernode_sim/topology.py)。独立图：[07-collective-topology.mmd](diagrams/07-collective-topology.mmd)。
+源码：[`Builder.collective()`](../../supernode_sim/structured.py)、[`Topology.collective()`](../../supernode_sim/topology.py)、[`.transfer()`](../../supernode_sim/topology.py)、[`.path()`](../../supernode_sim/topology.py)。独立图：[07-collective-topology.mmd](../diagrams/07-collective-topology.mmd)。
 
 ```mermaid
 flowchart TD
@@ -288,7 +290,7 @@ flowchart TD
 
 ## 8. 离散事件执行器与 max-min 资源共享
 
-源码：[`engine.simulate()`](../supernode_sim/engine.py)、[`max_min_rates()`](../supernode_sim/engine.py)。独立图：[08-event-engine.mmd](diagrams/08-event-engine.mmd)。
+源码：[`engine.simulate()`](../../supernode_sim/engine.py)、[`max_min_rates()`](../../supernode_sim/engine.py)。独立图：[08-event-engine.mmd](../diagrams/08-event-engine.mmd)。
 
 ```mermaid
 flowchart TD
@@ -324,7 +326,7 @@ flowchart TD
 
 ## 9. 内存归因与报告导出
 
-源码：[`build_memory_breakdown()`](../supernode_sim/memory_breakdown.py)、[`write_report()`](../supernode_sim/report.py)、[`_prepare_export()`](../supernode_sim/report.py)、`_write_event_artifacts()`、`_write_result_json()`。独立图：[09-memory-and-report.mmd](diagrams/09-memory-and-report.mmd)。
+源码：[`build_memory_breakdown()`](../../supernode_sim/memory_breakdown.py)、[`write_report()`](../../supernode_sim/report.py)、[`_prepare_export()`](../../supernode_sim/report.py)、`_write_event_artifacts()`、`_write_result_json()`。独立图：[09-memory-and-report.mmd](../diagrams/09-memory-and-report.mmd)。
 
 ```mermaid
 flowchart TD
@@ -367,7 +369,7 @@ flowchart TD
 
 ## 10. 参数扫描与最小 SU 搜索
 
-源码：[`sweep()`](../supernode_sim/search.py)、[`size_su()`](../supernode_sim/search.py)。独立图：[10-sweep-and-su-search.mmd](diagrams/10-sweep-and-su-search.mmd)。
+源码：[`sweep()`](../../supernode_sim/search.py)、[`size_su()`](../../supernode_sim/search.py)。独立图：[10-sweep-and-su-search.mmd](../diagrams/10-sweep-and-su-search.mmd)。
 
 ```mermaid
 flowchart TD
@@ -404,7 +406,7 @@ flowchart TD
 
 ## 11. 大型参考实验检查点与恢复
 
-源码：[`scripts/run_reference_experiment.py`](../scripts/run_reference_experiment.py)、[`fingerprint()`](../scripts/run_reference_experiment.py)、[`load_checkpoint()`](../scripts/run_reference_experiment.py)。独立图：[11-reference-checkpoint.mmd](diagrams/11-reference-checkpoint.mmd)。
+源码：[`scripts/run_reference_experiment.py`](../../scripts/run_reference_experiment.py)、[`fingerprint()`](../../scripts/run_reference_experiment.py)、[`load_checkpoint()`](../../scripts/run_reference_experiment.py)。独立图：[11-reference-checkpoint.mmd](../diagrams/11-reference-checkpoint.mmd)。
 
 ```mermaid
 flowchart TD
@@ -432,7 +434,7 @@ flowchart TD
 
 ## 12. Feedback：固定模型与硬件的联合推理搜索
 
-源码：[`feedback.py`](../supernode_sim/feedback.py)（`FeedbackSpec`、`feedback()`、`_layouts()`、`_candidate_config()`、`_decode_metrics()`、`_rank()`、`_frontier()`）。独立图：[12-feedback-search.mmd](diagrams/12-feedback-search.mmd)。
+源码：[`feedback.py`](../../supernode_sim/feedback.py)（`FeedbackSpec`、`feedback()`、`_layouts()`、`_candidate_config()`、`_decode_metrics()`、`_rank()`、`_frontier()`）。独立图：[12-feedback-search.mmd](../diagrams/12-feedback-search.mmd)。
 
 ```mermaid
 flowchart TD
@@ -473,7 +475,7 @@ flowchart TD
 
 ## 13. Streaming：结构屏障分块、精确准入与缓存
 
-源码：[`streaming.py`](../supernode_sim/streaming.py)（`run_streaming()` 及其闭包）、[`cache.py`](../supernode_sim/cache.py)（`BoundedCache`、`_size_bytes()`）、[`engine.py`](../supernode_sim/engine.py)（`simulate()`）。独立图：[13-streaming-execution.mmd](diagrams/13-streaming-execution.mmd)。
+源码：[`streaming.py`](../../supernode_sim/streaming.py)（`run_streaming()` 及其闭包）、[`cache.py`](../../supernode_sim/cache.py)（`BoundedCache`、`_size_bytes()`）、[`engine.py`](../../supernode_sim/engine.py)（`simulate()`）。独立图：[13-streaming-execution.mmd](../diagrams/13-streaming-execution.mmd)。
 
 ```mermaid
 flowchart TD
@@ -528,7 +530,7 @@ chunk 失败会保留已观察 duration/work/peak、该 chunk 摘要和诊断并
 
 ## 14. Skill 前端入口、Web 作业与隔离 worker
 
-源码：[`launch_frontend.py`](../skills/supernode-modeling/scripts/launch_frontend.py)（`launch()`）、[`web.py`](../supernode_sim/web.py)（`create_server()`、`WebHandler._route()`、`validate_config()`、`JobManager`）、[`web_worker.py`](../supernode_sim/web_worker.py)（`main()`、`compact_result()`）。独立图：[14-web-worker.mmd](diagrams/14-web-worker.mmd)。
+源码：[`launch_frontend.py`](../../skills/supernode-modeling/scripts/launch_frontend.py)（`launch()`）、[`web.py`](../../supernode_sim/web.py)（`create_server()`、`WebHandler._route()`、`validate_config()`、`JobManager`）、[`web_worker.py`](../../supernode_sim/web_worker.py)（`main()`、`compact_result()`）。独立图：[14-web-worker.mmd](../diagrams/14-web-worker.mmd)。
 
 ```mermaid
 flowchart TD
@@ -568,7 +570,7 @@ HTTP 层检查 Host 与修改请求来源，JSON 请求体上限 2 MiB，输入�
 
 ## 15. 请求级服务：FCFS 成批与隔离实例
 
-源码：[`simulate_serving()`](../supernode_sim/serving.py)、`_execute_batch()`、`_validated_execution()`、[`write_serving_report()`](../supernode_sim/serving_report.py)、`token_trace()`。独立图：[15-serving-scheduler.mmd](diagrams/15-serving-scheduler.mmd)。
+源码：[`simulate_serving()`](../../supernode_sim/serving.py)、`_execute_batch()`、`_validated_execution()`、[`write_serving_report()`](../../supernode_sim/serving_report.py)、`token_trace()`。独立图：[15-serving-scheduler.mmd](../diagrams/15-serving-scheduler.mmd)。
 
 ```mermaid
 flowchart TD
@@ -600,11 +602,11 @@ flowchart TD
 
 调度和指标使用相对 clock_origin_s 的时钟，绝对时间仅供展示。client TTFT = admission wait + scheduler overhead + 模型 TTFT；server TTFT 包含 overhead。单 token 的 TPOT 为 null。等待分位数包含失败请求，其他延迟分位数仅包含成功且指标可定义的请求；请求平均 TPOT 的 P99 不等于 pooled token ITL 的 P99。吞吐窗口从最早 arrival 至最后批次结束，包含空闲、等待、overhead 与失败尝试，分子只计成功请求/tokens。
 
-该模型是 FCFS 非抢占固定成批：实例整批结束后再接纳下一批，没有 continuous batching、token budget、动态 KV 抢占、异构 PD 队列或投机请求调度。有限样本 P99 仅对声明输入与策略成立。输出保留双 resolved 配置、requests.csv 和模拟 token trace；全失败且零时长时 token trace 为 null，不伪造窗口。完整契约见 [serving.md](../skills/supernode-modeling/references/serving.md)。
+该模型是 FCFS 非抢占固定成批：实例整批结束后再接纳下一批，没有 continuous batching、token budget、动态 KV 抢占、异构 PD 队列或投机请求调度。有限样本 P99 仅对声明输入与策略成立。输出保留双 resolved 配置、requests.csv 和模拟 token trace；全失败且零时长时 token trace 为 null，不伪造窗口。完整契约见 [serving.md](../../skills/supernode-modeling/references/serving.md)。
 
 ## 16. 子算子展开、融合与 kernel 校准
 
-源码：[`apply_kernel_traces()`](../supernode_sim/operator_trace.py)、[`kernel_workload.py`](../supernode_sim/kernel_workload.py)、[`apply_megakernel()`](../supernode_sim/megakernel.py)、[`apply_kernel_profiles()`](../supernode_sim/calibration.py)。独立图：[16-operator-and-kernel-calibration.mmd](diagrams/16-operator-and-kernel-calibration.mmd)。
+源码：[`apply_kernel_traces()`](../../supernode_sim/operator_trace.py)、[`kernel_workload.py`](../../supernode_sim/kernel_workload.py)、[`apply_megakernel()`](../../supernode_sim/megakernel.py)、[`apply_kernel_profiles()`](../../supernode_sim/calibration.py)。独立图：[16-operator-and-kernel-calibration.mmd](../diagrams/16-operator-and-kernel-calibration.mmd)。
 
 ### 16.1 从组件事件到系统时延
 
@@ -637,15 +639,15 @@ flowchart TD
 
 子算子新增启动/访存可能增加耗时；trace 不代表已校准，父组件 profile 不自动下传。kernel duration_s 不包含 startup_s，后者显式给出时替换完整事件启动值；模糊匹配或快于物理下界会报错。存在同工作量的 guarded 条目但环境不符时，不通过 legacy profile 绕过约束。
 
-完整图和 streaming 共享展开/校准器，streaming 不支持 megakernel。operator_trace 覆盖率以父组件事件计，kernel_calibration 以实际 kernel 事件计，两者不能相加。阶段、M/N/K、workload_shape 和版本条件应按真实来源填写，synthetic 示例只验证接口。详见 [operator-traces.md](../skills/supernode-modeling/references/operator-traces.md)。
+完整图和 streaming 共享展开/校准器，streaming 不支持 megakernel。operator_trace 覆盖率以父组件事件计，kernel_calibration 以实际 kernel 事件计，两者不能相加。阶段、M/N/K、workload_shape 和版本条件应按真实来源填写，synthetic 示例只验证接口。详见 [operator-traces.md](../../skills/supernode-modeling/references/operator-traces.md)。
 
 ### 16.2 案例 A：训练 Dense 反向拆为六个 GEMM
 
-这个案例解释“一个父组件怎样被替换、后继为什么仍然正确、细化增加的成本怎样入账”。输入来自 [synthetic-training.yaml](../examples/features/synthetic-training.yaml)，拆分列表来自 [operator-trace.synthetic.json](../skills/supernode-modeling/assets/operator-trace.synthetic.json)，绑定工具为 [build_operator_trace.py](../skills/supernode-modeling/scripts/build_operator_trace.py)。
+这个案例解释“一个父组件怎样被替换、后继为什么仍然正确、细化增加的成本怎样入账”。输入来自 [synthetic-training.yaml](../../examples/features/synthetic-training.yaml)，拆分列表来自 [operator-trace.synthetic.json](../../skills/supernode-modeling/assets/operator-trace.synthetic.json)，绑定工具为 [build_operator_trace.py](../../skills/supernode-modeling/scripts/build_operator_trace.py)。
 
 场景为单卡、单层、batch=1、序列长度 8、hidden=16、Dense intermediate=32、BF16；activation checkpointing 与 CPU Adam offload 保持开启。该列表仅拆分 Dense backward 的 GEMM 预算，非线性反向没有新增计算，不能当作完整真实 autograd。以下工作量都是明确的 synthetic 模型输入。
 
-独立图：[16a-training-dense-trace.mmd](diagrams/16a-training-dense-trace.mmd)。上半部分为离线绑定与构图，下半部分为运行时 `Event.deps`；虚线表示描述或生成关系。
+独立图：[16a-training-dense-trace.mmd](../diagrams/16a-training-dense-trace.mmd)。上半部分为离线绑定与构图，下半部分为运行时 `Event.deps`；虚线表示描述或生成关系。
 
 ```mermaid
 flowchart TB
@@ -703,9 +705,9 @@ python -m supernode_sim simulate outputs/operator-traces/training.operators.conf
 
 ### 16.3 案例 B：prefill/decode 按真实负载分别绑定
 
-同一 [evaluate_operator_traces.py](../skills/supernode-modeling/scripts/evaluate_operator_traces.py) 将基线转换为单卡固定推理 batch=1、输入长度 8、输出长度 3，并关闭 checkpoint / optimizer offload。每轮 Dense 展开为 `up → gate → down`，前后仍是原来的 Attention、KV 访问/转换及 token 完成依赖。
+同一 [evaluate_operator_traces.py](../../skills/supernode-modeling/scripts/evaluate_operator_traces.py) 将基线转换为单卡固定推理 batch=1、输入长度 8、输出长度 3，并关闭 checkpoint / optimizer offload。每轮 Dense 展开为 `up → gate → down`，前后仍是原来的 Attention、KV 访问/转换及 token 完成依赖。
 
-独立图：[16b-inference-operator-trace.mmd](diagrams/16b-inference-operator-trace.mmd)。顶部实线表示推理轮次，虚线表示各轮分别生成选择器；完整图与 streaming 是两个独立运行的比较分支。
+独立图：[16b-inference-operator-trace.mmd](../diagrams/16b-inference-operator-trace.mmd)。顶部实线表示推理轮次，虚线表示各轮分别生成选择器；完整图与 streaming 是两个独立运行的比较分支。
 
 ```mermaid
 flowchart TB
@@ -753,9 +755,9 @@ python -m supernode_sim simulate outputs/operator-traces/inference.operators.con
 
 ### 16.4 案例 C：将 NPUSim CA 窗口绑定到一个子算子
 
-本例在已展开的六 GEMM 训练链中，仅为 `dense.down.dgrad` 导入一个 synthetic 服务窗口。输入位于 [examples/npu_sim/](../examples/npu_sim/)，解析和绑定逻辑位于 [npu_sim.py](../supernode_sim/npu_sim.py)，命令入口为 [build_npu_sim_calibration.py](../skills/supernode-modeling/scripts/build_npu_sim_calibration.py)。fixture 无需安装 CANN；真实外部报告的采集方法及固定参考源码见 [npu-simulator.md](../skills/supernode-modeling/references/npu-simulator.md)。
+本例在已展开的六 GEMM 训练链中，仅为 `dense.down.dgrad` 导入一个 synthetic 服务窗口。输入位于 [examples/npu_sim/](../../examples/npu_sim/)，解析和绑定逻辑位于 [npu_sim.py](../../supernode_sim/npu_sim.py)，命令入口为 [build_npu_sim_calibration.py](../../skills/supernode-modeling/scripts/build_npu_sim_calibration.py)。fixture 无需安装 CANN；真实外部报告的采集方法及固定参考源码见 [npu-simulator.md](../../skills/supernode-modeling/references/npu-simulator.md)。
 
-独立图：[16c-npusim-calibration.mmd](diagrams/16c-npusim-calibration.mmd)。离线部分读取既有报告并生成 profile，在线部分消费它，不会在每轮仿真中重新运行 NPUSim。
+独立图：[16c-npusim-calibration.mmd](../diagrams/16c-npusim-calibration.mmd)。离线部分读取既有报告并生成 profile，在线部分消费它，不会在每轮仿真中重新运行 NPUSim。
 
 ```mermaid
 flowchart TB
@@ -813,14 +815,14 @@ python skills/supernode-modeling/scripts/evaluate_npu_sim.py --output outputs/np
 
 | 参考 | 在本系统中解释什么 | 使用边界 |
 |---|---|---|
-| [ASTRA-sim](../skills/supernode-modeling/references/reference-simulators.md#astra-sim把依赖资源和服务时间分开) | 图 16 的事件依赖、资源准入、服务时间分层 | 使用本项目 Graph；没有 Chakra 自动导入 |
-| [SimAI / AICB](../skills/supernode-modeling/references/reference-simulators.md#simai--aicb训练流程和通信工作量) | 案例 A 的阶段、微批、训练计算与通信工作量 | 六 GEMM 是合成描述，非框架 autograd trace；没有 AICB workload 自动转换 |
-| [Vidur](../skills/supernode-modeling/references/reference-simulators.md#vidur按算子输入性质选择校准维度) | 案例 B 的 token、sequence、prefill/decode 特征区分 | 本项目做精确匹配；没有 kernel 回归预测或 continuous batching |
-| [CANN NPUSim](../skills/supernode-modeling/references/npu-simulator.md#固定来源) | 案例 C 的实现身份、CA 单 launch 窗口与内部流水诊断 | 外部仿真结果导入，不等于硬件测量，也不代替整网通信仿真 |
+| [ASTRA-sim](../../skills/supernode-modeling/references/reference-simulators.md#astra-sim把依赖资源和服务时间分开) | 图 16 的事件依赖、资源准入、服务时间分层 | 使用本项目 Graph；没有 Chakra 自动导入 |
+| [SimAI / AICB](../../skills/supernode-modeling/references/reference-simulators.md#simai--aicb训练流程和通信工作量) | 案例 A 的阶段、微批、训练计算与通信工作量 | 六 GEMM 是合成描述，非框架 autograd trace；没有 AICB workload 自动转换 |
+| [Vidur](../../skills/supernode-modeling/references/reference-simulators.md#vidur按算子输入性质选择校准维度) | 案例 B 的 token、sequence、prefill/decode 特征区分 | 本项目做精确匹配；没有 kernel 回归预测或 continuous batching |
+| [CANN NPUSim](../../skills/supernode-modeling/references/npu-simulator.md#固定来源) | 案例 C 的实现身份、CA 单 launch 窗口与内部流水诊断 | 外部仿真结果导入，不等于硬件测量，也不代替整网通信仿真 |
 
 ## 17. Collective 服务时间与多环境响应曲线
 
-源码：[`Topology.select_collective_timing_scope()`](../supernode_sim/topology.py)、`.complete_collective_profile()`、[`collective_calibration.py`](../supernode_sim/collective_calibration.py)、[`build_runtime_calibration.py`](../skills/supernode-modeling/scripts/build_runtime_calibration.py)。独立图：[17-collective-calibration.mmd](diagrams/17-collective-calibration.mmd)。
+源码：[`Topology.select_collective_timing_scope()`](../../supernode_sim/topology.py)、`.complete_collective_profile()`、[`collective_calibration.py`](../../supernode_sim/collective_calibration.py)、[`build_runtime_calibration.py`](../../skills/supernode-modeling/scripts/build_runtime_calibration.py)。独立图：[17-collective-calibration.mmd](../diagrams/17-collective-calibration.mmd)。
 
 ```mermaid
 flowchart TD
@@ -850,11 +852,11 @@ flowchart TD
 
 MoE 先选择可用 activation_collective 全调用边界，覆盖 pack→网络→unpack；否则尝试 transport，只约束网络且保留 pack/unpack。所选边界内 exact profile 优先于响应曲线；一次 collective 只加一层计时，避免双重收费。guarded 签名锁定硬件、物理 ranks、路由、peer 矩阵/比例及 shape/format，旧无签名 profile 标为 unguarded。
 
-服务时间 timer 与真实物理传输并行约束，后继等待两者都完成，不能把慢物理路径裁短。报告分别列出 exact_profile、exact_model、interpolated、out_of_range、unmatched 与 physical_limited。来源计时的 device_only/whole_call 与引擎 dependency-ready→完成边界要分别核对；覆盖率和 synthetic 检查不能代替目标环境留出实测。详见 [多环境适配](../skills/supernode-modeling/references/ascend-runtime-adaptation.md) 与 [硬件拓扑拟合](../skills/supernode-modeling/references/hardware-topology-fitting.md)。
+服务时间 timer 与真实物理传输并行约束，后继等待两者都完成，不能把慢物理路径裁短。报告分别列出 exact_profile、exact_model、interpolated、out_of_range、unmatched 与 physical_limited。来源计时的 device_only/whole_call 与引擎 dependency-ready→完成边界要分别核对；覆盖率和 synthetic 检查不能代替目标环境留出实测。详见 [多环境适配](../../skills/supernode-modeling/references/ascend-runtime-adaptation.md) 与 [硬件拓扑拟合](../../skills/supernode-modeling/references/hardware-topology-fitting.md)。
 
 ## 18. 请求关键路径时延与训练 FLOPs 账本
 
-源码：[`execution_metrics()`](../supernode_sim/analysis.py)、[`build_latency_breakdown()`](../supernode_sim/latency_breakdown.py)、`_WindowAttributor.window()`、[`training_accounting()`](../supernode_sim/training_accounting.py)、[`write_latency_csv()`](../supernode_sim/report.py)。独立图：[18-metrics-and-accounting.mmd](diagrams/18-metrics-and-accounting.mmd)。
+源码：[`execution_metrics()`](../../supernode_sim/analysis.py)、[`build_latency_breakdown()`](../../supernode_sim/latency_breakdown.py)、`_WindowAttributor.window()`、[`training_accounting()`](../../supernode_sim/training_accounting.py)、[`write_latency_csv()`](../../supernode_sim/report.py)。独立图：[18-metrics-and-accounting.mmd](../diagrams/18-metrics-and-accounting.mmd)。
 
 ```mermaid
 flowchart TD
@@ -883,7 +885,7 @@ TTFT 和 TPOT 各自选择决定聚合最大值的请求，可能不是同一请
 
 流式运行在释放 chunk 前保存窗口归因，之后复用摘要；仅有 token marker 无法重建算子服务和等待。estimate、执行失败、训练的推理指标、独立 decode 的 TTFT、单 token 的 TPOT 都不能补零。普通及搜索结果通过 latency_breakdown.csv 保留逐候选标识；服务层 arrival 排队和 overhead 另见图 15。
 
-训练按实际 compute FLOP 资源计量，利用保留的原组件或融合成员元数据区分模型 F+B、recompute、optimizer 与辅助工作，CPU 单列。model_mfu 只含模型 F+B；executed_compute_utilization 含所有 NPU 计算工作，均按 dtype 裸峰值、总 NPU 数和完整耗时归一。phase 与 role 是不同视图，模型/重算字段是子集，不能再次累加；timer 资源不计 FLOPs。这些工作比不是实测 busy fraction 或未经对齐的论文 MFU。详见 [时延拆解](../skills/supernode-modeling/references/latency-breakdown.md) 与 [训练账本来源](../skills/supernode-modeling/references/zhanlu-training.md)。
+训练按实际 compute FLOP 资源计量，利用保留的原组件或融合成员元数据区分模型 F+B、recompute、optimizer 与辅助工作，CPU 单列。model_mfu 只含模型 F+B；executed_compute_utilization 含所有 NPU 计算工作，均按 dtype 裸峰值、总 NPU 数和完整耗时归一。phase 与 role 是不同视图，模型/重算字段是子集，不能再次累加；timer 资源不计 FLOPs。这些工作比不是实测 busy fraction 或未经对齐的论文 MFU。详见 [时延拆解](../../skills/supernode-modeling/references/latency-breakdown.md) 与 [训练账本来源](../../skills/supernode-modeling/references/zhanlu-training.md)。
 
 ## 核对范围
 

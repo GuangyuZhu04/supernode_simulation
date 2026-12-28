@@ -1,6 +1,6 @@
 # L0–L4 分级训练仿真实现方案
 
-[五级总览](README.md) · [特性对照与联合配置](features.md) · [整体架构](../simulation-architecture.md) · [联合调度与真机验证](#联合调度与真机验证)
+[五级总览](README.md) · [特性对照与联合配置](features.md) · [整体架构](../architecture/simulation-architecture.md) · [联合调度与真机验证](#联合调度与真机验证)
 
 ## 各级模型与输出字段
 
@@ -84,7 +84,7 @@ flowchart TD
 
 当前模型假设 TP=PP=1、梯度累积为 1、整层重算、FP8 权重、BF16 激活和梯度、FP32 Adam，路由均衡。每个场景最多评估 3 个代表矩阵和 7 类通信 × 2 个域。`expansion` 记录实际采样量，`projected_packets` 和 `projected_wire_bytes` 是代表卡整步推算量。默认压缩模式在固定预算下无需展开所有卡、层和报文，仿真程序在主机上的耗时见[独立基准](../examples/training-fidelity/benchmark.md)。
 
-要追踪逐卡调度或不规则拓扑，可用原生 `simulate` 运行代表性小图，参见[函数级流程](../simulation-function-flows.md)。要纳入数据集分桶、故障和恢复，参见[弱扩展研究](../../skills/supernode-modeling/references/training-weak-study.md)。
+要追踪逐卡调度或不规则拓扑，可用原生 `simulate` 运行代表性小图，参见[函数级流程](../architecture/simulation-function-flows.md)。要纳入数据集分桶、故障和恢复，参见[弱扩展研究](../../skills/supernode-modeling/references/training-weak-study.md)。
 
 ## 联合调度与真机验证
 

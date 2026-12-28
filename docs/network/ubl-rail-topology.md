@@ -1,6 +1,6 @@
 # UBL 集群的多轨 SO 拓扑
 
-[文档目录](index.md) · [配置与方案搜索](modeling.md) · [项目首页](../README.md)
+[文档目录](../README.md) · [配置与方案搜索](../guides/modeling.md) · [项目首页](../../README.md)
 
 ## 集群规模与可达性
 

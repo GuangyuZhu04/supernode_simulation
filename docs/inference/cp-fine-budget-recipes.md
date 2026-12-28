@@ -1,5 +1,7 @@
 # CP 细粒度：共享投影与路由专家预算配方
 
+[文档目录](../README.md) · [项目首页](../../README.md)
+
 实现位于 `scripts/cp_fine_trace_specs.py`。模块只生成配方；图变换、严格元数据守卫、原生 `apply_kernel_traces`、中间缓冲生命周期和额外 FP32 事件由 CP fine adapter 处理。原 coarse CP 图和核心引擎保持不变。
 
 ## 参数与适用范围

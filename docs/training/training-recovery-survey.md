@@ -1,10 +1,12 @@
 # 训练故障恢复仿真能细到哪个算子？
 
+[文档目录](../README.md) · [项目首页](../../README.md)
+
 调研截止 2026-12-14 · 对照仓库版本 `97a47fb` · 以分布式预训练为主，另列推理侧对照
 
 当前版本支持的故障、恢复条件和命令见[预训练故障与故障恢复使用指南](training-fault-recovery.md)。本文保留调研时的版本及原型实验，便于追溯设计依据。
 
-> **实现更新**　现已提供原生预训练 `operator_recovery` 模式。它按事件计算硬故障作废量、Host 保存和加载、整步重放及短时降速，并可[按已确认分块在备路续传](../skills/supernode-modeling/references/training-reliability.md#集合通信分块重传与改道)，保留原有按步模式。下文的代码调研和独立原型用于解释演进依据。正式用法见[算子级故障恢复](../skills/supernode-modeling/references/training-reliability.md#算子级故障恢复)与[四卡配置](../examples/training_reliability_operators.yaml)。
+> **实现更新**　现已提供原生预训练 `operator_recovery` 模式。它按事件计算硬故障作废量、Host 保存和加载、整步重放及短时降速，并可[按已确认分块在备路续传](../../skills/supernode-modeling/references/training-reliability.md#集合通信分块重传与改道)，保留原有按步模式。下文的代码调研和独立原型用于解释演进依据。正式用法见[算子级故障恢复](../../skills/supernode-modeling/references/training-reliability.md#算子级故障恢复)与[四卡配置](../../examples/training_reliability_operators.yaml)。
 
 **可以分段做到。** 对慢链路和集合通信改道，已有工具能输出算子依赖、逐流字节和时延。对掉卡后的状态恢复和重算，已有工作能推演分片迁移、微批调度或梯度桶回退。此次核查未找到一个可直接运行的通用开源实现，能在同一条训练故障轨迹上同时给出在途工作损失、状态恢复路径、重算 FLOP 与 HBM 字节，以及下一次有效更新的提交时刻。
 
@@ -14,7 +16,7 @@
 |---|---|---|
 | 十万卡训练多久完成，哪种恢复策略损失小？ | 本仓库 `training-reliability` 复用同一故障轨迹，比较净吞吐、工期和损失卡时 | 代表步时和阶段时长决定结果 |
 | 某个端口降速 2 μs，是否拖慢正在跑的 AllReduce？ | `operator_recovery` 与 `bandwidth_schedules` 均可区分通信启动和传输阶段 | 默认故障日历在步内按完成比例推进 |
-| 故障后哪些分块要改道，哪张网卡会更忙？ | MCCL 的 SimAI 扩展可对照两套通信调度，R2CC 提供真实端口计数 | 本仓库的 `link` 默认保持原路，显式拓扑可指定备路，见[四卡对照](examples/compare_link_recovery.py) |
+| 故障后哪些分块要改道，哪张网卡会更忙？ | MCCL 的 SimAI 扩展可对照两套通信调度，R2CC 提供真实端口计数 | 本仓库的 `link` 默认保持原路，显式拓扑可指定备路，见[四卡对照](../examples/compare_link_recovery.py) |
 | 丢一张卡究竟多读写多少数据、多重算哪些算子？ | 正式模式和下文原型分别计量中断前的作废工作、快照读回和整步重放 | 原型只支持安全截点。正式模式支持步中截断，仍需一致快照，暂不支持选择性重放 |
 
 ## 原有按步仿真方式
@@ -36,16 +38,16 @@ flowchart LR
 
 | 入口 | 步时与故障的衔接 | 代码与样例 |
 |---|---|---|
-| 原生 `simulate` | 在 `workload.training.pretrain.reliability` 配置。先调度训练图，再把平均步时、每步有效 token、恢复域传给可靠性试验。目标为 `dataset_tokens × epochs` | [入口](../supernode_sim/analysis.py#L405-L421) · [放置与步时](../supernode_sim/training_reliability.py#L145-L243) · [四卡配置](../examples/training_reliability_atlas950.yaml) |
-| 独立 `training-reliability` | 输入每种集群的 `step_time_s`、完整副本大小和每副本产出，对比策略和敏感性。缺少训练图，配置校验拒绝 `compute`、`link` 降速 | [校验](../supernode_sim/training_reliability.py#L19-L58) · [运行](../supernode_sim/training_reliability.py#L246-L258) · [规模研究](../examples/training_reliability_scaling.yaml) |
-| `training-weak-study` | 各布局提供健康和网络降级步时，复用同一试验器。按保留 token 折算有效训练时间占比（TTR），再乘健康 MFU 得 Effective MFU | [弱扩展恢复计算](../supernode_sim/case_studies/weak_scaling/recovery.py#L53-L118) |
+| 原生 `simulate` | 在 `workload.training.pretrain.reliability` 配置。先调度训练图，再把平均步时、每步有效 token、恢复域传给可靠性试验。目标为 `dataset_tokens × epochs` | [入口](../../supernode_sim/analysis.py#L405-L421) · [放置与步时](../../supernode_sim/training_reliability.py#L145-L243) · [四卡配置](../../examples/training_reliability_atlas950.yaml) |
+| 独立 `training-reliability` | 输入每种集群的 `step_time_s`、完整副本大小和每副本产出，对比策略和敏感性。缺少训练图，配置校验拒绝 `compute`、`link` 降速 | [校验](../../supernode_sim/training_reliability.py#L19-L58) · [运行](../../supernode_sim/training_reliability.py#L246-L258) · [规模研究](../../examples/training_reliability_scaling.yaml) |
+| `training-weak-study` | 各布局提供健康和网络降级步时，复用同一试验器。按保留 token 折算有效训练时间占比（TTR），再乘健康 MFU 得 Effective MFU | [弱扩展恢复计算](../../supernode_sim/case_studies/weak_scaling/recovery.py#L53-L118) |
 
-1. **生成故障。** [故障日历](../supernode_sim/reliability.py#L54-L94)合并显式 `trace` 和按物理单元独立采样的泊松事件。卡、主机、超节点（SU）、作业分别用 `card/host/su/job`，算力和带宽资源用 `compute/link`。停机时物理日历继续。设备故障率分母含备卡。原生配置在参训卡外加备卡，独立研究从装机预算中扣备卡。
+1. **生成故障。** [故障日历](../../supernode_sim/reliability.py#L54-L94)合并显式 `trace` 和按物理单元独立采样的泊松事件。卡、主机、超节点（SU）、作业分别用 `card/host/su/job`，算力和带宽资源用 `compute/link`。停机时物理日历继续。设备故障率分母含备卡。原生配置在参训卡外加备卡，独立研究从装机预算中扣备卡。
 2. **确定影响范围。** 原生路径先按 `rank_order` 映射物理位置，把共享稠密或专家 FSDP 分片的外层 DP 成员合并为恢复域。单卡损坏、失去一份完整训练状态、整个 DP 组不能提交，是三个不同的范围。
-3. **降速仍可训练。** 原生路径按受影响资源的最低剩余比例缩容，保留原图、算法和路由，缓存各故障组合的平均步时。若原来已完成优化步的比例为 `p`，[剩余时间](../supernode_sim/reliability.py#L171-L202)按 `(1 − p) × 新步时` 推进。没有记录此刻哪个分块已到达。
-4. **硬故障中止或隔离。** [恢复控制](../supernode_sim/reliability.py#L287-L510)跟踪设备修复、同 SU 备卡、不可用域和训练屏障。[进度管理](../supernode_sim/reliability.py#L150-L202)只在优化步结束提交。同步检查点写完才替换可恢复版本，写到一半中断不能使用新版本。
+3. **降速仍可训练。** 原生路径按受影响资源的最低剩余比例缩容，保留原图、算法和路由，缓存各故障组合的平均步时。若原来已完成优化步的比例为 `p`，[剩余时间](../../supernode_sim/reliability.py#L171-L202)按 `(1 − p) × 新步时` 推进。没有记录此刻哪个分块已到达。
+4. **硬故障中止或隔离。** [恢复控制](../../supernode_sim/reliability.py#L287-L510)跟踪设备修复、同 SU 备卡、不可用域和训练屏障。[进度管理](../../supernode_sim/reliability.py#L150-L202)只在优化步结束提交。同步检查点写完才替换可恢复版本，写到一半中断不能使用新版本。
 
-**算子粒度也取决于配置。** 提供 `model.architecture` 才能按组件与形状建图，否则沿用较粗的层级预算。[本地计算算子细化](../supernode_sim/operator_trace.py#L192-L218)可在匹配 `hardware.kernel_traces` 后继续拆分。本文示例的 GQA 是一个建模组件，不能据其时长推断内部每个设备 kernel 的执行时间。
+**算子粒度也取决于配置。** 提供 `model.architecture` 才能按组件与形状建图，否则沿用较粗的层级预算。[本地计算算子细化](../../supernode_sim/operator_trace.py#L192-L218)可在匹配 `hardware.kernel_traces` 后继续拆分。本文示例的 GQA 是一个建模组件，不能据其时长推断内部每个设备 kernel 的执行时间。
 
 ### 恢复策略怎样计时
 
@@ -56,9 +58,9 @@ flowchart LR
 | `replica_isolation` | 未提交步作废。可等全员、重分微批保持 batch，或减小 batch。全部恢复域都受损时全局回退 | `wait_for_all` 等待，`fixed_reshuffle` 按最忙域轮数加时，`shrink` 减每步 token。当前不重建缩容后的算子图 |
 | `tiered` | 按根因选 `step_retry`、`process_restart`、`global_maintenance`、`trusted_rollback` | 逐事件记录检测、控制等待、切换、回退、启动、建链、Host 加载。建链等来自配置秒数，单次就绪后另跑训练步 |
 
-- **整步或局部读回。** `step_retry` 可保留驻留状态，重跑完整优化步。进程可原地重启、热替换或切换预启动热备。需读 Host 时，若幸存者已比最后完成的快照多提交了若干步，则全组读同一代。对等长分片 `S = 权重字节 + 其他状态字节`，并发读写 `n` 份时，[时延](../supernode_sim/config.py#L880-L899)为 `max(S / 单卡有效带宽, nS / 共享有效带宽)`，未设共享限额时只取第一项。保存用 D2H，加载用 H2D。分级事件的 `host_restore_bytes` 是逻辑读量，无法据此区分本机、跨机或逐跳流量。
-- **缩容。** 原有 `D` 个等大域、每域 `m` 轮，剩 `d` 个健康域。固定批量时最忙域执行 `ceil(Dm/d)` 轮，增加 `健康步时 × 可重分比例 × (ceil(Dm/d)/m − 1) + 重分开销`。缩小批量时每步贡献变为原来的 `d/D`。修复的域在步边界加入。[公式实现](../supernode_sim/reliability.py#L518-L533) · [12 域算例](../examples/training_reliability_hsdp_batch.yaml)
-- **静默数据损坏（SDC）。** 从首次污染到告警仍可训练和保存。隔离后回到首次污染前最近可信代，重叠污染的回滚只计一次。观察期结束尚未告警时单列待回滚 token。若作业事故摧毁最后一份 Host 快照，可标为不可恢复。[实现](../supernode_sim/reliability.py#L397-L466) · [配置](../examples/training_reliability_sdc.yaml)
+- **整步或局部读回。** `step_retry` 可保留驻留状态，重跑完整优化步。进程可原地重启、热替换或切换预启动热备。需读 Host 时，若幸存者已比最后完成的快照多提交了若干步，则全组读同一代。对等长分片 `S = 权重字节 + 其他状态字节`，并发读写 `n` 份时，[时延](../../supernode_sim/config.py#L880-L899)为 `max(S / 单卡有效带宽, nS / 共享有效带宽)`，未设共享限额时只取第一项。保存用 D2H，加载用 H2D。分级事件的 `host_restore_bytes` 是逻辑读量，无法据此区分本机、跨机或逐跳流量。
+- **缩容。** 原有 `D` 个等大域、每域 `m` 轮，剩 `d` 个健康域。固定批量时最忙域执行 `ceil(Dm/d)` 轮，增加 `健康步时 × 可重分比例 × (ceil(Dm/d)/m − 1) + 重分开销`。缩小批量时每步贡献变为原来的 `d/D`。修复的域在步边界加入。[公式实现](../../supernode_sim/reliability.py#L518-L533) · [12 域算例](../../examples/training_reliability_hsdp_batch.yaml)
+- **静默数据损坏（SDC）。** 从首次污染到告警仍可训练和保存。隔离后回到首次污染前最近可信代，重叠污染的回滚只计一次。观察期结束尚未告警时单列待回滚 token。若作业事故摧毁最后一份 Host 快照，可标为不可恢复。[实现](../../supernode_sim/reliability.py#L397-L466) · [配置](../../examples/training_reliability_sdc.yaml)
 
 ### 哪些时间可以直接读
 
@@ -71,16 +73,16 @@ flowchart LR
 | `full_capacity_at_s` | 影响训练的资源与恢复条件就绪 |
 | `full_throughput_at_s` | 首个满编健康步的开始时刻，可能早于该步提交 |
 
-整场全停取 `global_stall_s`，重叠停顿按墙钟并集计。`rollback_tokens` 是已提交后回退的量，`discarded_partial_token_equivalent` 只是未完成步的进度折算，二者都不能直接换算成 FLOP 或链路字节。工期分位对未完工试验保留其排序位置，可能为 `null`。恢复分位只统计已观测值，同时查看 `pending_at_end`。[时间与进度](../supernode_sim/reliability.py#L548-L713) · [分位汇总](../supernode_sim/training_reliability.py#L61-L141)
+整场全停取 `global_stall_s`，重叠停顿按墙钟并集计。`rollback_tokens` 是已提交后回退的量，`discarded_partial_token_equivalent` 只是未完成步的进度折算，二者都不能直接换算成 FLOP 或链路字节。工期分位对未完工试验保留其排序位置，可能为 `null`。恢复分位只统计已观测值，同时查看 `pending_at_end`。[时间与进度](../../supernode_sim/reliability.py#L548-L713) · [分位汇总](../../supernode_sim/training_reliability.py#L61-L141)
 
 **原样复跑。** 以下均为随仓参数下的仿真结果，GB、TB 按十进制。四卡与 8,192 卡是两个独立算例。
 
-- [四卡原生场景](../examples/training_reliability_atlas950.yaml)中，健康代表步为 716.514 μs，端口半速后为 1,382.114 μs。0.18 s 掉卡，全停 1.000 s，已提交的 3,200 token 回滚，另丢弃 48.63 个未提交 token 等价量。完成 131,072 token 用时 1.986059 s。原生 `events.csv` 仍是两个基准训练步，不能直接加总成整场故障流量。
-- [8,192 卡分级场景](../examples/training_reliability_tiered.yaml)中，同一掉卡事件的热替换、预启动热备都读 8 GB。分别经过 129.35 s 和 19.35 s 可以重跑，首次提交分别在 149.35 s 和 39.35 s。全局检修读回 65.536 TB，就绪和首次提交分别为 584.60 s 和 604.60 s。两者相差的 20 s 来自给定步时。
+- [四卡原生场景](../../examples/training_reliability_atlas950.yaml)中，健康代表步为 716.514 μs，端口半速后为 1,382.114 μs。0.18 s 掉卡，全停 1.000 s，已提交的 3,200 token 回滚，另丢弃 48.63 个未提交 token 等价量。完成 131,072 token 用时 1.986059 s。原生 `events.csv` 仍是两个基准训练步，不能直接加总成整场故障流量。
+- [8,192 卡分级场景](../../examples/training_reliability_tiered.yaml)中，同一掉卡事件的热替换、预启动热备都读 8 GB。分别经过 129.35 s 和 19.35 s 可以重跑，首次提交分别在 149.35 s 和 39.35 s。全局检修读回 65.536 TB，就绪和首次提交分别为 584.60 s 和 604.60 s。两者相差的 20 s 来自给定步时。
 
 ## 四卡实验
 
-运行[独立示例](examples/recovery_probe.py)即可复核。基于四卡合成场景，固定 DP=2、TP=2、每主机两卡、一个优化步 128 token，移除原故障轨迹和周期保存。这些微秒数不能当作 Atlas 950 实测。
+运行[独立示例](../examples/recovery_probe.py)即可复核。基于四卡合成场景，固定 DP=2、TP=2、每主机两卡、一个优化步 128 token，移除原故障轨迹和周期保存。这些微秒数不能当作 Atlas 950 实测。
 
 ### 1. 相同的短故障落在不同算子阶段
 
@@ -91,7 +93,7 @@ flowchart LR
 | [1, 3) | 启动阶段 | 717.477595 | 716.514433 | 0 |
 | [30, 32) | 有效传输 | 717.477595 | 717.514433 | 1 |
 
-首轮 ReduceScatter 约在 0.024875 μs 启动，先花 4 μs 建立传输。第一段限速结束时还没传数据。第二段限速正好少提供 1 μs 的满速服务。[事件引擎](../supernode_sim/engine.py#L262-L420)会在带宽变化时重新分配服务率。对只持续几个算子的抖动，注入位置和持续时间同样重要。
+首轮 ReduceScatter 约在 0.024875 μs 启动，先花 4 μs 建立传输。第一段限速结束时还没传数据。第二段限速正好少提供 1 μs 的满速服务。[事件引擎](../../supernode_sim/engine.py#L262-L420)会在带宽变化时重新分配服务率。对只持续几个算子的抖动，注入位置和持续时间同样重要。
 
 ### 2. 读回状态后重放整步
 
@@ -165,19 +167,19 @@ flowchart LR
 
 ## 演进路线与验收标准
 
-**已接入整步重放、备路分块续传和 DP 梯度桶局部重试。** 进程掉线用 `process_restart` 读回训练状态。若只有归约发生瞬态错误、原组和 HBM 快照仍然有效，则可用 [`gradient_bucket_retry`](../skills/supernode-modeling/references/training-reliability.md#dp-梯度桶局部重试) 重做受损桶。[对照脚本](examples/compare_bucket_recovery.py)同时比较保护成本、整步重跑和是否允许反向计算重叠。
+**已接入整步重放、备路分块续传和 DP 梯度桶局部重试。** 进程掉线用 `process_restart` 读回训练状态。若只有归约发生瞬态错误、原组和 HBM 快照仍然有效，则可用 [`gradient_bucket_retry`](../../skills/supernode-modeling/references/training-reliability.md#dp-梯度桶局部重试) 重做受损桶。[对照脚本](../examples/compare_bucket_recovery.py)同时比较保护成本、整步重跑和是否允许反向计算重叠。
 
-**掉卡后的同代状态迁移与专家补算。** [`replica_restart`](../skills/supernode-modeling/references/training-reliability.md#hsdp-副本迁移与-moe-专家分区补算)分别选择稠密与专家状态来源。打开 `expert_replay` 时提前镜像活跃上下文，允许在同一专家分区的副本上补做中断的前向核。[九组对照](examples/compare_replica_recovery.py)展示了只看重算量的风险。四卡示例中，补算减少了额外 FLOP，镜像和上下文回传的成本却让工期变长。
+**掉卡后的同代状态迁移与专家补算。** [`replica_restart`](../../skills/supernode-modeling/references/training-reliability.md#hsdp-副本迁移与-moe-专家分区补算)分别选择稠密与专家状态来源。打开 `expert_replay` 时提前镜像活跃上下文，允许在同一专家分区的副本上补做中断的前向核。[九组对照](../examples/compare_replica_recovery.py)展示了只看重算量的风险。四卡示例中，补算减少了额外 FLOP，镜像和上下文回传的成本却让工期变长。
 
-1. **保留长时间日历，在故障附近展开执行。** 无故障区间继续批量推进。接近故障时从上一个已知一致边界重放，按[引擎中每段的进度增量](../supernode_sim/engine.py#L377-L419)累计 `work × progress`。只在启动阶段的事件记启动时间和零已传字节。一般硬失效要取消事件并释放资源，[容量日程](../supernode_sim/core.py#L30-L37)要求正值，不能用零带宽代替中止。
+1. **保留长时间日历，在故障附近展开执行。** 无故障区间继续批量推进。接近故障时从上一个已知一致边界重放，按[引擎中每段的进度增量](../../supernode_sim/engine.py#L377-L419)累计 `work × progress`。只在启动阶段的事件记启动时间和零已传字节。一般硬失效要取消事件并释放资源，[容量日程](../../supernode_sim/core.py#L30-L37)要求正值，不能用零带宽代替中止。
 2. **明确什么已失效。** 对每次尝试记录步号、微批、rank、算子、分片版本、通信组代号和分块完成情况。只有同代权重、优化器、随机数和数据游标可用，且聚合不会重复累加，才能跳过某段计算。缺少证据时回退到完整步或可信快照。SDC 另需记录首次污染与检出，不能从报警点才开始算作废工作。
-3. **把搬运和重算放进一张图。** 用[拓扑传输](../supernode_sim/topology.py#L549-L662)表达本地 H2D、远端读回、健康副本 D2H 和跨机搬运，共享端口、HBM 与 Host DRAM。重放沿用[训练图](../supernode_sim/analysis.py#L62-L125)对应的前向、反向、聚合与优化器节点。变更成员时重建并行组和路径。已显式调度的搬运要替代相应 `restore_s` 或带宽公式。控制面暂无轨迹时保留可校准的阶段时间。
+3. **把搬运和重算放进一张图。** 用[拓扑传输](../../supernode_sim/topology.py#L549-L662)表达本地 H2D、远端读回、健康副本 D2H 和跨机搬运，共享端口、HBM 与 Host DRAM。重放沿用[训练图](../../supernode_sim/analysis.py#L62-L125)对应的前向、反向、聚合与优化器节点。变更成员时重建并行组和路径。已显式调度的搬运要替代相应 `restore_s` 或带宽公式。控制面暂无轨迹时保留可校准的阶段时间。
 4. **从整步扩展到局部恢复。** 已实现原路降速与未确认分块改道对照，后续可研究重新选择集合通信调度。掉卡后再对照整步重跑、梯度桶恢复、微批迁移。优先选 GQA 的 TP AllReduce、DP 梯度归约、MoE dispatch/combine 各一个截点，分别检查部分接收、已累加、优化器已提交三种状态。
 
 | 需要交付的指标 | 建议记录方式 | 验收方法 |
 |---|---|---|
 | 额外计算与访存 | 按 rank、算子和尝试记录实际 FLOP、HBM 读写量、Host DRAM 字节。将作废、状态准备、重放和有效计算分列 | 同一 token 预算、同一批次语义下，净增量等于故障执行总量减健康总量。另标 batch 或样本集合变化 |
-| 额外通信 | 按源、目的、通信组、分块、重试次数和路径分列发送字节、逐跳字节、各端口 TX/RX、H2D/D2H。按时间窗汇总成 B/s | 零故障时对齐[现有训练通信统计](../supernode_sim/training_accounting.py#L63-L122)。故障时区分已发未确认、实际重传和接收端有效数据 |
+| 额外通信 | 按源、目的、通信组、分块、重试次数和路径分列发送字节、逐跳字节、各端口 TX/RX、H2D/D2H。按时间窗汇总成 B/s | 零故障时对齐[现有训练通信统计](../../supernode_sim/training_accounting.py#L63-L122)。故障时区分已发未确认、实际重传和接收端有效数据 |
 | 暴露时延 | 记录故障、检测、可重跑、首次提交、恢复满速、重新达到故障前进度的时间。追平指再次达到故障前有效 token 高水位 | 用实际依赖和资源等待决定完成时刻。重叠搬运与计算看关键路径，不能累加所有算子历时 |
 | 校准 | 对齐设备算子起止、HCCL 序号及成员、网卡计数、H2D/D2H 日志、检查点完成代号与 optimizer 提交时刻 | 留出一组未参与拟合的故障位置，分别核验重放集合、每端口字节、故障当步与后续健康步时延 |
 
@@ -196,4 +198,4 @@ python -m docs.examples.recovery_probe --events
 
 在 `one_rank_interruption.events` 中按 `attempt` 区分作废、状态加载与重放。同名事件跨尝试会重复出现。当前示例有 22 个作废段事件（含 4 个启动中取消的通信）、1 个加载和 191 个重放事件，含零时长标记。前两个实验的汇总分别在 `throttle` 和 `restore_and_replay`。
 
-更多配置见[故障分类与恢复条件](../skills/supernode-modeling/references/training-faults.md)、[训练可靠性与计时边界](../skills/supernode-modeling/references/training-reliability.md)、[算子轨迹细化](../skills/supernode-modeling/references/operator-traces.md)。
+更多配置见[故障分类与恢复条件](../../skills/supernode-modeling/references/training-faults.md)、[训练可靠性与计时边界](../../skills/supernode-modeling/references/training-reliability.md)、[算子轨迹细化](../../skills/supernode-modeling/references/operator-traces.md)。

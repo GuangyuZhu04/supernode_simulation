@@ -57,7 +57,7 @@ python -m supernode_sim simulate examples/training_reliability_experts.yaml -o o
 
 ## 用论文校准边界
 
-以下工作用于选择观测点。随仓场景的数值均需按实际平台校准。[论文与公开实现的覆盖范围](../../../docs/training-recovery-survey.md#业界哪些工作能复用)
+以下工作用于选择观测点。随仓场景的数值均需按实际平台校准。[论文与公开实现的覆盖范围](../../../docs/training/training-recovery-survey.md#业界哪些工作能复用)
 
 | 工作 | 应用到仿真时的判断 |
 |---|---|
