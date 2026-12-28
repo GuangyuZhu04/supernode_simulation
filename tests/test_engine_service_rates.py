@@ -113,3 +113,22 @@ def test_prepared_service_is_not_reused_across_graph_changes():
     assert engine.simulate(graph)['duration_s'] == 5
     graph.events[0].work['bus'] = 200
     assert engine.simulate(graph)['duration_s'] == 10
+
+
+@pytest.mark.parametrize('width', [2, 3, 8, 17, 64, 257])
+def test_sparse_board_constraints_keep_exact_rates_and_service_order(width):
+    # Each leg has a private floor, a pairwise channel and an uneven shared
+    # port. After a tight link freezes, the remaining round still has to
+    # account for those fixed contributions in the original summation order.
+    capacities = {'port': 4.0, 'unused': 0.01}
+    work = {'idle': {'unused': 0.0}}
+    for i in range(width):
+        private = object()
+        pair = ('pair', i // 2)
+        capacities.update({private: 1.0, pair: 0.33 if i % 4 < 2 else 3.0})
+        work['stream', i] = {private: 1.0 + (i % 7) * 0.13, pair: 0.1 + i % 3,
+                             'port': 10.0 ** (-12 + i % 14)}
+    for ordered in (work, dict(reversed(list(work.items())))):
+        expected = reference_rates(ordered, capacities)
+        actual = engine.max_min_rates(ordered, capacities)
+        assert list(actual.items()) == list(expected.items())

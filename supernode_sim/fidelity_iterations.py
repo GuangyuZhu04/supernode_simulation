@@ -6,6 +6,7 @@ copy to host memory. Persisting it to storage is outside this boundary.
 
 from __future__ import annotations
 from collections import Counter, defaultdict
+from copy import deepcopy
 from math import ceil, floor, fsum, isclose
 from typing import Literal
 
@@ -51,9 +52,10 @@ def unroll(graph, config, series: Iterations):
         raise ValueError('Series exceeds max_nodes before expansion')
     if any(n.iteration is not None for n in graph.nodes):
         raise ValueError('This graph is already unrolled')
-    merged = config.model_copy(deep=True)
-    merged.workload = None
-    merged.iterations = None
+    # materialize() takes its workload explicitly. Keep the full update list
+    # out of its deep copy, especially when each update has a different load.
+    base = config.model_copy(update={'workload': None, 'iterations': None})
+    merged = base.model_copy(deep=True)
     merged.io = None
     merged.signals = []
     merged.prefetch = []
@@ -118,12 +120,38 @@ def unroll(graph, config, series: Iterations):
         serial += 1
         return n
 
-    for i, step in enumerate(series.updates):
-        requested = step.workload or config.workload
-        if requested:
-            g, s, profile = materialize(graph, config, requested)
+    def resolve(requested):
+        if requested is not None:
+            g, s, profile = materialize(graph, base, requested)
         else:
-            g, s, profile = graph, config, None
+            g, s, profile = graph, base, None
+        names = {key: intern(rec) for key, rec in g.recipes.items()}
+        # Structural IDs in this template are local to one update. Keep the
+        # source order for overrides and detect sinks from explicit data edges.
+        nonterminal = {p for node in g.nodes for p in node.deps}
+        terminal = [n.id for n in g.nodes if n.id not in nonterminal]
+        overrides = []
+        if s.ranks:
+            for v in s.ranks.variants:
+                for n in g.nodes:
+                    rep = v.by_node.get(n.id, v.replace.get(n.recipe))
+                    if rep:
+                        overrides.append((v.rank, n.id, names[rep]))
+        return g, s, profile, names, terminal, overrides
+
+    # Bound reuse to this unroll and at most two templates. Recompute the
+    # actual IDs, stream edges, hooks and I/O dependencies for every update.
+    common = previous_load = alternate = None
+    for i, step in enumerate(series.updates):
+        if step.workload is None or step.workload == config.workload:
+            if common is None:
+                common = resolve(config.workload)
+            g, s, profile, names, terminal, overrides = common
+        else:
+            if step.workload != previous_load:
+                alternate = resolve(step.workload)
+                previous_load = step.workload
+            g, s, profile, names, terminal, overrides = alternate
         prefix = f'{i}.'
         if merged.board:
             for name, place in s.board.operations.items():
@@ -136,7 +164,6 @@ def unroll(graph, config, series: Iterations):
         def remap(values):
             return [ids[k] for k in values]
 
-        names = {key: intern(rec) for key, rec in g.recipes.items()}
         previous = endpoints[-1] if endpoints else []
         entry = list(previous)
         if step.input_bytes:
@@ -145,9 +172,7 @@ def unroll(graph, config, series: Iterations):
             copy = transfer(step, step.input_bytes, 'input', wait)
             feeds[submit].append(copy)
             entry.append(copy.id)
-        # Use explicit data edges to detect sinks, independent of optional FIFO.
-        nonterminal = {p for node in g.nodes for p in node.deps}
-        sinks = [ids[x.id] for x in g.nodes if x.id not in nonterminal]
+        sinks = remap(terminal)
         if not sinks:
             raise ValueError('Update has no terminal nodes')
         local = []
@@ -183,11 +208,8 @@ def unroll(graph, config, series: Iterations):
                 )
         if s.ranks:
             merged.ranks.sync_nodes.extend(remap(s.ranks.sync_nodes))
-            for v in s.ranks.variants:
-                for n in g.nodes:
-                    rep = v.by_node.get(n.id, v.replace.get(n.recipe))
-                    if rep:
-                        assignments[v.rank][ids[n.id]] = names[rep]
+            for rank, node, recipe in overrides:
+                assignments[rank][ids[node]] = recipe
         for window in s.windows:
             merged.windows.append(
                 window.model_copy(update=dict(name=prefix + window.name, nodes=remap(window.nodes)))
@@ -239,7 +261,7 @@ def unroll(graph, config, series: Iterations):
                 graph_nodes=len(g.nodes),
                 input_bytes=step.input_bytes,
                 checkpoint_bytes=step.checkpoint_bytes,
-                workload=profile,
+                workload=deepcopy(profile),
             )
         )
     if merged.ranks:

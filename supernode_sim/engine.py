@@ -37,7 +37,7 @@ def _prepare_service(work, capacities):
 
 
 def _max_min_rates(services, capacities):
-    """Water filling over prepared demands, with an exact first-round shortcut."""
+    """Water filling over prepared demands, indexed by active service order."""
     if len(services) == 1:
         eid, (solo, demands) = next(iter(services.items()))
         if solo <= 0:
@@ -48,54 +48,78 @@ def _max_min_rates(services, capacities):
         if step is None:
             raise ValueError("Events reference no finite-capacity resource")
         return {eid: step * solo}
-    incidence: dict[str, list[tuple[str, float]]] = defaultdict(list)
-    for eid, (_, demands) in services.items():
-        for key, demand in demands:
-            incidence[key].append((eid, demand))
-    pending = {eid for eid, (solo, _) in services.items() if solo > 0}
-    if not pending:
+    # Most training windows have many per-die or point-to-point constraints.
+    # Avoid scanning activity sets and constructing generators for one or two
+    # users, while keeping general rows on the exact same sum() path.
+    # Keep each row in original service order; do not reassociate sums on
+    # shared links, even after a participant's rate has frozen.
+    incidence = defaultdict(list)
+    pending = []
+    for i, (solo, demands) in enumerate(services.values()):
+        pending.append(solo > 0)
+        if solo > 0:
+            for key, amount in demands:
+                incidence[key].append((i, amount))
+    left = sum(pending)
+    if not left:
         return dict.fromkeys(services, 0.0)
 
-    # Every fraction is initially zero. The first round needs neither the
-    # used-capacity sums nor a fractions table. Most operator batches freeze
-    # completely in this round; preserve the same sums, tie tolerance and
-    # multiplication order as the general solver.
-    candidates = []
-    for resource, participants in incidence.items():
-        slope = sum(demand for eid, demand in participants if eid in pending)
+    single, pairs, shared, candidates = [], [], [], []
+    for resource, owners in incidence.items():
+        cap = capacities[resource]
+        if len(owners) == 1:
+            i, slope = owners[0]
+            if slope > 0:
+                single.append((i, slope, cap, owners))
+        elif len(owners) == 2:
+            (i, a), (j, b) = owners
+            slope = a + b
+            pairs.append((i, a, j, b, cap, owners))
+        else:
+            slope = sum(d for _, d in owners)
+            shared.append((owners, cap))
         if slope > 0:
-            candidates.append((max(0.0, capacities[resource]) / slope, resource))
-    if not candidates:
-        raise ValueError("Events reference no finite-capacity resource")
-    step = min(value for value, _ in candidates)
-    tight = {resource for value, resource in candidates if value <= step * (1 + 1e-10) + 1e-30}
-    frozen = {eid for resource in tight for eid, _ in incidence[resource] if eid in pending}
-    if not frozen:
-        raise ValueError("Unable to resolve resource sharing")
-    if frozen == pending:
-        return {eid: step * solo if solo > 0 else 0.0 for eid, (solo, _) in services.items()}
-    fractions = {eid: step if solo > 0 else 0.0 for eid, (solo, _) in services.items()}
-    pending.difference_update(frozen)
-    while pending:
-        candidates = []
-        for resource, participants in incidence.items():
-            capacity = capacities[resource]
-            slope = sum(demand for eid, demand in participants if eid in pending)
-            if slope <= 0:
-                continue
-            used = sum(demand * fractions[eid] for eid, demand in participants)
-            candidates.append((max(0.0, capacity - used) / slope, resource))
+            candidates.append((max(0.0, cap) / slope, owners))
+    # All still-active fractions advance by the same increment. Store
+    # frozen fractions only; initial zero and each tie cutoff are unchanged.
+    current = 0.0
+    fractions = [0.0] * len(services)
+    while True:
         if not candidates:
             raise ValueError("Events reference no finite-capacity resource")
         step = min(value for value, _ in candidates)
-        for eid in pending:
-            fractions[eid] += step
-        tight = {resource for value, resource in candidates if value <= step * (1 + 1e-10) + 1e-30}
-        frozen = {eid for resource in tight for eid, _ in incidence[resource] if eid in pending}
-        if not frozen:
+        current += step
+        cutoff = step * (1 + 1e-10) + 1e-30
+        before = left
+        for value, owners in candidates:
+            if value <= cutoff:
+                for i, _ in owners:
+                    if pending[i]:
+                        pending[i] = False
+                        fractions[i] = current
+                        left -= 1
+        if left == before:
             raise ValueError("Unable to resolve resource sharing")
-        pending.difference_update(frozen)
-    return {eid: fraction * services[eid][0] for eid, fraction in fractions.items()}
+        if not left:
+            break
+
+        candidates.clear()
+        for i, d, cap, owners in single:
+            if pending[i]:
+                free = cap - d * current
+                candidates.append((free / d if free > 0 else 0.0, owners))
+        for i, a, j, b, cap, owners in pairs:
+            slope = (a if pending[i] else 0.0) + (b if pending[j] else 0.0)
+            if slope > 0:
+                used = a * (current if pending[i] else fractions[i]) + b * (current if pending[j] else fractions[j])
+                free = cap - used
+                candidates.append((free / slope if free > 0 else 0.0, owners))
+        for owners, cap in shared:
+            slope = sum(d for i, d in owners if pending[i])
+            if slope > 0:
+                used = sum(d * (current if pending[i] else fractions[i]) for i, d in owners)
+                candidates.append((max(0.0, cap - used) / slope, owners))
+    return {key: f * service[0] for (key, service), f in zip(services.items(), fractions, strict=True)}
 
 
 def simulate(graph: Graph, *, retain_event_payload: bool = True,
