@@ -1,8 +1,10 @@
 # 预训练故障与故障恢复使用指南
 
+[文档目录](index.md) · [训练仿真实验](training-experiments.md) · [项目首页](../README.md)
+
 先确定受影响的物理设备、通信组和状态副本，再根据仍然可用的进程、通信成员和可信检查点选择恢复方式。比较方案时，固定有效 token 预算，看工期、净吞吐、回滚和损失卡时。若观察时间固定，则比较窗口内最终保留的有效 token。
 
-[选择入口](#选择入口) · [跑通示例](#跑通示例) · [注入故障](#注入故障) · [选择恢复动作](#选择恢复动作) · [核对恢复时延与训练损失](#核对恢复时延与训练损失)
+[选择入口](#选择入口) · [跑通示例](#跑通示例) · [对比恢复策略](#对比恢复策略) · [注入故障](#注入故障) · [选择恢复动作](#选择恢复动作) · [核对恢复时延与训练损失](#核对恢复时延与训练损失)
 
 ## 选择入口
 
@@ -19,11 +21,11 @@
 | 心跳检测、告警排队、成员确认和建组 | 支持，通信组来自训练图 | 支持，局部恢复按命中的通信组 | 支持，可指定通信组规模，默认全员组 |
 | [Ascend 950 通信域重建](ascend950-hccl-recovery.md) | 支持冷建、快照及换备回退 | 按训练图统计邻接对，命中在途桶时可复用全局域 | 按连续分组的环估算邻接对 |
 
-[网页“离散事件仿真”](web-interface.md#预训练故障与故障恢复)支持两种原生模式。`estimate` 只做估算。单独的 [`training-weak-study`](../skills/supernode-modeling/references/training-weak-study.md) 用自身的 MTTR 和降级步时假设比较有效 MFU。推理或请求服务可用[硬件带宽时间表](../README.md#按仿真时间调整带宽)模拟带宽变化，不执行这里的训练回滚。
+[网页“离散事件仿真”](web-interface.md#预训练故障与故障恢复)支持两种原生模式。`estimate` 只做估算。单独的 [`training-weak-study`](../skills/supernode-modeling/references/training-weak-study.md) 用自身的 MTTR 和降级步时假设比较有效 MFU。推理或请求服务可用[硬件带宽时间表](modeling.md#按仿真时间调整带宽)模拟带宽变化，不执行这里的训练回滚。
 
 ## 跑通示例
 
-按[安装说明](../README.md#安装与快速运行)准备环境后，从仓库根目录执行。先校验并运行两张卡先后掉线的原生场景，再比较全组重启和副本隔离。独立清单由对应子命令直接校验。[所有示例的运行命令](../skills/supernode-modeling/references/training-reliability.md#运行入口)
+按[使用方法](../README.md#使用方法)准备环境后，从仓库根目录执行。先校验并运行两张卡先后掉线的原生场景，再比较全组重启和副本隔离。独立清单由对应子命令直接校验。[所有示例的运行命令](../skills/supernode-modeling/references/training-reliability.md#运行入口)
 
 ```powershell
 python -m supernode_sim validate examples/training_reliability_control.yaml
@@ -35,6 +37,31 @@ python -m supernode_sim training-reliability examples/training_reliability_plane
 - 打开第二组的 `training_reliability.csv`，筛选 `variant=baseline`。在[两域算例](../examples/training_reliability_planes.yaml)中，全组重启和域隔离的恢复总时延均为 14 秒，作业分别全停 14 秒和 12 秒。隔离方案中，幸存域能在故障域追赶完成前继续训练。
 
 这些数值来自合成配置，用于核对时序。评估实际集群时应替换故障率、控制参数、状态量和有效带宽，记录测量来源。
+
+## 对比恢复策略
+
+**已有健康步时，比较训练工期。** 第一条命令比较万卡和十万卡集群的全组重启、同超节点换备与副本隔离。第二条比较进程启动、通信建组的并发度与局部重启。第三条按故障类型选择重跑训练步、热替换进程或全局检修。各目录的 `training_reliability.csv` 汇总工期、净吞吐和损失卡时。
+
+```powershell
+python -m supernode_sim training-reliability examples/training_reliability_scaling.yaml -o outputs/reliability/scaling
+python -m supernode_sim training-reliability examples/training_reliability_control_scaling.yaml -o outputs/control-plane/scaling
+python -m supernode_sim training-reliability examples/training_reliability_tiered.yaml -o outputs/reliability/tiered
+```
+
+**已有训练图，定位一次中断。** 运行[算子级掉卡示例](../skills/supernode-modeling/references/training-reliability.md#算子级故障恢复)，在 `report.md` 看首次有效提交时间，再查 `training_recovery_events.csv` 中的在途传输、读回分片和重放算子。
+
+```powershell
+python -m supernode_sim simulate examples/training_reliability_operators.yaml -o outputs/operator-recovery
+```
+
+如果需要在同一条故障轨迹上比较多种处理方式，可以直接运行下列脚本。每个输出目录都含 `comparison.csv`，梯度桶和副本实验另有 `comparison.svg`。相关研究与原型见[训练恢复调研](training-recovery-survey.md)。
+
+| 要比较的恢复方式 | 在仓库根目录运行 | 输出目录 |
+|---|---|---|
+| [通用建组、Rank Table 冷建与快照恢复](ascend950-hccl-recovery.md) | `python -m docs.examples.compare_hccl_recovery` | `outputs/hccl950/` |
+| [集合通信分块重传与改道](../skills/supernode-modeling/references/training-reliability.md#集合通信分块重传与改道) | `python -m docs.examples.compare_link_recovery` | `outputs/reroute/` |
+| [DP 梯度桶局部重试](../skills/supernode-modeling/references/training-reliability.md#dp-梯度桶局部重试) | `python -m docs.examples.compare_bucket_recovery` | `outputs/buckets/` |
+| [HSDP 副本迁移与 MoE 专家补算](../skills/supernode-modeling/references/training-reliability.md#hsdp-副本迁移与-moe-专家分区补算) | `python -m docs.examples.compare_replica_recovery` | `outputs/replica-study/` |
 
 ## 注入故障
 
