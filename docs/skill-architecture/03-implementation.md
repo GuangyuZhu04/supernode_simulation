@@ -2,9 +2,9 @@
 
 [01 整体架构](01-overview.md)　·　[02 训练多级架构](02-training-fidelity.md)　·　**实现方案**　·　[04 设计原理](04-design-rationale.md)　·　[05 TorchTitan 训练流程](05-torchtitan.md)
 
-本篇说明当前代码如何从一份清单得到步时，以及如何复跑、核验和扩展。公式描述规则 MoE 默认路径，可选算子和校准路径单列。时间统一用秒，带宽用 B/s，容量和载荷用 B，逐跳流量用 B·跳。算力是 FLOP/s，矩阵乘加按两次运算计。
+**先按输入选择实现。** 已知模型形状与规则并行布局时，第 1–5 节说明 `training-fidelity` 如何生成整步工作并预测步时。已有异构算子、通信桶和执行依赖时，第 6 节说明 `run_training_dag.py` 如何在多卡多步上联合调度。第 7 节给出复用范围、性能基准与回归检查。时间统一用秒，带宽用 B/s，容量和载荷用 B，逐跳流量用 B·跳。算力是 FLOP/s，矩阵乘加按两次运算计。
 
-## 1. 调用链和输入契约
+## 1. 规则 MoE 的调用链和输入契约
 
 从 [cli.py](../../supernode_sim/cli.py) 的 `training-fidelity` 分支进入 [training_fidelity.py](../../supernode_sim/training_fidelity.py)。下面是调用结构，括号内是分支条件。
 
@@ -16,7 +16,9 @@ run_training_fidelity
 │  ├─ healthy                          预留 HBM、生成工作量和通信族
 │  │  ├─ aggregate_only                L0 取独立资源下界
 │  │  └─ operators / transfers         L1 基线或按需调用 _Probes
-│  │     └─ training_scheduler → bounded_timing 或 TrainingPlan.run → schedule
+│  │     └─ training_scheduler
+│  │        ├─ bounded_timing → schedule                    压缩
+│  │        └─ TrainingPlan.run → _schedule → _Prediction.run  逐层
 │  ├─ 可选形状明细、MFU 口径和采样统计
 │  ├─ 可选 reconcile_traffic、project_energy
 │  └─ step_trace
@@ -24,7 +26,7 @@ run_training_fidelity
 write_fidelity_report → CSV、JSON、Markdown、HTML、SVG 和时间线
 ```
 
-`run_training_fidelity` 返回内存中的结果，CLI 再调用 `write_fidelity_report`。同一次研究按模型和卡数缓存全局图结构，每级重新绑定时间。`--levels` 省略时依次运行 L0–L4，显式指定时按给定顺序执行，重复或未知级别会被拒绝。
+`run_training_fidelity` 返回内存中的结果，CLI 再调用 `write_fidelity_report`。每次只保留当前模型、卡数对应的逐层计划。首次由 `_compile_prediction` 编译依赖，随后各级重新绑定时间。有局部扰动时，无扰动基线单独编译。`--levels` 省略时依次运行 L0–L4，显式指定时按给定顺序执行，重复或未知级别会被拒绝。
 
 | 输入 | 校验和后续用途 |
 |---|---|
@@ -196,18 +198,21 @@ Ofsdp = η × (1−1/L) × min(Tag, 可预取窗口)    启用预取时，否则
 
 [TrainingPlan](../../supernode_sim/fidelity_mgraph.py) 构造单卡程序，检查每个非平凡通信组的调用次数，与通信载荷表对齐。`_partition` 按各卡扰动和每种通信组可见的对端状态集合迭代分组。相同状态共享时间表，统计时保留 `multiplicity`。默认 `max_events=250000` 约束实际展开和跟踪规模，非均匀分组另有 `max_partition_ranks=1000000` 预算。
 
-[mgraph.schedule()](../../supernode_sim/mgraph.py) 将显式依赖和同流顺序合并。某一同步操作在 rank `i` 的时钟满足以下关系。
+[MGraph 求解器](../../supernode_sim/mgraph.py) 将显式依赖和同流顺序合并。某一同步操作在 rank `i` 的时钟满足以下关系。没有相应约束的项可省略。
 
 ```text
 ready_i         = max(各前驱 end)
-start_i         = max(ready_i + gap_i, release_i)
+notified_i      = max(显式跨流前驱的 end + 跨流通知时间)
+start_i         = max(ready_i + gap_i, release_i, notified_i)
 service_start   = max(同一组各 rank 的 start_i)
 wait_i          = service_start − start_i
 end_i           = service_start + 本 rank 的服务时间
 step_time       = max(各 rank 的结束时刻)
 ```
 
-本地计算从自己的 `start_i` 开始，不需等对端。`gap_us` 是相对间隙，`release_us` 是相对步起点的绝对释放下界，`service_scale` 只缩放服务。组内汇合不会把早到等待写入通信主体。沿 `arrival_id` 找到最后到达者，再沿 `blocker_id` 回溯其前驱，并列时保留一条关键路径。
+本地计算从自己的 `start_i` 开始，不需等对端。`gap_us` 是相对间隙，`release_us` 是相对步起点的绝对释放下界，`service_scale` 只缩放服务。`mgraph.compute_to_comm_cycles` 与 `comm_to_compute_cycles` 按目标流方向取值，除以 `compute.clock_hz` 得通知时间，默认都是零。通知可以与同流前驱的剩余执行并行，不能在最晚前驱之后再统一加一遍。结果里的 `gap_s` 包含所有使开始晚于就绪的约束。
+
+组内汇合不会把早到等待写入通信主体。沿 `arrival_id` 找到最后到达者，再沿 `blocker_id` 回溯其前驱，并列时保留一条关键路径。显式 DAG 的 `signals.after_part` 则可在算子内部发出通知，见第 6 节。
 
 ### 4.3 局部证据如何反馈
 
@@ -224,7 +229,7 @@ step_time       = max(各 rank 的结束时刻)
 
 **功耗。** [project_energy()](../../supernode_sim/fidelity_energy.py) 依据执行工作、Adam、HBM、静态板功耗和逐跳字节估能。板功耗与集群功耗的边界不同，外部互联只进入集群项。混合精度要提供匹配的能耗系数，缺少向量能耗参数时检查 `energy.scope`。
 
-## 5. 复跑与验收
+## 5. 规则 MoE 的复跑与验收
 
 以下命令从仓库根目录运行。使用 Python 3.11+ 和[项目依赖](../../pyproject.toml)。每组对照独立输出，便于逐项比较。
 
@@ -249,16 +254,14 @@ Import-Csv "$out/base/kernel_breakdown.csv" |
   Select-Object phase,m,n,k,dtype,output,flops,executed_flops,hbm_bytes,pipeline_cycles,service_s,calls
 ```
 
-若只有无时长算子结构或已经对齐的事件，选择下面的补充路径。它们没有自动串入上述分级预测。
+已有对齐时序时，可另用 [run_mgraph.py](../../skills/supernode-modeling/scripts/run_mgraph.py) 恢复服务与间隙，先检查基线，再修改候选。若只有单卡事件，未观测的对端等待无法可靠拆分。下面的带时长回放示例基线和两个候选分别为 30、30、22 µs。
 
 ```powershell
 $tools = 'skills/supernode-modeling/scripts'
-& $py "$tools/run_training_dag.py" examples/training_dag_study.yaml --graph examples/training_dag_synthetic.yaml --ports examples/training_dag_ports.yaml --levels L4 -o "$out/dag"
 & $py "$tools/run_mgraph.py" --trace examples/mgraph_window.yaml --edits examples/mgraph_edits.yaml -o "$out/trace"
 ```
 
-- [无时长图编译器](../../supernode_sim/fidelity_dag.py) 读取形状、工作量、通信组、流序与桶，交给[共享资源调度](../../supernode_sim/fidelity_contention.py)。该路径拒绝实测时长注入、拟合规则、CA 捕获和已校准效率。`--ports` 要求协议和分桶机制。`--schedule` 可引入[依赖与信号](../../supernode_sim/fidelity_dag_schedule.py)、[FSDP 预取及梯度队列](../../supernode_sim/fidelity_fsdp.py)和[集合通信命令处理](../../supernode_sim/fidelity_control.py)。命令处理占用发起流和控制引擎，不占用数据端口或 HBM。示例只含一段前反向，省略损失与优化器，不能直接作为完整步时。
-- [带时长回放](../../skills/supernode-modeling/scripts/run_mgraph.py) 用同步事件恢复服务与间隙，先检查基线，再修改候选。若只有单卡事件，未观测的对端等待无法可靠拆分。示例基线和两个候选分别为 30、30、22 µs。
+下表用于检查 `training-fidelity` 的返回状态与字段。显式 DAG 的报告结构另见第 6 节。
 
 | 验收步骤 | 检查对象和判据 |
 |---|---|
@@ -266,8 +269,123 @@ $tools = 'skills/supernode-modeling/scripts'
 | 2. 对齐工作量 | 固定清单和映射、无局部反馈时，五级的 `training_flops_per_step`、`hbm_peak_bytes`、`su_sent_bytes`、`so_sent_bytes` 应一致。`hbm_access_bytes` 和线上字节允许变化 |
 | 3. 对齐归因 | `operator_trace.activity.totals_s` 中仅计算、仅通信、重叠与可选空闲之和等于步时。CSV 的 `overlap_s` 为标量，L1–L4 场景 JSON 的同名字段是分轴字典 |
 | 4. 验证全局图 | `mgraph_rank_states.csv` 中状态重数之和等于卡数。按场景核对关键计算、关键通信和关键延迟之和。用 `mgraph_events.csv` 查先后与汇合，不累加各卡等待 |
-| 5. 检查覆盖 | `expansion` 记录实际展开规模。默认矩阵查 `compute_probes`，按形状查 `kernel_details` 与 `kernel_breakdown.csv`。融合阶段可在 `kernel_stages.csv` 用 `kernel_id` 关联，不把可重叠子阶段再次叠加 |
+| 5. 检查覆盖 | `expansion.sampled_*` 记录本场景的逻辑样本规模，复用相同输入时不等于宿主机实际调用次数。默认矩阵查 `compute_probes`，按形状查 `kernel_details` 与 `kernel_breakdown.csv`。融合阶段可在 `kernel_stages.csv` 用 `kernel_id` 关联，不把可重叠子阶段再次叠加 |
 | 6. 区分两条对照 | `mgraph.comparison` 比较同级无扰动基线，`l4_reference` 比较回填前的同级结果。避免同时换调度范围和协议再做单因素归因 |
+
+## 6. 显式训练 DAG 的联合调度实现
+
+需要模拟异构层、多条流、主机队列、实际通信组或连续更新时，从 [run_training_dag.py](../../skills/supernode-modeling/scripts/run_training_dag.py) 进入。下面的例子让同一个合成 GQA 与 MoE 训练块分别在代表卡、等价类、全卡和局部窗口中执行。原始图没有损失、优化器和完整模型，下面的结果只对这个片段负责。
+
+### 6.1 可复跑的输入组合
+
+| 输入 | 代码读入的对象 | 需要提供的事实 |
+|---|---|---|
+| [study](../../examples/training_dag_precision.yaml) | `FidelityStudy` | 芯片、域带宽与无时长的 `operator_model`。图的卡数须在清单中。拒绝实测时长、拟合规则、已校准效率和 CA 捕获 |
+| [--graph](../../examples/training_dag_synthetic.yaml) | `Graph` | `rank` 为主卡，`positions` 为全部数据副本的总位置数，`groups` 给出有序成员。节点引用配方、层、阶段、流与依赖。支持 YAML、JSON 和 JSON.GZ |
+| [--ports](../../examples/training_dag_ports.yaml) | `PortModel` | 操作所属端口类别、TX/RX 方向与各路径容量。按每卡发往其他卡的有效载荷填桶，AR 已含两阶段。头与 Flit 补齐另计 |
+| [--schedule](../../examples/training_dag_joint.yaml) | `DagSchedule` | 流序、通知、组内汇合、生产者、预取队列、主机、控制、板内和网络。`physical` 要求 `full` 及端口配置，与 `windows` 互斥 |
+| [--workload](../../examples/training_dag_workload.yaml) | `WorkloadPlan` | 文档分段、按源卡统计的专家分配、激活保存与回迁。逐源异构收发矩阵需要完整物理组 |
+| [--iterations](../../examples/training_dag_iterations.yaml) | `Iterations` | 各步名称、输入和同步检查点字节、预取距离、可选的逐步负载。也可和 `workload` 一样内联到调度清单，同一项不能重复给出 |
+
+默认 `detailed` 打开八项机制。对同一张图做单项对照时，`--baseline` 全部关闭，`--mechanisms` 只启用列出的项。下面的 `base` 是保留详细机制的代表卡对照，包含有向端口，不能同时指定 `--baseline`。
+
+| 机制开关 | 对执行图或服务的影响 |
+|---|---|
+| `dataflow`、`staged` | 按数据流选择 GEMM 分块，按阶段细化融合注意力和专家计算 |
+| `primitives`、`part_stages` | 选择计算配方的细化子项，分别调度子项。`signals.after_part` 依赖分段 |
+| `buckets`、`ordering` | 保留各桶独立的就绪条件，加入 `ordered_after` 指定的附加顺序。FSDP 队列依赖分桶 |
+| `protocols`、`rendezvous` | 展开集合协议及就绪通知传播。有向端口同时要求 `protocols` 和 `buckets`。跨卡初始汇合另由 `ranks.sync_ops` 或 `ranks.sync_nodes` 指定 |
+
+```powershell
+$ErrorActionPreference = 'Stop'
+$py = '.\.venv\Scripts\python.exe'
+$tool = 'skills/supernode-modeling/scripts/run_training_dag.py'
+$study = 'examples/training_dag_precision.yaml'
+$graph = 'examples/training_dag_synthetic.yaml'
+$ports = 'examples/training_dag_ports.yaml'
+$out = 'outputs/architecture-sync'
+& $py -X utf8 $tool $study --graph $graph --ports $ports --levels L4 -o "$out/base"
+& $py -X utf8 $tool $study --graph $graph --ports $ports --schedule examples/training_dag_adaptive.yaml -o "$out/classes"
+& $py -X utf8 $tool $study --graph $graph --ports $ports --schedule examples/training_dag_joint.yaml --workload examples/training_dag_workload.yaml --iterations examples/training_dag_iterations.yaml -o "$out/joint"
+& $py -X utf8 skills/supernode-modeling/scripts/summarize_training_waits.py "$out/classes" "$out/joint"
+& $py -X utf8 $tool $study --graph $graph --ports $ports --schedule examples/training_dag_window.yaml --levels L4 -o "$out/window"
+& $py -X utf8 $tool $study --graph $graph --ports $ports --schedule examples/training_dag_physical.yaml --levels L4 -o "$out/fabric"
+```
+
+`base`、`classes`、`joint`、`window`、`fabric` 是不同的问题设置。`classes` 和 `joint` 省略级别时均运行 L0–L4，等待脚本只处理有调度事件的 L1–L4。上述两份清单同时改变了分组、负载和执行次数，直接相减不能说明哪项机制影响最大。第 04 篇给出只改一个因素的对照。
+
+### 6.2 从图到全局时钟
+
+```text
+run_training_dag.main → read_graph → results（逐级产生结果）
+├─ Compiler.__init__ → 单步 materialize 或多步 unroll
+├─ Compiler.run
+│  ├─ compile → _compute / _transfer → attach 流序、通知与 FSDP 队列
+│  ├─ expand_ranks → 按卡或等价类绑定负载、组成员和资源
+│  ├─ 按配置绑定物理路径、板内服务、主机链路、控制命令与提交队列
+│  ├─ L0 取资源下界，L1–L4 用 replay 推进事件并记录端口占用
+│  └─ activity → 可选 audit_schedule → 逐卡汇总与 iteration_stats
+└─ write_dag_report → 输入快照、各级证据与汇总
+```
+
+**第一步，展开结构。** [Compiler 初始化](../../supernode_sim/fidelity_dag.py)选择[单步负载生成](../../supernode_sim/fidelity_workload.py)或[多步展开](../../supernode_sim/fidelity_iterations.py)。多步先确定各步负载，再重映射节点、桶、流、信号和依赖。逐步的 `workload` 覆盖整份负载。`input_lookahead` 可取 0 或 1。输入与同步检查点复制只在显式提供 `host_links` 后建图。`staging_bytes` 是暂存容量，超限会报错。
+
+**第二步，编译调用。** `Compiler.compile` 按配方计算算力需求、访存字节和通信传输段，再为每次调用分配独立状态。每个图节点都有首末作业索引，默认由生产者最后一桶约束消费者第一桶。`deps` 是硬依赖，`ordered_after` 随 `ordering` 开启。配置 [signals](../../supernode_sim/fidelity_dag_schedule.py) 后可在启动、结束或指定子项完成时通知另一条流，原硬依赖仍然生效。
+
+以联合例中的 `producer=3, after_part=project, consumer=2, notify_cycles=40` 为例。QKV 投影完成后即可开始传递通知，生产者继续执行 `pack_cp`。接收方最早在 `part_record_s + 40 / compute.clock_hz` 之后满足该条件。ExpertAG 还需要其他前驱、可用缓冲和主机命令。核对的是原始节点号，多步图要联合 `iteration` 和重映射后的节点号查找。
+
+**第三步，确定权重和梯度生命周期。** [attach_queues](../../supernode_sim/fidelity_fsdp.py) 以 `gather / consume / release`、距离、槽数和字节预算约束预取。`reads.through_bucket` 允许某个消费者只等前几桶，释放仍需覆盖所有声明的读者。梯度桶可以由 `ready` 指定唯一生产者，或由 `contributions` 指定多个微批的全部贡献者。归约队列深度与副本归约滞后会改变允许同时在途的桶数。
+
+**第四步，确定参与卡与物理范围。** [rank 划分](../../supernode_sim/fidelity_ranks.py)支持手工 `mask`、自动 `adaptive` 和逐卡 `full`。`sync_ops` 选择一类集合，`sync_nodes` 精确到调用，按桶独立汇合。`communicators` 中同族各组必须等宽、互斥、覆盖全部卡，主卡所在组与图中顺序一致。`variants.replace` 改整类配方，`by_node` 只改指定节点。
+
+- [全图物理模式](../../supernode_sim/fidelity_physical.py)按[集合算法](../../supernode_sim/fidelity_physical_collectives.py)生成通信轮次。每条发送段同时消耗源 TX、目的 RX 和沿途共享容量。首轮能否独立启动与后续轮次等待是两个问题。物理路径不自动为每项操作增加初始全组屏障。
+- [局部物理窗口](../../supernode_sim/fidelity_dag_window.py)对指定 AG、RS 或 AR 按桶大小测算参与者同时就绪的各轮传输。使用组内从 0 起的编号。单轮要求各卡等载荷且同域，跨轮可换域。将各轮服务放回原调用，外层保留启动、到达差和资源竞争。检查 `physical_windows.csv`，避免把局部时长再加一遍。
+
+**第五步，推进共享资源。** [主机模型](../../supernode_sim/fidelity_host.py)按卡安排提交、Runtime 入队和有限描述符。提前准备的[控制命令](../../supernode_sim/fidelity_control.py)需要主机计划，剩余命令在汇合后争用控制引擎。命令不消耗数据端口。用 `host_ready_s` 与 `device_ready_s` 区分两侧约束，查看 `start_s`、`body_start_s`、`active_s` 和 `end_s` 确认进入流、汇合、活动与完成的相对时刻。
+
+[板内模型](../../supernode_sim/fidelity_board.py)为计算、通信和 DMA 绑定不同引擎、L2、NoC、HBM 方向及跨 die 资源。`ascend_out_scope` 默认按芯片计，避免把整片出口重复分给每颗 die。[显式缓存](../../supernode_sim/fidelity_residency.py)只为已声明的生产者与消费者扣除命中读量，写穿 HBM。[激活卸载](../../supernode_sim/fidelity_offload.py)还消耗主机链路和 DRAM，完整物理模式下同主机多卡共用预算。
+
+[争用调度器](../../supernode_sim/fidelity_contention.py)将各段资源工作量和独占服务下界一起交给速率分配器。对资源 `r`，所有活跃段的 `工作量 × 当前归一化进度速率` 之和不能超过该资源容量。每段的进度速率还受其独占时长约束。发生完成、通知或新工作就绪等事件时，按当前活动集合推进和更新分配。端口审计跟踪真正传输的区间，不能用两次调用的起止窗口相交替代。
+
+### 6.3 结果核查顺序
+
+| 核对项 | 具体字段与文件 | 应当满足的关系 |
+|---|---|---|
+| 结构可复跑 | 根目录 `graph.resolved.json.gz`、`schedule.resolved.json`、各级 `study.json`，另保留原始 `--ports` 文件 | 用已展开图重跑时不要重复追加 `--workload` 或 `--iterations`。原始负载审计在 `workload_audit.json` |
+| L0 范围 | `summary.json` 中 `basis=lower_bound`、`bound_scope`、`resource_bounds_s` | 检查是主卡还是全部代表类下界。L0 无真实事件等待和关键路径 |
+| 算子与通信 | `matrix_shapes.csv`、`recipes.json`、`rank_traffic.csv`、`rank_legs.csv` | 分阶段核对 M/N/K、精度、补齐和字节。全物理图中总 TX 与总 RX 净荷守恒，单卡不必收发对称 |
+| 局部和全局时间 | `rank_activity.csv`、`updates.csv` | 每行 `step_s = compute_only_s + overlap_s + single_exposed_s + multi_exposed_s + idle_s`。`global_step_s` 取最晚结束，连续更新 `elapsed_s` 之和与全局跨度一致 |
+| 初始等待覆盖 | `group_coverage.csv` → `rendezvous.csv` → `waits.csv`、`waits.json` | 按主卡 `cohort`、节点、组、桶关联。`one_class` 等情形下的空值保留为空，`phase_wait_s` 属于协议轮间等待 |
+| 归因与验证 | `mgraph_path.csv`、`mgraph_max_error_s`，按配置另查 `host.json`、`board.csv`、`offload.csv`、`l2_reuse.csv`、`ports/` | [audit_schedule](../../supernode_sim/fidelity_dag_schedule.py) 用争用后的时间复算依赖与流序。残差接近零表明模拟时钟自洽，预测准确度另用独立实测验证 |
+
+### 6.4 用已展开的图复跑
+
+沿用第 6.1 节的 PowerShell 变量。直接加载首轮输出的资源、图和调度配置，保留原始有向端口输入。工作量与多步拷贝已经写入图中。
+
+```powershell
+$dir = "$out/joint"
+& $py -B -X utf8 $tool "$dir/L4/study.json" --graph "$dir/graph.resolved.json.gz" --schedule "$dir/schedule.resolved.json" --ports $ports --levels L4 -o "$out/resolved"
+```
+
+本例从 29 个原始节点展开至 97 个节点。分桶后主卡 115 个事件，全卡共 920 个事件。重新加载后，图摘要、L4 全局总时长 787.7138 µs 和以下文件均应一致。核对 `updates.csv`、`rank_activity.csv`、`rank_events.csv`、`rank_legs.csv`、`mgraph_path.csv`、`group_coverage.csv` 和 `ports/ports.csv` 可以排查遗漏的同步、端口或生命周期约束。
+
+## 7. 仿真器复用与回归验证
+
+**跨级复用的边界。** 规则训练同次调用最多缓存 256 个网络样本。键包含流控模式、域、每轮净荷、有效速率、单向时延和对端数。L4 未切换信用机制的域可复用同参数 L3 样本，各调用重新填入级别和轮次。逐层图复用静态依赖。显式 DAG 首级展开负载与更新模板，后续各级沿用已展开图和调度结构，逐级计价、调度并写出。两条路径都要重求完成时刻和关键路径。
+
+**单次回放内的复用。** [引擎速率分配](../../supernode_sim/engine.py)针对独占与共享资源求解最大最小公平分配。DAG 只对顺序、需求、独占下界和权重一致的活跃流复用有限的速率结果。进度、就绪、队列和等待独立更新。[有向端口审计](../../supernode_sim/fidelity_port_audit.py)同时保留传输交集和饱和证据。L4 多卡回放也只在当前窗口内复用匹配的活动集合。
+
+**测量本机运行成本。** 以下命令使用同一组合成输入。第一条建立本机基准，第二条验证同一实现的可重复性。比较两份源码时，可在第一条命令给 `--implementation-root` 指定包含相同输入能力的旧版目录。
+
+```powershell
+$py = '.\.venv\Scripts\python.exe'
+& $py -X utf8 scripts/benchmark_training_dag.py -o outputs/architecture-sync/bench.json
+& $py -X utf8 scripts/benchmark_training_dag.py --compare outputs/architecture-sync/bench.json -o outputs/architecture-sync/recheck.json
+```
+
+[基准脚本](../../scripts/benchmark_training_dag.py)默认预热 1 次、测 5 次，`median_s` 覆盖 L4 编译、争用调度、MGraph 复核和端口审计，不含读入、摘要计算及报告导出。`prediction.step_s` 是被模拟的时间。比较时要求输入、Python、平台、预热与重复次数以及预测摘要全部一致。若要测规则模型跨级复用，应计整个 `run_training_fidelity` 调用，[单场景基准](../../scripts/benchmark_training_fidelity.py)只计逐个 `run_case`。
+
+同一版本两次运行得到的主机耗时比包含系统波动，不能据此声称优化收益。若要检查数值是否保持，优先看 `prediction` 中的事件、路径、分组与端口摘要，以及[固定的 20 个规则训练回归场景](../../tests/fixtures/training_fidelity.csv)。
 
 ### 维护与扩展时的测试位置
 
@@ -275,9 +393,9 @@ $tools = 'skills/supernode-modeling/scripts'
 
 ```powershell
 $checks = (Get-ChildItem tests -File |
-  Where-Object { $_.Name -match '^test_(fidelity.*|mgraph.*|training_fidelity|training_dag_cli|scale_algebra)\.py$' }).FullName
-$tempForChecks = 'outputs/architecture-check/pytest-' + [guid]::NewGuid().ToString('N')
-& $py -X utf8 -m pytest -q $checks --basetemp $tempForChecks
+  Where-Object { $_.Name -match '^test_(fidelity.*|mgraph.*|training_fidelity|training_dag.*|benchmark_training_dag|scale_algebra|engine_service_rates|l4_replay|pangu_schedule.*)\.py$' }).FullName
+$tempForChecks = 'outputs/architecture-sync/pytest-' + [guid]::NewGuid().ToString('N')
+& $py -B -X utf8 -m pytest -q $checks --basetemp $tempForChecks -o "cache_dir=$tempForChecks/cache"
 ```
 
 测试验证实现的一致性。要评价绝对预测误差，还需要同硬件、同框架、同计时边界的独立观测，详见[第 04 篇](04-design-rationale.md)。

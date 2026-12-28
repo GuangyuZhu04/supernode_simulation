@@ -121,7 +121,8 @@ flowchart TD
 
 假设 rank 0 的一个 token 选中的 6 个专家分布在本卡以及 rank 2、5、7 上。下图用两个远端代表其余目标卡，路由仅作示意。
 
-```sequenceDiagram
+```mermaid
+sequenceDiagram
     participant S as rank 0 的路由器
     participant A as 本卡专家
     participant B as rank 2 的专家
@@ -155,18 +156,38 @@ flowchart TD
 
 **用合成演示读一次第 4 步。** `demo` 为 8 卡写入指标，但只为 rank 0 和 1 生成示例 trace。`fit/training.csv` 中最慢的是 rank 7，用时 94 ms。`fit/steps.csv` 里代表已采集卡的是 rank 1，计算 65 ms、通信 21 ms、重叠 5 ms、未分类 7 ms，得到 `65 + 21 − 5 + 7 = 88 ms`。这两个数字描述不同的 rank 范围。判断谁拖慢全局时，应采集相关卡，必要时使用 `--profile-ranks all` 并与无 profiler 的训练对照。
 
-## 5. TorchTitan 训练与五级仿真的对照
+## 5. 从 TorchTitan 采集结果到训练仿真
 
-| TorchTitan 真正执行的事情 | `ascend950_titan` 自带的 L1 适配器 | 需要更细时使用什么 |
+**仓内训练配方仍用 TorchTitan 0.3.0 和 TorchTitan-NPU `c787b59e`。** `run.py profile` 和 `all` 默认生成专用 L1 预测。若要解释哪张卡拖慢了某个梯度桶，或者路由变化如何影响下一步，要另建[训练 DAG 联合调度](../../skills/supernode-modeling/references/training-execution.md)的输入。采集脚本不会自动生成这张图。
+
+### 5.1 先确定已有预测能回答什么
+
+[专用 L1 适配器](../../ascend950_titan/tools/simulate.py)用同一份 `Workload` 和 [950DT 假设速率](../../ascend950_titan/config/950dt.json) 估计均衡代表卡的一个训练步。计算分稠密与共享、注意力、路由专家和 Adam 四族。主干 GEMM 计重算，输出头只计正常前反向。通信计两次稠密 BF16 权重汇聚、FP32 梯度归约分片，以及每层前向、重算、反向共六次 EP 逻辑传输。只允许稠密 AG 与稠密计算重叠。它复用轨迹导出模块，未调用通用分级调度器。结果中的 `capacity_checked=false` 表示仅估了状态预算，实际能否运行还需核对设备峰值、工作区和临时分配。
+
+规则、均衡的 MoE 布局可另用 [`training-fidelity`](../../skills/supernode-modeling/references/training-fidelity.md) 比较 L0–L4，用 `operator_model` 区分形状、精度和阶段，加 `--mgraph` 研究按层预取和跨卡到达差。遇到压缩 KV 的生成与复用、分块输出头、局部打包和裁剪等具体实现，应在图里显式保留相应工作和依赖。可用[专家分片探针](../../ascend950_titan/tools/probe_expert_step.py)核对本地工作量，测得的独占耗时不能直接加到整步上。详见[框架差异分析](../training-fidelity/issue5-framework.md)。
+
+### 5.2 怎样把证据转成无时长训练 DAG
+
+用 [`run_training_dag.py`](../../skills/supernode-modeling/scripts/run_training_dag.py) 做预测时，从配置和轨迹提取结构、顺序与工作量。资源清单提供硬件、速率假设和无校准规则的 `operator_model`。实测时间单独留作验证，不能把 `fit/calibration.json` 的倍率写成图中节点时长。
+
+| 能核实的证据 | 对应输入 | 本配方的核对重点 |
 |---|---|---|
-| 分角色前向、重算、dX、dW 和分块损失 | 按稠密与共享、注意力、路由专家、Adam 四族估时。主干 GEMM 计重算，输出头另按正常前反向计费 | `operator_model` 按形状与阶段计时。真实异构层和分块输出头需要显式结构对齐 |
-| 稠密 AG/RS、专家路由与反向交换 | 每层将前向、重算、反向折算为六次 EP 逻辑传输。只给稠密 AG 和稠密计算设置预取重叠 | `--mgraph` 研究按层预取和跨卡到达偏差，训练 DAG 描述通信桶、多流和端口 |
-| 专家行数偏斜、局部打包、裁剪、优化器 | 均衡代表卡，Adam 使用聚合工作量，不能单独还原每一次格式转换或主机等待 | 逐卡 trace、[专家分片探针](../../ascend950_titan/tools/probe_expert_step.py)及[框架差异分析](../training-fidelity/issue5-framework.md) |
-| 模型能否加载和完成一步 | 只给状态预算，`capacity_checked=false` | 以实际设备峰值、临时区和分配记录验证容量 |
+| `run.json`、模型配方、算子形状和精度 | [`--graph`](../../supernode_sim/fidelity_dag.py) 的 `positions`、`groups`、`recipes`、`nodes`、`deps` | 默认整步 16,384 个位置。分开描述输出头的 8 个分块、主干重算、dX、dW 和更新。专家分片组宽为 1，省去跨卡专家 AG/RS，保留本地转换 |
+| 已核对的流序、事件通知、权重使用者、梯度生产者和桶字节 | [`--schedule`](../../supernode_sim/fidelity_dag_schedule.py) 的 `fifo_streams`、`signals`、`prefetch`、`reductions` | 输出头分块可共享已经聚合的权重。先核对末次读取和实际归约点，避免按块重复计费。用 `sync_nodes` 标出确实需要全组汇合的调用 |
+| 逐卡通信组、设备放置、实际环序和端口共享关系 | `ranks.communicators`、`ranks.mode: full`、`physical` 和 `--ports` | 单机 8 卡不能照搬示例的跨机柜布线。主机提交、运行时队列和板内搬运另用 `host`、`control`、`board` 描述。仅凭未分类时间无法推断队列或带宽 |
+| 文档边界、逐源专家计数、激活迁移记录 | [`--workload`](../../supernode_sim/fidelity_workload.py) 的 `packing`、`expert_flows`、`activations` | 默认连续文本不能按换行推断注意力隔离。FullAC 只说明重算，启用激活卸载还需明确保存、回迁、消费和主机链路 |
+| 各步实际负载、输入传输和同步复制 | [`--iterations`](../../supernode_sim/fidelity_iterations.py) 的 `updates` | 每步可复用或完整替换负载。输入最多提前一步。复制需提供 `host_links`。`input_bytes` 计主机到设备的输入，`checkpoint_bytes` 只计回传主机的同步复制，不含落盘 |
 
-[专用适配器](../../ascend950_titan/tools/simulate.py) 按 [950DT 假设参数](../../ascend950_titan/config/950dt.json) 直接计算 BF16 等价阶段，并复用分级引擎的轨迹导出。它没有调用通用 `training-fidelity` 的全局调度器。通用 L1–L4 的结果也可交给 `trace_fit.py` 对照，前提是两端工作量与时间边界一致。[Issue #5](../training-fidelity/issue5-round2.md) 的 CP=2 和按原层号选层，与本地 CP=1、只取前缀的配方不同。
+**以第 3 节的专家路由为例。** 若要逐层还原默认 8 卡的实际路由，每层需要一张 `8 × 384` 的 `assignments` 表。每行按源卡统计分给各专家的次数，合计 12,288，包含本地选择。按专家归属汇总后，同一张表决定本地分组矩阵的行数和跨卡 AllToAllV 的收发行数。用 `to_experts` 和 `to_sources` 指定方向，再用 `bytes_per_row` 把远端行数换成传输字节。这条路径需要完整物理模式。若只有 rank 0 的通信时间或整组平均量，就无法恢复这张表。应补采路由计数，或把均衡与偏斜分别列为假设。
 
-### 本地快速体验
+### 5.3 用同一计时边界验证
+
+- **专用 L1 和通用分级结果**可用 [`trace_fit.py`](../../ascend950_titan/tools/trace_fit.py) 对照。它读取带 `training.step` 标记的 L1–L4 轨迹，也能按 rank 和步号读取原生 `simulate --full-detail` 的训练时间线。L0 只给下界。拟合与留出按完整步划分，保留原始预测。
+- **联合 DAG** 的[导出器](../../supernode_sim/fidelity_dag_export.py)在 `timeline.json` 展示主卡活动，缺少上述整步标记，不能直接交给 `trace_fit.py --sim`。多卡时用 `rank_events.csv`、`rendezvous.csv` 和 `mgraph_path.csv` 查等待与关键路径。连续更新看 `updates.csv` 的 `elapsed_s` 和 `last_rank`。相邻两次全局最晚结束时刻之差，与各卡独立计时后取最大值可能不同。对照 `TrainStep#N` 时应排除标记外的检查点复制。
+
+[联合示例](../../examples/training_dag_synthetic.yaml)只有一个合成训练块，省略损失和优化器。[Issue #5](../training-fidelity/issue5-round2.md) 使用 CP=2 和按原层号选层，仓内配方使用 CP=1 和前缀裁层。这些结果及其他模型的调度验证均不能证明本配方的预测精度。
+
+### 5.4 本地快速体验
 
 在仓库根目录运行下列 PowerShell 命令。两条都不需要 NPU，也不会启动真实训练或下载权重。
 
