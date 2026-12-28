@@ -1,14 +1,16 @@
 # 超节点流量仿真系统整体架构设计
 
+[文档目录](../README.md) · [项目首页](../../README.md)
+
 系统通过 `supernode-modeling` skill、CLI / Python API 和本地 Web 工作台接入同一 `supernode_sim` 数值内核，将模型、负载、并行策略与 SU/SO 拓扑编译为资源事件图，分析存储、计算、通信需求及 SLO。整体采用“交互与任务编排 + 严格配置 + 统一事件语义 + 全图下界 / 离散事件执行 / 受限结构化流式执行 + 可追溯报告”的分层架构。
 
 设计基线：当前仓库实现；更新日期：2026-11-03；引擎版本：`0.1.0`；配置与结果 schema：`1.0`。适用读者为模型与网络架构分析人员、仿真引擎开发者和 Skill 维护者。第 11 节列出演进建议，其余章节描述当前能力及使用约束。
 
 配套文件：[函数级仿真流程图](simulation-function-flows.md)。图中区分真实函数调用、函数内部控制流和运行时事件依赖；各张图也提供独立 `.mmd` 源文件。
 
-大规模均衡 MoE 训练采用独立的 `training-fidelity` 入口。[L0–L4 分级训练仿真实现方案](training-fidelity/README.md) 说明如何用代表卡、重复层和局部采样推算整步，以及各级与原生逐事件仿真的适用边界。
+大规模均衡 MoE 训练采用独立的 `training-fidelity` 入口。[L0–L4 分级训练仿真实现方案](../training-fidelity/README.md) 说明如何用代表卡、重复层和局部采样推算整步，以及各级与原生逐事件仿真的适用边界。
 
-本文与仓库中的 [supernode-modeling skill](../skills/supernode-modeling/SKILL.md) 及当前源码同步，覆盖请求级服务、子算子展开、环境/拓扑约束校准、逐流 ECMP、多进程搜索、流式投机、时延拆解和训练 FLOPs 账本。完整流程见配套的 18 张主流程图与 3 张算子案例图；普通固定 batch、请求级服务与流式摘要的输入、指标及导出边界分别说明。
+本文与仓库中的 [supernode-modeling skill](../../skills/supernode-modeling/SKILL.md) 及当前源码同步，覆盖请求级服务、子算子展开、环境/拓扑约束校准、逐流 ECMP、多进程搜索、流式投机、时延拆解和训练 FLOPs 账本。完整流程见配套的 18 张主流程图与 3 张算子案例图；普通固定 batch、请求级服务与流式摘要的输入、指标及导出边界分别说明。
 
 ## 1. 整体定位
 
@@ -16,11 +18,11 @@
 
 `supernode-modeling` skill 是面向使用者的编排和解释层：收集参数、选择场景、调用命令、检查输出、解释假设。数值计算由 Python 包执行。Skill 目录没有独立仿真引擎。仓库另提供仅绑定本机的 HTTP 工作台，任务由独立、可取消的 Python worker 运行同一引擎；不提供远程 worker 协议。
 
-父 skill 可接收独立 topology spec，包含 SU 结构、SO 域的 SU 成员分区与有向域间链路。嵌套子 skill [`supernode-topology`](../skills/supernode-modeling/subskills/supernode-topology/SKILL.md) 将自然语言转为规范，`build_topology.py` 编译成原生显式图，再进入同一 `Config` / `Topology` / 数值执行流程。它是配置生成器，不是另一套流量仿真器。生成的 `routing_policy: su_so` 防止 NPU 通信经其他链路类别绕行；旧显式图默认仍用 `shortest_hop`。
+父 skill 可接收独立 topology spec，包含 SU 结构、SO 域的 SU 成员分区与有向域间链路。嵌套子 skill [`supernode-topology`](../../skills/supernode-modeling/subskills/supernode-topology/SKILL.md) 将自然语言转为规范，`build_topology.py` 编译成原生显式图，再进入同一 `Config` / `Topology` / 数值执行流程。它是配置生成器，不是另一套流量仿真器。生成的 `routing_policy: su_so` 防止 NPU 通信经其他链路类别绕行；旧显式图默认仍用 `shortest_hop`。
 
 ### 1.1 设计目标与问题闭环
 
-系统承接[超节点网络需求建模草稿](supernode-network-requirements.md)中的“硬件形态 → 场景 → 模型与特性 → SLO → 存储 / 通信 / 计算约束”流程，并将分析结果反馈到硬件、并行布局或优化特性选择。
+系统承接[超节点网络需求建模草稿](../network/supernode-network-requirements.md)中的“硬件形态 → 场景 → 模型与特性 → SLO → 存储 / 通信 / 计算约束”流程，并将分析结果反馈到硬件、并行布局或优化特性选择。
 
 | 目标 | 具体交付 | 判断依据 |
 |---|---|---|
@@ -32,7 +34,7 @@
 
 原始需求中的 Agentic Serving 在线调度和 expert offload 尚未形成当前执行模型。PD 分离支持固定 batch 的独立双池与同 TP/EP 布局交接；投机推理支持显式成本与接受数驱动的同步 batch 轮次模型，不复现具体 DSpark 算法。当前训练分析针对声明的训练步与执行策略。
 
-可选特性输入采用顶层 `features` 或 CLI `--features`：`features.resolve_feature_input` 在严格配置验证前展开为 canonical 字段，重复字段冲突会报错，resolved config 不保留输入简写。`feature_catalog` 给出能力清单，`build_feature_plan` 写入结果和报告。完整字段及可重跑小示例见 [features 说明](../skills/supernode-modeling/references/features.md)。
+可选特性输入采用顶层 `features` 或 CLI `--features`：`features.resolve_feature_input` 在严格配置验证前展开为 canonical 字段，重复字段冲突会报错，resolved config 不保留输入简写。`feature_catalog` 给出能力清单，`build_feature_plan` 写入结果和报告。完整字段及可重跑小示例见 [features 说明](../../skills/supernode-modeling/references/features.md)。
 
 `disaggregated.build_disaggregated` 复用 Builder 的 prefill/decode 阶段构图，保留全物理拓扑并增加状态/token ID 交接事件；两池各有常驻权重，源状态在传输完成后释放。`megakernel.apply_megakernel` 在 kernel 校准之前融合合法局部链，保留工作量和保守内存生命周期，另报实际匹配覆盖；无匹配不改变性能。两者当前仅用于普通图，不在 streaming 中静默降级。
 
@@ -104,34 +106,34 @@ flowchart TB
 
 | 层次 | 文件 / 目录 | 主要职责与接口 |
 |---|---|---|
-| Skill 编排 | [`skills/supernode-modeling/SKILL.md`](../skills/supernode-modeling/SKILL.md) | 定位引擎、选资料、形成可重跑配置、先校验再计算、解释口径 |
-| Skill 使用资料 | [`references/`](../skills/supernode-modeling/references/) | configuration、training、inference、topology、memory-breakdown、feedback、frontend、resource-usage 与 ascend950-kimi-k3 等说明 |
-| 前端启动器 | [`launch_frontend.py`](../skills/supernode-modeling/scripts/launch_frontend.py) | 查找引擎/解释器、预检依赖与静态资源、复用或隐藏启动本地服务，返回实际输入页 URL |
-| Skill 展示元数据 | [`agents/openai.yaml`](../skills/supernode-modeling/agents/openai.yaml) | 展示名称、简介和默认提示词；不实现任务调度 |
-| 拓扑子 Skill | [`subskills/supernode-topology/`](../skills/supernode-modeling/subskills/supernode-topology/) | 生成独立 topology spec、原生 hardware / 场景、成员表与拓扑图 |
-| 拓扑编译器 | [`build_topology.py`](../skills/supernode-modeling/subskills/supernode-topology/scripts/build_topology.py) | `TopologySpec`、`compile_topology()`；校验域划分、生成有向链路与共享瓶颈、合并 base 场景 |
-| 配置与输入 | [`config.py`](../supernode_sim/config.py) | Pydantic 类型/交叉约束、YAML/JSON、校准合并、HF 模型片段导入 |
-| 命令入口 | [`cli.py`](../supernode_sim/cli.py)、[`__main__.py`](../supernode_sim/__main__.py) | `snmodel` 与 `python -m supernode_sim`，命令分派、退出码和报告落盘 |
-| 分析编排 | [`analysis.py`](../supernode_sim/analysis.py) | `compile_graph()`、`graph_estimate()`、`run()`、指标与 SLO、设备需求 |
-| 本地 Web | [`web.py`](../supernode_sim/web.py)、[`web_static/`](../supernode_sim/web_static/) | loopback HTTP、配置编辑/校验、单活动任务、状态/日志/产物查询与取消 |
-| 数值工作进程 | [`web_worker.py`](../supernode_sim/web_worker.py) | 重校验输入快照；分派普通分析或服务仿真，分别导出并生成有界 UI 摘要 |
-| 请求级服务 | [`serving.py`](../supernode_sim/serving.py)、[`serving_report.py`](../supernode_sim/serving_report.py) | 独立 ServingSpec、显式 arrival、非抢占 FCFS 成批、隔离实例、相对时钟与请求级报告 |
-| 模型组件 | [`components.py`](../supernode_sim/components.py) | 形状参数清单、优化器状态、activation、MLA/KDA/AttnRes 状态公式 |
-| 结构化构图 | [`structured.py`](../supernode_sim/structured.py) | `Builder` 将显式组件结构编译为训练/推理事件图 |
-| 参数预算构图 | [`training.py`](../supernode_sim/training.py)、[`inference.py`](../supernode_sim/inference.py) | 未提供 architecture 时，使用声明的参数预算和粗粒度层算子构图 |
-| 拓扑映射 | [`topology.py`](../supernode_sim/topology.py)、[`routing.py`](../supernode_sim/routing.py)、[`moe_wire.py`](../supernode_sim/moe_wire.py) | 设备/链路/I/O 共享资源、确定性最短路或逐流 ECMP、非对称 MoE payload 与 collective 展开 |
-| 中间表示 / 执行 | [`core.py`](../supernode_sim/core.py)、[`engine.py`](../supernode_sim/engine.py) | 统一 Graph 数据结构；确定性的多资源离散事件调度 |
-| 子算子与形状 | [`operator_trace.py`](../supernode_sim/operator_trace.py)、[`kernel_workload.py`](../supernode_sim/kernel_workload.py) | 受结构与负载选择器约束的串行子算子、GEMM M/N/K、启动与局部 workspace |
-| Kernel 校准 | [`calibration.py`](../supernode_sim/calibration.py) | 精确工作量及可选环境/结构约束匹配，服务时间与启动分开，保留资源争用 |
-| Collective 校准 | [`collective_calibration.py`](../supernode_sim/collective_calibration.py) | exact profile 优先、同环境响应曲线区间内插值；签名锁定拓扑、rank 和 peer 比例 |
-| 指标归因 | [`latency_breakdown.py`](../supernode_sim/latency_breakdown.py)、[`training_accounting.py`](../supernode_sim/training_accounting.py) | 请求关键依赖路径时延拆解；训练按 phase/role/dtype 区分模型、重算、优化器和辅助工作 |
-| 内存归因 | [`memory_breakdown.py`](../supernode_sim/memory_breakdown.py) | 回放有序内存日志，计算组件×状态、池峰值和集群并发峰值 |
-| 搜索与扫描 | [`search.py`](../supernode_sim/search.py)、[`parallel.py`](../supernode_sim/parallel.py) | 有限枚举、必要条件剪枝；ordered_map 在独立进程中评估候选并按原顺序收集 |
-| 推理反馈搜索 | [`feedback.py`](../supernode_sim/feedback.py)、[`feedback_report.py`](../supernode_sim/feedback_report.py) | 固定模型/硬件的 TP/EP/SP × 输入长度 × batch 联合穷举、SLO、最优候选与前沿 |
-| 结构化流式执行 | [`streaming.py`](../supernode_sim/streaming.py) | structured inference、DP=PP=1，按组件/层/token barrier 执行小图并保留持久状态 |
-| 缓存预算 | [`cache.py`](../supernode_sim/cache.py) | `BoundedCache` 的 LRU、Python 对象计量预算与条目上限；供时序及路由复用 |
-| 输出 | [`report.py`](../supernode_sim/report.py) | 中文报告、结构化结果、CSV、Trace；大图明细精简与导出清单 |
-| 大实验辅助 | [`scripts/run_reference_experiment.py`](../scripts/run_reference_experiment.py) | 进度、完成态仿真检查点、流式重读与继续导出 |
+| Skill 编排 | [`skills/supernode-modeling/SKILL.md`](../../skills/supernode-modeling/SKILL.md) | 定位引擎、选资料、形成可重跑配置、先校验再计算、解释口径 |
+| Skill 使用资料 | [`references/`](../../skills/supernode-modeling/references/) | configuration、training、inference、topology、memory-breakdown、feedback、frontend、resource-usage 与 ascend950-kimi-k3 等说明 |
+| 前端启动器 | [`launch_frontend.py`](../../skills/supernode-modeling/scripts/launch_frontend.py) | 查找引擎/解释器、预检依赖与静态资源、复用或隐藏启动本地服务，返回实际输入页 URL |
+| Skill 展示元数据 | [`agents/openai.yaml`](../../skills/supernode-modeling/agents/openai.yaml) | 展示名称、简介和默认提示词；不实现任务调度 |
+| 拓扑子 Skill | [`subskills/supernode-topology/`](../../skills/supernode-modeling/subskills/supernode-topology/) | 生成独立 topology spec、原生 hardware / 场景、成员表与拓扑图 |
+| 拓扑编译器 | [`build_topology.py`](../../skills/supernode-modeling/subskills/supernode-topology/scripts/build_topology.py) | `TopologySpec`、`compile_topology()`；校验域划分、生成有向链路与共享瓶颈、合并 base 场景 |
+| 配置与输入 | [`config.py`](../../supernode_sim/config.py) | Pydantic 类型/交叉约束、YAML/JSON、校准合并、HF 模型片段导入 |
+| 命令入口 | [`cli.py`](../../supernode_sim/cli.py)、[`__main__.py`](../../supernode_sim/__main__.py) | `snmodel` 与 `python -m supernode_sim`，命令分派、退出码和报告落盘 |
+| 分析编排 | [`analysis.py`](../../supernode_sim/analysis.py) | `compile_graph()`、`graph_estimate()`、`run()`、指标与 SLO、设备需求 |
+| 本地 Web | [`web.py`](../../supernode_sim/web.py)、[`web_static/`](../../supernode_sim/web_static/) | loopback HTTP、配置编辑/校验、单活动任务、状态/日志/产物查询与取消 |
+| 数值工作进程 | [`web_worker.py`](../../supernode_sim/web_worker.py) | 重校验输入快照；分派普通分析或服务仿真，分别导出并生成有界 UI 摘要 |
+| 请求级服务 | [`serving.py`](../../supernode_sim/serving.py)、[`serving_report.py`](../../supernode_sim/serving_report.py) | 独立 ServingSpec、显式 arrival、非抢占 FCFS 成批、隔离实例、相对时钟与请求级报告 |
+| 模型组件 | [`components.py`](../../supernode_sim/components.py) | 形状参数清单、优化器状态、activation、MLA/KDA/AttnRes 状态公式 |
+| 结构化构图 | [`structured.py`](../../supernode_sim/structured.py) | `Builder` 将显式组件结构编译为训练/推理事件图 |
+| 参数预算构图 | [`training.py`](../../supernode_sim/training.py)、[`inference.py`](../../supernode_sim/inference.py) | 未提供 architecture 时，使用声明的参数预算和粗粒度层算子构图 |
+| 拓扑映射 | [`topology.py`](../../supernode_sim/topology.py)、[`routing.py`](../../supernode_sim/routing.py)、[`moe_wire.py`](../../supernode_sim/moe_wire.py) | 设备/链路/I/O 共享资源、确定性最短路或逐流 ECMP、非对称 MoE payload 与 collective 展开 |
+| 中间表示 / 执行 | [`core.py`](../../supernode_sim/core.py)、[`engine.py`](../../supernode_sim/engine.py) | 统一 Graph 数据结构；确定性的多资源离散事件调度 |
+| 子算子与形状 | [`operator_trace.py`](../../supernode_sim/operator_trace.py)、[`kernel_workload.py`](../../supernode_sim/kernel_workload.py) | 受结构与负载选择器约束的串行子算子、GEMM M/N/K、启动与局部 workspace |
+| Kernel 校准 | [`calibration.py`](../../supernode_sim/calibration.py) | 精确工作量及可选环境/结构约束匹配，服务时间与启动分开，保留资源争用 |
+| Collective 校准 | [`collective_calibration.py`](../../supernode_sim/collective_calibration.py) | exact profile 优先、同环境响应曲线区间内插值；签名锁定拓扑、rank 和 peer 比例 |
+| 指标归因 | [`latency_breakdown.py`](../../supernode_sim/latency_breakdown.py)、[`training_accounting.py`](../../supernode_sim/training_accounting.py) | 请求关键依赖路径时延拆解；训练按 phase/role/dtype 区分模型、重算、优化器和辅助工作 |
+| 内存归因 | [`memory_breakdown.py`](../../supernode_sim/memory_breakdown.py) | 回放有序内存日志，计算组件×状态、池峰值和集群并发峰值 |
+| 搜索与扫描 | [`search.py`](../../supernode_sim/search.py)、[`parallel.py`](../../supernode_sim/parallel.py) | 有限枚举、必要条件剪枝；ordered_map 在独立进程中评估候选并按原顺序收集 |
+| 推理反馈搜索 | [`feedback.py`](../../supernode_sim/feedback.py)、[`feedback_report.py`](../../supernode_sim/feedback_report.py) | 固定模型/硬件的 TP/EP/SP × 输入长度 × batch 联合穷举、SLO、最优候选与前沿 |
+| 结构化流式执行 | [`streaming.py`](../../supernode_sim/streaming.py) | structured inference、DP=PP=1，按组件/层/token barrier 执行小图并保留持久状态 |
+| 缓存预算 | [`cache.py`](../../supernode_sim/cache.py) | `BoundedCache` 的 LRU、Python 对象计量预算与条目上限；供时序及路由复用 |
+| 输出 | [`report.py`](../../supernode_sim/report.py) | 中文报告、结构化结果、CSV、Trace；大图明细精简与导出清单 |
+| 大实验辅助 | [`scripts/run_reference_experiment.py`](../../scripts/run_reference_experiment.py) | 进度、完成态仿真检查点、流式重读与继续导出 |
 | 场景与证据 | `examples/`、`profiles/hardware/`、`docs/sources/`、`tests/` | 合成场景、参考硬件片段、公开来源快照、回归测试 |
 
 运行依赖为 Python 3.11+、Pydantic 2 和 PyYAML；测试依赖 pytest。`profiles/hardware/` 是参考数据文件，`load_config()` 不会仅凭硬件名称自动查找或继承 profile；实际值必须进入场景配置，或通过 `calibration` 的 hardware 覆盖合并。
@@ -235,7 +237,7 @@ Graph 本身是内存中的 Python 数据结构，当前没有独立的图文件
 
 当前 optimizer 在该步 backward 及同步依赖满足后执行，不与 backward 重叠。`inflight_components_per_rank` 的窗口控制位于结构化 optimizer；参数预算版训练未实现该窗口。两条路径共用资源执行器，但不能据此假设所有执行特性等价。
 
-两条训练路径都支持有界 FSDP 多层预取和异步 PP 发送。接收方等待对应微批到达，发送方依 `overlap_pipeline_p2p` 决定能否先推进本地计算。梯度同步可与后续层反向重叠。实际时延取决于拓扑、通信槽、HBM 和可选的流量权重。[训练参数与结果口径](../skills/supernode-modeling/references/training.md)
+两条训练路径都支持有界 FSDP 多层预取和异步 PP 发送。接收方等待对应微批到达，发送方依 `overlap_pipeline_p2p` 决定能否先推进本地计算。梯度同步可与后续层反向重叠。实际时延取决于拓扑、通信槽、HBM 和可选的流量权重。[训练参数与结果口径](../../skills/supernode-modeling/references/training.md)
 
 ### 5.2 推理
 
@@ -268,7 +270,7 @@ Graph 本身是内存中的 Python 数据结构，当前没有独立的图文件
 
 算子级仿真的核心是**把每次算子调用表示为带形状、工作量、依赖和资源需求的事件，再由统一执行器求出完成时间**。Python 引擎不会执行真实 GEMM，也不运行模型权重；它执行的是工作量与资源的时序模型。外部 NPUSim 的周期信息作为校准证据导入，系统级调度仍由本项目完成。
 
-独立图：[00a-operator-architecture.mmd](diagrams/00a-operator-architecture.mmd)。箭头表示数据交付与处理关系；流式路径跳过图中的 megakernel，按 chunk 使用相同展开、校准与执行逻辑。
+独立图：[00a-operator-architecture.mmd](../diagrams/00a-operator-architecture.mmd)。箭头表示数据交付与处理关系；流式路径跳过图中的 megakernel，按 chunk 使用相同展开、校准与执行逻辑。
 
 ```mermaid
 flowchart TB
@@ -388,7 +390,7 @@ NPUSim 的 CA `kernel_total_clocks / (frequency_ghz × 1e9)` 已表达一个 lau
 3. `simulation` 与报告：资源工作量是否守恒，workspace 是否按期释放，峰值是否可容纳，关键路径为何改变。
 4. 同条件留出观测：分别比较 step time、TTFT、TPOT 与覆盖范围；trace 更细、覆盖更多或 synthetic 一致性均不能直接证明实机误差下降。
 
-配套流程的 [第 16 节](simulation-function-flows.md#16-子算子展开融合与-kernel-校准) 给出三个完整案例：训练六 GEMM 反向拆分、prefill/decode 分阶段绑定、NPUSim CA 窗口导入，包含文件、命令、本次复跑结果和检查项。案例全部为 synthetic；外部设计参考及与 ASTRA-sim、SimAI/AICB、Vidur 的映射见 [reference-simulators.md](../skills/supernode-modeling/references/reference-simulators.md)，NPUSim 的固定源码来源见 [npu-simulator.md](../skills/supernode-modeling/references/npu-simulator.md)。
+配套流程的 [第 16 节](simulation-function-flows.md#16-子算子展开融合与-kernel-校准) 给出三个完整案例：训练六 GEMM 反向拆分、prefill/decode 分阶段绑定、NPUSim CA 窗口导入，包含文件、命令、本次复跑结果和检查项。案例全部为 synthetic；外部设计参考及与 ASTRA-sim、SimAI/AICB、Vidur 的映射见 [reference-simulators.md](../../skills/supernode-modeling/references/reference-simulators.md)，NPUSim 的固定源码来源见 [npu-simulator.md](../../skills/supernode-modeling/references/npu-simulator.md)。
 
 ## 6. 拓扑、下界与离散事件执行
 
@@ -427,7 +429,7 @@ SU 支持 full mesh、ring、mesh、Clos / Fat-tree 等配置；SO 支持其规�
 
 MoE dispatch/combine 分别使用 `precision.moe_dispatch/moe_combine` 及 metadata 字节。`select_collective_timing_scope()` 优先选可用的 activation_collective 全调用边界，覆盖 pack→网络→unpack；否则尝试 transport，保留转换成本。`complete_collective_profile()` / `apply_collective_profile()` 先匹配 exact profile，再尝试 `collective_models` 同条件响应曲线：只在已测 payload 范围内精确取点或线性插值，范围外回退。硬件/环境、算法、物理 rank、路由与 peer 比例、shape/format 不符时不能外推。
 
-校准保留原传输及争用，完成时间必须同时满足物理执行与服务时间约束，不能将慢物理路径裁短。`model_metadata.collective_calibration` 区分 exact/interpolated/out_of_range、unmatched 与 physical_limited；旧无适用签名的记录标为 unguarded。校准包生成及留出流程见 [多环境适配](../skills/supernode-modeling/references/ascend-runtime-adaptation.md)，不同环境分别拟合，不把公开估算或 synthetic 验证当作实测误差。
+校准保留原传输及争用，完成时间必须同时满足物理执行与服务时间约束，不能将慢物理路径裁短。`model_metadata.collective_calibration` 区分 exact/interpolated/out_of_range、unmatched 与 physical_limited；旧无适用签名的记录标为 unguarded。校准包生成及留出流程见 [多环境适配](../../skills/supernode-modeling/references/ascend-runtime-adaptation.md)，不同环境分别拟合，不把公开估算或 synthetic 验证当作实测误差。
 
 流量有不同视图：`transport_payload_bytes` 是展开后的传输 payload 总量；`physical_bytes_by_domain` 是沿路逐跳字节量；semantic（如 dispatch/combine）与 collective（如 all-to-all-v）是同一 payload 的不同分类，不能再相加。
 
@@ -454,11 +456,11 @@ MoE dispatch/combine 分别使用 `precision.moe_dispatch/moe_combine` 及 metad
 
 默认模式的事件同时占用多个资源，kernel 计算和访存服务时间采用 roofline 最大项。仅共享单链路的不同大小流会先获得相同 byte/s。
 
-对于规则 MoE 大规模训练，[`training-fidelity`](../skills/supernode-modeling/references/training-fidelity.md) 在创建逐卡事件图之前选择独立的规模推算路径。它将输入、输出和中间层折叠为不超过三个模板。完整组内的同域对数使用周期分解与欧几里得整数求和。在固定样本预算下，L0–L4 均无需为每张卡、每个专家或每个数据包分配对象。L2–L4 的代表矩阵和消息服务时间进入与 L1 相同的分块及预取模型，`phase_graph` 展示等效阶段依赖。L4 的向量发射、HBM、跨 Die 和信用流控是机制近似。原生引擎与分级路径的明细粒度不同，规模推算仅适用于给定的均衡假设。
+对于规则 MoE 大规模训练，[`training-fidelity`](../../skills/supernode-modeling/references/training-fidelity.md) 在创建逐卡事件图之前选择独立的规模推算路径。它将输入、输出和中间层折叠为不超过三个模板。完整组内的同域对数使用周期分解与欧几里得整数求和。在固定样本预算下，L0–L4 均无需为每张卡、每个专家或每个数据包分配对象。L2–L4 的代表矩阵和消息服务时间进入与 L1 相同的分块及预取模型，`phase_graph` 展示等效阶段依赖。L4 的向量发射、HBM、跨 Die 和信用流控是机制近似。原生引擎与分级路径的明细粒度不同，规模推算仅适用于给定的均衡假设。
 
-启用 [`hardware.packet_simulation`](../skills/supernode-modeling/references/packet-simulation.md) 后，`Topology.transfer` 按每条消息的包数计入逐跳包头，并保留端点有效字节。`PacketNetwork` 按物理有向链路管理 FIFO，在 `engine.simulate` 同一时钟上将每条链路的队首提交给共享资源求解器。每跳发完后经历传播延迟，再排下一跳。原传输从准入到最后交付一直占用缓冲和槽位。逐跳明细独立于父事件时间线，`estimate.packet_plan` 预估次数，`simulation.packet_simulation` 汇总实际排队和发送量。
+启用 [`hardware.packet_simulation`](../../skills/supernode-modeling/references/packet-simulation.md) 后，`Topology.transfer` 按每条消息的包数计入逐跳包头，并保留端点有效字节。`PacketNetwork` 按物理有向链路管理 FIFO，在 `engine.simulate` 同一时钟上将每条链路的队首提交给共享资源求解器。每跳发完后经历传播延迟，再排下一跳。原传输从准入到最后交付一直占用缓冲和槽位。逐跳明细独立于父事件时间线，`estimate.packet_plan` 预估次数，`simulation.packet_simulation` 汇总实际排队和发送量。
 
-计算侧可在编译前用 [`simulate_tile_pipeline`](../skills/supernode-modeling/references/tile-pipeline.md) 回放指定 GEMM 的多核分块、搬运、Cube 依赖与片上循环槽。通过 `hardware.kernel_traces` 将各资源服务秒和流水耗时下界绑定到目标算子。核内按周期推算，核外调度按秒推进，保留与通信共享的 HBM 带宽。
+计算侧可在编译前用 [`simulate_tile_pipeline`](../../skills/supernode-modeling/references/tile-pipeline.md) 回放指定 GEMM 的多核分块、搬运、Cube 依赖与片上循环槽。通过 `hardware.kernel_traces` 将各资源服务秒和流水耗时下界绑定到目标算子。核内按周期推算，核外调度按秒推进，保留与通信共享的 HBM 带宽。
 
 slot 从事件准入起持有到完成，覆盖 startup 与工作阶段；当前排队和重叠行为由 DAG、slot、容量准入和共享速率共同决定。按 ID 准入是一种确定的调度策略，结果不表示所有可行调度策略中的最优值。路由在构图时确定，不随运行时拥塞调整。
 
@@ -565,7 +567,7 @@ fingerprint 包含解析后配置及 core/config/features/components、sparse_at
 
 ### 9.1 当前部署形态
 
-CLI / Python API 在调用进程中执行；Web 由一个长期运行的本机 HTTP 服务与每任务独立数值 worker 组成。Skill 与引擎可分别安装，模拟 NPU、CPU 和网络不要求宿主机存在对应硬件。网页使用随 Python 包分发的 HTML / CSS / JavaScript，无需 Node / npm 构建。详细交互/API 见 [本地 Web 工作台](web-interface.md)。
+CLI / Python API 在调用进程中执行；Web 由一个长期运行的本机 HTTP 服务与每任务独立数值 worker 组成。Skill 与引擎可分别安装，模拟 NPU、CPU 和网络不要求宿主机存在对应硬件。网页使用随 Python 包分发的 HTML / CSS / JavaScript，无需 Node / npm 构建。详细交互/API 见 [本地 Web 工作台](../guides/web-interface.md)。
 
 `launch_frontend.py` 按显式项目根、SUPERNODE_SIM_ROOT、当前目录/脚本祖先定位仓库，优先选择项目 .venv，并预检 Python 3.11+、依赖、包来源及三个静态资源。它在默认 8765 起的 10 个候选端口内，验证 health 的 app/root/output、预设和静态响应后复用服务；占用者不匹配则尝试下一个端口。新服务以隐藏/分离进程启动，输出目录按端口隔离，锁与随机 launch token 区分并发启动及归属；超时只停止本次未就绪进程。返回实际 url / inputs_url / workspace_url，启动器自身不打开浏览器、不安装依赖、不提交仿真。Skill 再使用浏览器工具进入 `#inputs`，保留已有输入草稿。
 
@@ -675,22 +677,22 @@ python -m supernode_sim web --output outputs/web
 
 | 主干问题 | 源码入口 | 已有测试证据 |
 |---|---|---|
-| CLI → 配置 → 路由 | [`cli._main()`](../supernode_sim/cli.py)、[`load_config()`](../supernode_sim/config.py)、[`compile_graph()`](../supernode_sim/analysis.py) | `test_integration.py`、`test_import_and_cache.py` |
-| 训练与组件 | [`build_training()`](../supernode_sim/training.py)、[`Builder.training_graph()`](../supernode_sim/structured.py)、[`parameter_inventory()`](../supernode_sim/components.py) | `test_training.py`、`test_components.py`、`test_structured.py` |
-| 推理与状态 | [`build_inference()`](../supernode_sim/inference.py)、[`Builder.inference()`](../supernode_sim/structured.py)、[`attention_state()`](../supernode_sim/components.py) | `test_inference.py`、`test_structured.py`、`test_component_integration.py` |
-| 拓扑编译与域成员 | [`TopologySpec / compile_topology()`](../skills/supernode-modeling/subskills/supernode-topology/scripts/build_topology.py) | `test_topology_builder.py` |
-| 拓扑映射与调度 | [`Topology.collective()`](../supernode_sim/topology.py)、[`simulate() / max_min_rates()`](../supernode_sim/engine.py) | `test_topology.py`、`test_engine.py` |
-| 下界与指标 | [`graph_estimate() / execution_metrics()`](../supernode_sim/analysis.py)、[`size_su()`](../supernode_sim/search.py) | `test_integration.py`、`test_device_requirements.py` |
-| 峰值与导出 | [`build_memory_breakdown()`](../supernode_sim/memory_breakdown.py)、[`write_report()`](../supernode_sim/report.py) | `test_memory_breakdown.py`、`test_report_export.py`、`test_compact_simulation.py` |
-| 恢复 | [`fingerprint() / load_checkpoint()`](../scripts/run_reference_experiment.py) | `test_reference_checkpoint.py` |
-| SP | [`ExecutionSpec / Config`](../supernode_sim/config.py)、[`Builder.inference()`](../supernode_sim/structured.py) | `test_sequence_parallel.py` |
-| 流式与缓存 | [`run_streaming()`](../supernode_sim/streaming.py)、[`BoundedCache`](../supernode_sim/cache.py)、[`Topology.path()`](../supernode_sim/topology.py) | `test_streaming.py`、`test_streaming_initial_cache.py`、`test_cache_budgets.py`、`test_topology_route_cache.py`、`test_engine_memory_efficiency.py` |
-| 反馈搜索 | [`feedback()`](../supernode_sim/feedback.py)、[`write_feedback_report()`](../supernode_sim/feedback_report.py) | `test_feedback.py` |
-| 请求级服务 | [`simulate_serving()`](../supernode_sim/serving.py)、[`write_serving_report()`](../supernode_sim/serving_report.py) | `test_serving.py`、`test_serving_cli.py`、`test_web_serving.py`、`test_web_serving.cjs` |
-| 子算子与工作形状 | [`apply_kernel_traces()`](../supernode_sim/operator_trace.py)、[`kernel_workload.py`](../supernode_sim/kernel_workload.py) | `test_operator_trace.py`、`test_operator_trace_builder.py`、`test_kernel_workload.py` |
-| 校准与拓扑适用性 | [`collective_calibration.py`](../supernode_sim/collective_calibration.py)、[`routing.py`](../supernode_sim/routing.py) | `test_topology_calibration.py`、`test_runtime_calibration_builder.py`、`test_ecmp_routing.py`、`test_architecture_topology.py` |
-| 时延 / 训练账本 / 多进程 | [`latency_breakdown.py`](../supernode_sim/latency_breakdown.py)、[`training_accounting.py`](../supernode_sim/training_accounting.py)、[`parallel.py`](../supernode_sim/parallel.py) | `test_latency_breakdown.py`、`test_streaming_latency.py`、`test_training_accounting.py`、`test_parallel_search.py` |
-| 本地前端 / worker | [`launch()`](../skills/supernode-modeling/scripts/launch_frontend.py)、[`JobManager`](../supernode_sim/web.py)、[`web_worker.main()`](../supernode_sim/web_worker.py) | `test_frontend_launcher.py`、`test_web.py`、`test_web_input_edit.cjs` |
+| CLI → 配置 → 路由 | [`cli._main()`](../../supernode_sim/cli.py)、[`load_config()`](../../supernode_sim/config.py)、[`compile_graph()`](../../supernode_sim/analysis.py) | `test_integration.py`、`test_import_and_cache.py` |
+| 训练与组件 | [`build_training()`](../../supernode_sim/training.py)、[`Builder.training_graph()`](../../supernode_sim/structured.py)、[`parameter_inventory()`](../../supernode_sim/components.py) | `test_training.py`、`test_components.py`、`test_structured.py` |
+| 推理与状态 | [`build_inference()`](../../supernode_sim/inference.py)、[`Builder.inference()`](../../supernode_sim/structured.py)、[`attention_state()`](../../supernode_sim/components.py) | `test_inference.py`、`test_structured.py`、`test_component_integration.py` |
+| 拓扑编译与域成员 | [`TopologySpec / compile_topology()`](../../skills/supernode-modeling/subskills/supernode-topology/scripts/build_topology.py) | `test_topology_builder.py` |
+| 拓扑映射与调度 | [`Topology.collective()`](../../supernode_sim/topology.py)、[`simulate() / max_min_rates()`](../../supernode_sim/engine.py) | `test_topology.py`、`test_engine.py` |
+| 下界与指标 | [`graph_estimate() / execution_metrics()`](../../supernode_sim/analysis.py)、[`size_su()`](../../supernode_sim/search.py) | `test_integration.py`、`test_device_requirements.py` |
+| 峰值与导出 | [`build_memory_breakdown()`](../../supernode_sim/memory_breakdown.py)、[`write_report()`](../../supernode_sim/report.py) | `test_memory_breakdown.py`、`test_report_export.py`、`test_compact_simulation.py` |
+| 恢复 | [`fingerprint() / load_checkpoint()`](../../scripts/run_reference_experiment.py) | `test_reference_checkpoint.py` |
+| SP | [`ExecutionSpec / Config`](../../supernode_sim/config.py)、[`Builder.inference()`](../../supernode_sim/structured.py) | `test_sequence_parallel.py` |
+| 流式与缓存 | [`run_streaming()`](../../supernode_sim/streaming.py)、[`BoundedCache`](../../supernode_sim/cache.py)、[`Topology.path()`](../../supernode_sim/topology.py) | `test_streaming.py`、`test_streaming_initial_cache.py`、`test_cache_budgets.py`、`test_topology_route_cache.py`、`test_engine_memory_efficiency.py` |
+| 反馈搜索 | [`feedback()`](../../supernode_sim/feedback.py)、[`write_feedback_report()`](../../supernode_sim/feedback_report.py) | `test_feedback.py` |
+| 请求级服务 | [`simulate_serving()`](../../supernode_sim/serving.py)、[`write_serving_report()`](../../supernode_sim/serving_report.py) | `test_serving.py`、`test_serving_cli.py`、`test_web_serving.py`、`test_web_serving.cjs` |
+| 子算子与工作形状 | [`apply_kernel_traces()`](../../supernode_sim/operator_trace.py)、[`kernel_workload.py`](../../supernode_sim/kernel_workload.py) | `test_operator_trace.py`、`test_operator_trace_builder.py`、`test_kernel_workload.py` |
+| 校准与拓扑适用性 | [`collective_calibration.py`](../../supernode_sim/collective_calibration.py)、[`routing.py`](../../supernode_sim/routing.py) | `test_topology_calibration.py`、`test_runtime_calibration_builder.py`、`test_ecmp_routing.py`、`test_architecture_topology.py` |
+| 时延 / 训练账本 / 多进程 | [`latency_breakdown.py`](../../supernode_sim/latency_breakdown.py)、[`training_accounting.py`](../../supernode_sim/training_accounting.py)、[`parallel.py`](../../supernode_sim/parallel.py) | `test_latency_breakdown.py`、`test_streaming_latency.py`、`test_training_accounting.py`、`test_parallel_search.py` |
+| 本地前端 / worker | [`launch()`](../../skills/supernode-modeling/scripts/launch_frontend.py)、[`JobManager`](../../supernode_sim/web.py)、[`web_worker.main()`](../../supernode_sim/web_worker.py) | `test_frontend_launcher.py`、`test_web.py`、`test_web_input_edit.cjs` |
 
 架构变更的验证以不变量和真实场景为中心：配置 / 拓扑校验覆盖非法字段、域分区和不可达路径；执行覆盖 DAG 依赖、共享速率、准入及释放；账本覆盖逻辑与物理容量、传输 payload 与逐跳字节量、同一时刻峰值构成；指标覆盖 token / step 完成标记、失败状态和 SLO；恢复覆盖指纹匹配、完成态提交和导出完整性；流式/缓存覆盖与全图执行的一致性、预算和容量回退；feedback 覆盖有限网格、失败保留与排序；Web 覆盖输入快照、单活动任务、取消、启动归属和展示限额。
 

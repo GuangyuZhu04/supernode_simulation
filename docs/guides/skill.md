@@ -1,8 +1,8 @@
 # 使用 supernode-modeling Skill
 
-[文档目录](index.md) · [项目首页](../README.md) · [Skill 入口](../skills/supernode-modeling/SKILL.md)
+[文档目录](../README.md) · [项目首页](../../README.md) · [Skill 入口](../../skills/supernode-modeling/SKILL.md)
 
-Skill 负责收集模型、负载、并行策略与拓扑，调用 `supernode_sim` 执行仿真，再根据配置来源、报告和时间线解释结果。你可以直接引用仓库中的 [SKILL.md](../skills/supernode-modeling/SKILL.md)，也可将整个 [supernode-modeling 目录](../skills/supernode-modeling/)复制到个人技能目录，保留 `scripts/`、`references/`、`assets/` 与 `subskills/`。运行环境应能访问本项目或已安装的 Python 包。使用随仓示例需要仓库文件。
+Skill 负责收集模型、负载、并行策略与拓扑，调用 `supernode_sim` 执行仿真，再根据配置来源、报告和时间线解释结果。你可以直接引用仓库中的 [SKILL.md](../../skills/supernode-modeling/SKILL.md)，也可将整个 [supernode-modeling 目录](../../skills/supernode-modeling/)复制到个人技能目录，保留 `scripts/`、`references/`、`assets/` 与 `subskills/`。运行环境应能访问本项目或已安装的 Python 包。使用随仓示例需要仓库文件。
 
 ## 提交建模需求
 
@@ -16,22 +16,22 @@ Skill 负责收集模型、负载、并行策略与拓扑，调用 `supernode_si
 python skills/supernode-modeling/scripts/launch_frontend.py --project-root .
 ```
 
-启动器会显示实际页面地址、输出目录与日志位置，端口被占用时会尝试其他端口。默认任务目录为 `outputs/skill-web/<端口>/`。环境检查与服务复用规则见[前端启动说明](../skills/supernode-modeling/references/frontend.md)。
+启动器会显示实际页面地址、输出目录与日志位置，端口被占用时会尝试其他端口。默认任务目录为 `outputs/skill-web/<端口>/`。环境检查与服务复用规则见[前端启动说明](../../skills/supernode-modeling/references/frontend.md)。
 
 ## 生成网络拓扑
 
-只做组网时，可以直接使用 [supernode-topology](../skills/supernode-modeling/subskills/supernode-topology/SKILL.md)。它先整理独立的拓扑规范，再编译为硬件片段或完整场景。
+只做组网时，可以直接使用 [supernode-topology](../../skills/supernode-modeling/subskills/supernode-topology/SKILL.md)。它先整理独立的拓扑规范，再编译为硬件片段或完整场景。
 
 > 4 个超节点，每个 2 张卡，前两个在 SO 域 A，后两个在域 B。SU 用全互联，SO 用 Clos，两域之间每方向 400 Gbit/s。
 
-[双域示例](../skills/supernode-modeling/subskills/supernode-topology/examples/two_domains.yaml)区分了 4 个 SU 域和 2 个 SO 域，并注明了带宽、时延和效率的假设。以下命令在仓库根目录运行。
+[双域示例](../../skills/supernode-modeling/subskills/supernode-topology/examples/two_domains.yaml)区分了 4 个 SU 域和 2 个 SO 域，并注明了带宽、时延和效率的假设。以下命令在仓库根目录运行。
 
 ```bash
 python skills/supernode-modeling/subskills/supernode-topology/scripts/build_topology.py --schema -o outputs/topology.schema.json
 python skills/supernode-modeling/subskills/supernode-topology/scripts/build_topology.py skills/supernode-modeling/subskills/supernode-topology/examples/two_domains.yaml -o outputs/topology.hardware.yaml
 ```
 
-`topology.hardware.yaml` 只包含硬件、来源和假设。用 `--base` 合入[八卡推理配置](../examples/independent_parallel_groups.yaml)，生成可以校验和执行的场景。
+`topology.hardware.yaml` 只包含硬件、来源和假设。用 `--base` 合入[八卡推理配置](../../examples/independent_parallel_groups.yaml)，生成可以校验和执行的场景。
 
 ```bash
 python skills/supernode-modeling/subskills/supernode-topology/scripts/build_topology.py skills/supernode-modeling/subskills/supernode-topology/examples/two_domains.yaml --base examples/independent_parallel_groups.yaml -o outputs/scenario.topology.yaml
@@ -39,7 +39,7 @@ snmodel validate outputs/scenario.topology.yaml
 snmodel simulate outputs/scenario.topology.yaml -o outputs/topology-simulation
 ```
 
-编译器将域成员展开为有向链路，使用 `routing_policy: su_so`。同一超节点内走 SU 链路，跨超节点走 SO 链路。改变卡数或域划分后需要重新编译，并确保并行组与卡数匹配。字段和子技能独立安装方式见[拓扑输入说明](../skills/supernode-modeling/references/topology.md)与[子技能入口](../skills/supernode-modeling/subskills/supernode-topology/SKILL.md)。
+编译器将域成员展开为有向链路，使用 `routing_policy: su_so`。同一超节点内走 SU 链路，跨超节点走 SO 链路。改变卡数或域划分后需要重新编译，并确保并行组与卡数匹配。字段和子技能独立安装方式见[拓扑输入说明](../../skills/supernode-modeling/references/topology.md)与[子技能入口](../../skills/supernode-modeling/subskills/supernode-topology/SKILL.md)。
 
 ## 检查 Skill 来源
 

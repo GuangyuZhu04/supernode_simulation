@@ -1,14 +1,16 @@
 # 昇腾 970DT 训练集群四场景分析｜PPT 制作交接稿
 
-版本日期为 **2026 年 11 月 27 日**。本文面向接手制作演示文稿的新 Codex 会话。工作区根目录为 `C:\D_disk\Github\supernode_simulation`。所有本地链接均相对本文所在的 `docs/` 目录，命令从仓库根目录运行。
+[文档目录](../README.md) · [项目首页](../../README.md)
+
+版本日期为 **2026 年 11 月 27 日**。本文面向接手制作演示文稿的新 Codex 会话。工作区根目录为 `C:\D_disk\Github\supernode_simulation`。命令从仓库根目录运行。文中指向 `outputs/` 的链接依赖本地实验归档，GitHub 不提供这些产物。
 
 ## 1. 新会话的任务
 
 > 请阅读本文，使用 **ppt-master-huawei-v2** 华为 PPT 技能，在本仓库另存一份中文、16:9、可编辑的 PowerPoint。采用观点式红标题，表格保留原生单元格，每页备注给出案例、字段、比较条件和来源。开场先讲训练目标，再用一页表概括四个场景。正文依次讲长序列切分与通算掩盖、显存 offload、故障与故障恢复、集群规模扩展的线性度。按本文数字与原始记录核对，并在交付前逐页渲染。
 
-建议主标题为 **《昇腾 970DT 训练集群效率与吞吐分析》**，建议另存为 `outputs/presentations/昇腾970DT训练集群四场景分析-20261127.pptx`。采用 **15 页主报告＋6 页附录与文献，共 21 页** 的结构。11 月 25 日的 18 页版本可用于参考版式、中文术语和表格样式。新版的算子、切分、offload 与故障数字使用下面列出的 11 月 27 日数据。[上一版 PPT](../outputs/umdk-issue7-training-20261125-eff100/昇腾970DT训练仿真分析-20261125.pptx)
+建议主标题为 **《昇腾 970DT 训练集群效率与吞吐分析》**，建议另存为 `outputs/presentations/昇腾970DT训练集群四场景分析-20261127.pptx`。采用 **15 页主报告＋6 页附录与文献，共 21 页** 的结构。11 月 25 日的 18 页版本可用于参考版式、中文术语和表格样式。新版的算子、切分、offload 与故障数字使用下面列出的 11 月 27 日数据。[上一版 PPT](../../outputs/umdk-issue7-training-20261125-eff100/昇腾970DT训练仿真分析-20261125.pptx)
 
-**开工最短路径。** 先读第 2 节场景总表和第 3 节数据索引，再按第 5 节逐页制作。已备好 16 页的可编辑矢量元素、演讲备注素材，以及五张附录的数值和加粗掩码。即使从头排版，本文也附有全部五张数据表。[可编辑的单页素材包](../outputs/training-20261127-four-scenario-evidence/editable-slide-sources.zip) · [附录矩阵与加粗掩码](../outputs/training-20261127-four-scenario-evidence/appendix_matrices.json)
+**开工最短路径。** 先读第 2 节场景总表和第 3 节数据索引，再按第 5 节逐页制作。已备好 16 页的可编辑矢量元素、演讲备注素材，以及五张附录的数值和加粗掩码。即使从头排版，本文也附有全部五张数据表。[可编辑的单页素材包](../../outputs/training-20261127-four-scenario-evidence/editable-slide-sources.zip) · [附录矩阵与加粗掩码](../../outputs/training-20261127-four-scenario-evidence/appendix_matrices.json)
 
 ## 2. 开场的四场景总表
 
@@ -27,42 +29,42 @@
 
 ### A　健康训练、模型切分与权重迁移
 
-主目录为 `outputs/training-20261127-tpcp-ep-fsdp2/`。它提供 T2、T3，以及故障研究的原始健康布局。[研究说明与复现入口](../outputs/training-20261127-tpcp-ep-fsdp2/README.md) · [模型与硬件输入](../outputs/training-20261127-tpcp-ep-fsdp2/inputs.json) · [归档核验](../outputs/training-20261127-tpcp-ep-fsdp2/verification.json)
+主目录为 `outputs/training-20261127-tpcp-ep-fsdp2/`。它提供 T2、T3，以及故障研究的原始健康布局。[研究说明与复现入口](../../outputs/training-20261127-tpcp-ep-fsdp2/README.md) · [模型与硬件输入](../../outputs/training-20261127-tpcp-ep-fsdp2/inputs.json) · [归档核验](../../outputs/training-20261127-tpcp-ep-fsdp2/verification.json)
 
 | 要找的数据 | 文件、连接键与口径 |
 |---|---|
-| 每个场景的最短步时、两种 MFU 和吞吐 | 以 `id` 定位报告行，以 `source` 定位共享案例目录。`throughput_policy/throughput_layout` 对应 `step_s、max_tokens_s、max_purchased_mfu_pct`。`mfu_policy/mfu_layout` 对应独立选优的 `max_active_mfu_pct`。[optimal_grid.csv](../outputs/training-20261127-tpcp-ep-fsdp2/optimal_grid.csv) |
-| 某一获选布局的参与卡数、MFU、显存、重叠与分块收益 | 在同一 `id` 下按 `mode` 或 `best_throughput=True` 选行。可读 `active_cards、active_mfu、purchased_mfu、peak_gb、chunk_gain_pct、wall_overlap_pct` 等。[metrics.csv](../outputs/training-20261127-tpcp-ep-fsdp2/metrics.csv) |
-| 固定同一布局的 1/2/4/8 块步时 | 读 `cases/<source>/training_summary.json` 的 `policies.ON/OFF.trials`。匹配同一组 `args = [TP, CP, EP, DP, 稠密FSDP度, 专家FSDP度]`、同一重算策略，再按 `blocks` 比较。获选运行的 `details` 提供 `control、wall_s、overlap_s`。[100T、4M 单点](../outputs/training-20261127-tpcp-ep-fsdp2/cases/T3-M4-S4194304/training_summary.json) · [算子分解](../outputs/training-20261127-tpcp-ep-fsdp2/operators.csv) |
-| 同一布局的主机迁移和深度扫描 | 在 `offload_sweep.csv` 固定 `id、checkpoint、layers_offloaded` 和布局后比较 `host_depth`。取 `peak_gb、step_s、tokens_s、active_mfu、host_exposed_s、h2d_gb、d2h_gb`。购置卡 MFU 乘上 `active_cards/cards` 折算。单点 JSON 还提供 `off.required_gb、best、trials、same_layers_jit_s、relaxed_resident_reference_s`。[offload_sweep.csv](../outputs/training-20261127-tpcp-ep-fsdp2/offload_sweep.csv) · [10T、1M 单点](../outputs/training-20261127-tpcp-ep-fsdp2/cases/T3-M2-S1048576/offload.json) |
-| 如何解释“最优” | 布局先经容量和代价筛选，对入围者做事件调度。健康方格的最优仅覆盖实际跑过且满足容量的候选。常驻布局比较重算开/关与 2/4/8 块，单块是匹配对照。权重迁移从可救回的超限布局中选代表做深度和层数扫描。[布局搜索](../outputs/training-20261127-tpcp-ep-fsdp2/run_study.py) · [权重迁移实现](../outputs/training-20261127-tpcp-ep-fsdp2/offload.py) · [算量、组网和时间线](../outputs/training-20261127-tpcp-ep-fsdp2/model.py) |
+| 每个场景的最短步时、两种 MFU 和吞吐 | 以 `id` 定位报告行，以 `source` 定位共享案例目录。`throughput_policy/throughput_layout` 对应 `step_s、max_tokens_s、max_purchased_mfu_pct`。`mfu_policy/mfu_layout` 对应独立选优的 `max_active_mfu_pct`。[optimal_grid.csv](../../outputs/training-20261127-tpcp-ep-fsdp2/optimal_grid.csv) |
+| 某一获选布局的参与卡数、MFU、显存、重叠与分块收益 | 在同一 `id` 下按 `mode` 或 `best_throughput=True` 选行。可读 `active_cards、active_mfu、purchased_mfu、peak_gb、chunk_gain_pct、wall_overlap_pct` 等。[metrics.csv](../../outputs/training-20261127-tpcp-ep-fsdp2/metrics.csv) |
+| 固定同一布局的 1/2/4/8 块步时 | 读 `cases/<source>/training_summary.json` 的 `policies.ON/OFF.trials`。匹配同一组 `args = [TP, CP, EP, DP, 稠密FSDP度, 专家FSDP度]`、同一重算策略，再按 `blocks` 比较。获选运行的 `details` 提供 `control、wall_s、overlap_s`。[100T、4M 单点](../../outputs/training-20261127-tpcp-ep-fsdp2/cases/T3-M4-S4194304/training_summary.json) · [算子分解](../../outputs/training-20261127-tpcp-ep-fsdp2/operators.csv) |
+| 同一布局的主机迁移和深度扫描 | 在 `offload_sweep.csv` 固定 `id、checkpoint、layers_offloaded` 和布局后比较 `host_depth`。取 `peak_gb、step_s、tokens_s、active_mfu、host_exposed_s、h2d_gb、d2h_gb`。购置卡 MFU 乘上 `active_cards/cards` 折算。单点 JSON 还提供 `off.required_gb、best、trials、same_layers_jit_s、relaxed_resident_reference_s`。[offload_sweep.csv](../../outputs/training-20261127-tpcp-ep-fsdp2/offload_sweep.csv) · [10T、1M 单点](../../outputs/training-20261127-tpcp-ep-fsdp2/cases/T3-M2-S1048576/offload.json) |
+| 如何解释“最优” | 布局先经容量和代价筛选，对入围者做事件调度。健康方格的最优仅覆盖实际跑过且满足容量的候选。常驻布局比较重算开/关与 2/4/8 块，单块是匹配对照。权重迁移从可救回的超限布局中选代表做深度和层数扫描。[布局搜索](../../outputs/training-20261127-tpcp-ep-fsdp2/run_study.py) · [权重迁移实现](../../outputs/training-20261127-tpcp-ep-fsdp2/offload.py) · [算量、组网和时间线](../../outputs/training-20261127-tpcp-ep-fsdp2/model.py) |
 
 ### B　新版 T1 的 10T 集群扩展实验
 
-使用 `outputs/training-20261127-10t-cluster-scaling/`。这里有 30 点，10 万、20 万卡共新跑 20 点，50 万卡复用并核对 A 的十个 `T3-M2` 点。A 中旧的 `family=T1` 是 **50T**，仅在故障归档按旧案例编号回溯时使用。新版健康扩卡图和附录的 T1 均取 B。[30 点明细](../outputs/training-20261127-10t-cluster-scaling/cluster_scaling.csv) · [验证与模型参数](../outputs/training-20261127-10t-cluster-scaling/validation.json) · [复跑脚本](../outputs/training-20261127-10t-cluster-scaling/run_t1.py) · [利用率与计算吞吐参考图](../outputs/training-20261127-10t-cluster-scaling/10T集群利用率与计算吞吐.png)
+使用 `outputs/training-20261127-10t-cluster-scaling/`。这里有 30 点，10 万、20 万卡共新跑 20 点，50 万卡复用并核对 A 的十个 `T3-M2` 点。A 中旧的 `family=T1` 是 **50T**，仅在故障归档按旧案例编号回溯时使用。新版健康扩卡图和附录的 T1 均取 B。[30 点明细](../../outputs/training-20261127-10t-cluster-scaling/cluster_scaling.csv) · [验证与模型参数](../../outputs/training-20261127-10t-cluster-scaling/validation.json) · [复跑脚本](../../outputs/training-20261127-10t-cluster-scaling/run_t1.py) · [利用率与计算吞吐参考图](../../outputs/training-20261127-10t-cluster-scaling/10T集群利用率与计算吞吐.png)
 
 取数按 `purchased_cards、sequence_tokens`。正文使用同一吞吐获选布局的 `step_s、cluster_effective_eflop_per_s、purchased_card_mfu_pct、raw_tokens_per_s、active_cards`。另有 `equivalent_256k_tokens_per_s、same_length_speedup_vs_100k、strong_scaling_efficiency_vs_100k_pct`。独立优化的参与卡利用率在 `max_active_card_mfu_pct_separately_optimized`，相应布局与最快布局可能不同。`source_case` 指向可还原单块对照的目录。
 
 ### C　故障日历、恢复策略与进度
 
-使用 `outputs/training-20261127-fault-recovery/`。该批沿用原健康实验的 130 个报告点和 110 个不同负载，共有 488 个保留的健康算子配置。主表固定各场景的健康吞吐最优布局，32 次试验在各故障策略间使用同一物理日历。50T、1M、50 万卡示例在该批的 ID 是 **`T1-N500000-S1048576`**。[故障研究说明](../outputs/training-20261127-fault-recovery/README.md) · [实参 campaign.json](../outputs/training-20261127-fault-recovery/campaign.json) · [布局 profiles.json](../outputs/training-20261127-fault-recovery/profiles.json) · [核验记录](../outputs/training-20261127-fault-recovery/verification.json)
+使用 `outputs/training-20261127-fault-recovery/`。该批沿用原健康实验的 130 个报告点和 110 个不同负载，共有 488 个保留的健康算子配置。主表固定各场景的健康吞吐最优布局，32 次试验在各故障策略间使用同一物理日历。50T、1M、50 万卡示例在该批的 ID 是 **`T1-N500000-S1048576`**。[故障研究说明](../../outputs/training-20261127-fault-recovery/README.md) · [实参 campaign.json](../../outputs/training-20261127-fault-recovery/campaign.json) · [布局 profiles.json](../../outputs/training-20261127-fault-recovery/profiles.json) · [核验记录](../../outputs/training-20261127-fault-recovery/verification.json)
 
 | 用途 | 取数方式 |
 |---|---|
-| 主布局六种对照 | 以 `id、policy` 连接。策略为 `healthy、restart、su_spares、replica、restart_fast、restart_10min`。读 `net_tokens_s、goodput_pct、full_train_s、reduced_train_s、recovery_stop_s、write_s、rollback_equiv_s`。[training_reliability.csv](../outputs/training-20261127-fault-recovery/training_reliability.csv) |
-| 故障后的再次选优 | `best_goodput.csv` 按恢复策略在既有健康布局中重新选择净吞吐最高项。第 9–12 页的方案对照固定健康选定布局，采用上一行的主表。[best_goodput.csv](../outputs/training-20261127-fault-recovery/best_goodput.csv) · [所有保留布局](../outputs/training-20261127-fault-recovery/all_layouts.csv) |
-| 恢复单元、事件时间线与分位数 | `study.py` 给出连续排卡的单元划分和日历。`reliability.py` 与 `training_reliability.py` 定义故障、状态转换、保存及进度。事件时间线取首条代表轨迹，P50/P95 另取里程碑表，保留已观测端点及截尾数。[研究实现](../outputs/training-20261127-fault-recovery/study.py) · [故障引擎](../supernode_sim/reliability.py) · [训练恢复实现](../supernode_sim/training_reliability.py) · [里程碑 CSV](../outputs/training-20261127-fault-recovery/recovery_milestones.csv) · [隔离事件原始记录](../outputs/training-20261127-fault-recovery/incidents/T1-N500000-S1048576_replica.json.gz) |
+| 主布局六种对照 | 以 `id、policy` 连接。策略为 `healthy、restart、su_spares、replica、restart_fast、restart_10min`。读 `net_tokens_s、goodput_pct、full_train_s、reduced_train_s、recovery_stop_s、write_s、rollback_equiv_s`。[training_reliability.csv](../../outputs/training-20261127-fault-recovery/training_reliability.csv) |
+| 故障后的再次选优 | `best_goodput.csv` 按恢复策略在既有健康布局中重新选择净吞吐最高项。第 9–12 页的方案对照固定健康选定布局，采用上一行的主表。[best_goodput.csv](../../outputs/training-20261127-fault-recovery/best_goodput.csv) · [所有保留布局](../../outputs/training-20261127-fault-recovery/all_layouts.csv) |
+| 恢复单元、事件时间线与分位数 | `study.py` 给出连续排卡的单元划分和日历。`reliability.py` 与 `training_reliability.py` 定义故障、状态转换、保存及进度。事件时间线取首条代表轨迹，P50/P95 另取里程碑表，保留已观测端点及截尾数。[研究实现](../../outputs/training-20261127-fault-recovery/study.py) · [故障引擎](../../supernode_sim/reliability.py) · [训练恢复实现](../../supernode_sim/training_reliability.py) · [里程碑 CSV](../../outputs/training-20261127-fault-recovery/recovery_milestones.csv) · [隔离事件原始记录](../../outputs/training-20261127-fault-recovery/incidents/T1-N500000-S1048576_replica.json.gz) |
 
 ### D　两项新增配对对照与制页素材
 
-新增证据已保存到固定目录 `outputs/training-20261127-four-scenario-evidence/`。后续会话可直接使用下列文件。正式输入数据、补算和版式草稿的用途各自列明。[文件 SHA-256 清单](../outputs/training-20261127-four-scenario-evidence/checksums.json)
+新增证据已保存到固定目录 `outputs/training-20261127-four-scenario-evidence/`。后续会话可直接使用下列文件。正式输入数据、补算和版式草稿的用途各自列明。[文件 SHA-256 清单](../../outputs/training-20261127-four-scenario-evidence/checksums.json)
 
 | 内容 | 依据 |
 |---|---|
-| 10T、1M、健康最快常驻布局的同布局卸载对照 | 归档的 `OFF-R3` 常驻步时已经重现。保持 52 层及其余布局参数固定，另算按需与深度 2。[原始补算 JSON](../outputs/training-20261127-four-scenario-evidence/offload_10t_1m_matched.json) · [复现脚本](../outputs/training-20261127-four-scenario-evidence/replay/offload_10t_1m.py) |
-| 全局重启仅缩短通信组建链 | 固定 50T、1M、50 万卡、健康 `ON-R3` 布局，将 `rebuild_s` 从 60 调为 30。32 条基线逐轨迹字段与原归档吻合。[补算汇总](../outputs/training-20261127-four-scenario-evidence/fault_rebuild_summary.json) · [64 条试验记录](../outputs/training-20261127-four-scenario-evidence/fault_rebuild_trials.csv) · [复现脚本](../outputs/training-20261127-four-scenario-evidence/replay/fault_rebuild.py) |
-| 第 16–20 页可编辑表数据 | JSON 的顶层键为页码。每页有 `headers、rows、values、bold、negative`。二维数组含表头和行标签，14 行×12 列。按 `rows` 写文字、`bold` 设粗体、`negative` 设负值颜色。[制作矩阵](../outputs/training-20261127-four-scenario-evidence/appendix_matrices.json) |
-| 可复用的主图和备注草稿 | ZIP 中 `pages/pageNN.body.svgfrag` 是 1280×720 SVG 的中央内容，`pages/pageNN.json` 含观点标题、核心句、结论条、口播、术语和红字释义。覆盖第 4–14、16–20 页。第 1、2、3、15、21 页按本文制作，公共页眉、页脚和备注分别组装。[素材包](../outputs/training-20261127-four-scenario-evidence/editable-slide-sources.zip) |
+| 10T、1M、健康最快常驻布局的同布局卸载对照 | 归档的 `OFF-R3` 常驻步时已经重现。保持 52 层及其余布局参数固定，另算按需与深度 2。[原始补算 JSON](../../outputs/training-20261127-four-scenario-evidence/offload_10t_1m_matched.json) · [复现脚本](../../outputs/training-20261127-four-scenario-evidence/replay/offload_10t_1m.py) |
+| 全局重启仅缩短通信组建链 | 固定 50T、1M、50 万卡、健康 `ON-R3` 布局，将 `rebuild_s` 从 60 调为 30。32 条基线逐轨迹字段与原归档吻合。[补算汇总](../../outputs/training-20261127-four-scenario-evidence/fault_rebuild_summary.json) · [64 条试验记录](../../outputs/training-20261127-four-scenario-evidence/fault_rebuild_trials.csv) · [复现脚本](../../outputs/training-20261127-four-scenario-evidence/replay/fault_rebuild.py) |
+| 第 16–20 页可编辑表数据 | JSON 的顶层键为页码。每页有 `headers、rows、values、bold、negative`。二维数组含表头和行标签，14 行×12 列。按 `rows` 写文字、`bold` 设粗体、`negative` 设负值颜色。[制作矩阵](../../outputs/training-20261127-four-scenario-evidence/appendix_matrices.json) |
+| 可复用的主图和备注草稿 | ZIP 中 `pages/pageNN.body.svgfrag` 是 1280×720 SVG 的中央内容，`pages/pageNN.json` 含观点标题、核心句、结论条、口播、术语和红字释义。覆盖第 4–14、16–20 页。第 1、2、3、15、21 页按本文制作，公共页眉、页脚和备注分别组装。[素材包](../../outputs/training-20261127-four-scenario-evidence/editable-slide-sources.zip) |
 
 ## 4. 全稿统一的指标与假设
 
@@ -87,7 +89,7 @@
 
 ### 第 4–5 页　场景 01　长序列切分与通算掩盖
 
-**第 4 页｜4M 序列上，SU4096 的吞吐约为 SU128 的两倍。** 左图固定 50T、50 万卡、4M，每一档超节点分别选最快可行布局。六档 SU128/256/512/1024/4096/12288 的步时依次为 **211.682 / 161.928 / 161.920 / 124.163 / 105.673 / 105.673 s**，吞吐依次为 **20.29 / 26.52 / 26.53 / 34.59 / 40.64 / 40.64 百万 token/s**。右图画 SU4096 上的获选布局。Attention 的 TP8×CP256 与专家层 EP2048×1 专家副本映射到同一组 2,048 卡，外层 DP240，共 491,520 张参与卡。稠密 FSDP512 份、物理步长 8。专家 FSDP2 份、物理步长 2,048，两类组跨度同为 4,096 卡。SU4096 与 SU12288 的十个长度均出现相同吞吐获选布局和步时。这组结果包含布局重新选优。配 GTP 论文解释切分与聚合时机。[A 场景表](../outputs/training-20261127-tpcp-ep-fsdp2/optimal_grid.csv) · [GTP](https://arxiv.org/abs/2611.32057)
+**第 4 页｜4M 序列上，SU4096 的吞吐约为 SU128 的两倍。** 左图固定 50T、50 万卡、4M，每一档超节点分别选最快可行布局。六档 SU128/256/512/1024/4096/12288 的步时依次为 **211.682 / 161.928 / 161.920 / 124.163 / 105.673 / 105.673 s**，吞吐依次为 **20.29 / 26.52 / 26.53 / 34.59 / 40.64 / 40.64 百万 token/s**。右图画 SU4096 上的获选布局。Attention 的 TP8×CP256 与专家层 EP2048×1 专家副本映射到同一组 2,048 卡，外层 DP240，共 491,520 张参与卡。稠密 FSDP512 份、物理步长 8。专家 FSDP2 份、物理步长 2,048，两类组跨度同为 4,096 卡。SU4096 与 SU12288 的十个长度均出现相同吞吐获选布局和步时。这组结果包含布局重新选优。配 GTP 论文解释切分与聚合时机。[A 场景表](../../outputs/training-20261127-tpcp-ep-fsdp2/optimal_grid.csv) · [GTP](https://arxiv.org/abs/2611.32057)
 
 **第 5 页｜同一布局切成八块，128K 变慢，4M 加快。** 固定 100T、50 万卡、SU4096、TP8、CP256、EP2048、DP240、稠密/专家 FSDP512/16，开启重算、权重常驻。用两行时序图并列 KV 搬运→注意力计算，以及专家分发→GEMM→合并。下表中的数字为秒/步。
 
@@ -96,7 +98,7 @@
 | 128K | 11.583 | 11.667 | 11.862 | 12.926 | 步时增加 11.59% |
 | 4M | 254.763 | 209.838 | 187.388 | 176.189 | 步时缩短 30.84% |
 
-4M 八块运行的多类服务重叠 **83.138 s，占 47.19%**。其中计算和通信同时活跃约 83.014 s。与单块相比净省 **78.574 s**。可见图和备注都应分别标明“时间区间占比”和“步时净降幅”。同一布局的 4K 因整除约束仅有单块、两块数据。论文中的 1.88 倍是 MegaScale-MoE 整套系统相对 Megatron-LM、352B MoE 和 1,440 张 Hopper 的结果。[128K 对照](../outputs/training-20261127-tpcp-ep-fsdp2/cases/T3-M4-S131072/training_summary.json) · [4M 对照](../outputs/training-20261127-tpcp-ep-fsdp2/cases/T3-M4-S4194304/training_summary.json) · [MegaScale-MoE](https://arxiv.org/abs/2505.11432)
+4M 八块运行的多类服务重叠 **83.138 s，占 47.19%**。其中计算和通信同时活跃约 83.014 s。与单块相比净省 **78.574 s**。可见图和备注都应分别标明“时间区间占比”和“步时净降幅”。同一布局的 4K 因整除约束仅有单块、两块数据。论文中的 1.88 倍是 MegaScale-MoE 整套系统相对 Megatron-LM、352B MoE 和 1,440 张 Hopper 的结果。[128K 对照](../../outputs/training-20261127-tpcp-ep-fsdp2/cases/T3-M4-S131072/training_summary.json) · [4M 对照](../../outputs/training-20261127-tpcp-ep-fsdp2/cases/T3-M4-S4194304/training_summary.json) · [MegaScale-MoE](https://arxiv.org/abs/2505.11432)
 
 ### 第 6–8 页　场景 02　显存 offload，主案例为 10T
 
@@ -109,7 +111,7 @@
 | 50T | 5,120 亿 | 512K | 89.28 | 12.96 | 开 |
 | 100T | 1 万亿 | 1M | 40.11 | 28.85 | 开 |
 
-40 个逐点最高吞吐候选均为权重常驻。**10T 有 61 层、1,792 个路由专家，每 token 选择 24 个，另有一个共享专家。** 本实验迁移指定层的 FP8 训练权重分片及量化系数。FP32 主权重、Adam 一二阶矩、梯度和激活仍留在设备。前向、反向各按需要 H2D，优化器更新后 D2H 回写。将这张驻留示意图作为下一页的入口。[A 模型输入](../outputs/training-20261127-tpcp-ep-fsdp2/inputs.json) · [A 逐点最优](../outputs/training-20261127-tpcp-ep-fsdp2/optimal_grid.csv)
+40 个逐点最高吞吐候选均为权重常驻。**10T 有 61 层、1,792 个路由专家，每 token 选择 24 个，另有一个共享专家。** 本实验迁移指定层的 FP8 训练权重分片及量化系数。FP32 主权重、Adam 一二阶矩、梯度和激活仍留在设备。前向、反向各按需要 H2D，优化器更新后 D2H 回写。将这张驻留示意图作为下一页的入口。[A 模型输入](../../outputs/training-20261127-tpcp-ep-fsdp2/inputs.json) · [A 逐点最优](../../outputs/training-20261127-tpcp-ep-fsdp2/optimal_grid.csv)
 
 **第 7 页｜权重迁移可以救回超限布局，也会增加已可行布局的步时。** 固定 **10T、1M、50 万卡、SU4096、关闭激活重算**。下面两套布局各自进行同布局开关对照。迁移点都取 **52/61 层、提前 2 层预取**。
 
@@ -120,9 +122,9 @@
 | B 常驻，TP8/CP128/EP256/DP480，稠密/专家 FSDP512/16，8 块 | 148.047 | 4.718 | 227.57 | 42.16% |
 | B 迁移，491,520 卡参与 | 146.025 | 5.014 | 214.13 | 39.67% |
 
-A 的 259.2 GB 准入线决定开和关的可行性。归档还给了**放宽容量**的 6.323 s 常驻参考，适合在备注中解释搬运代价。B 是该输入的健康最快常驻布局，补跑复现了它的原始步时。B 迁移同样的层数省 **2.022 GB/卡**，步时增加 **6.28%**。SuperOffload 论文使用 GH200、Grace CPU 和 NVLink-C2C，并包括 CPU 优化器等设计。图中昇腾对照数字取 A、D。[A 单点](../outputs/training-20261127-tpcp-ep-fsdp2/cases/T3-M2-S1048576/offload.json) · [B 布局补跑](../outputs/training-20261127-four-scenario-evidence/offload_10t_1m_matched.json) · [SuperOffload](https://arxiv.org/abs/2509.21271)
+A 的 259.2 GB 准入线决定开和关的可行性。归档还给了**放宽容量**的 6.323 s 常驻参考，适合在备注中解释搬运代价。B 是该输入的健康最快常驻布局，补跑复现了它的原始步时。B 迁移同样的层数省 **2.022 GB/卡**，步时增加 **6.28%**。SuperOffload 论文使用 GH200、Grace CPU 和 NVLink-C2C，并包括 CPU 优化器等设计。图中昇腾对照数字取 A、D。[A 单点](../../outputs/training-20261127-tpcp-ep-fsdp2/cases/T3-M2-S1048576/offload.json) · [B 布局补跑](../../outputs/training-20261127-four-scenario-evidence/offload_10t_1m_matched.json) · [SuperOffload](https://arxiv.org/abs/2509.21271)
 
-**保留 100T 的对照。** 在本页结论条补上原讨论中的 100T、4M 案例，用来与新增的 10T 主案例互证。该超限布局常驻需要 260.448 GB/卡，迁移 13 层并提前两层预取后降为 259.133 GB/卡，完成步时为 207.176 s。同一负载在另一套可行常驻布局上达到 176.189 s。两种结果分别回答“能否救回这个布局”和“该负载哪个布局最快”。[100T 单点迁移对照](../outputs/training-20261127-tpcp-ep-fsdp2/cases/T3-M4-S4194304/offload.json)
+**保留 100T 的对照。** 在本页结论条补上原讨论中的 100T、4M 案例，用来与新增的 10T 主案例互证。该超限布局常驻需要 260.448 GB/卡，迁移 13 层并提前两层预取后降为 259.133 GB/卡，完成步时为 207.176 s。同一负载在另一套可行常驻布局上达到 176.189 s。两种结果分别回答“能否救回这个布局”和“该负载哪个布局最快”。[100T 单点迁移对照](../../outputs/training-20261127-tpcp-ep-fsdp2/cases/T3-M4-S4194304/offload.json)
 
 **第 8 页｜固定迁移 52 层，提前两层预取比按需搬运缩短 19.61% 步时。** 只比较上页布局 A。每卡每步 H2D **8.585 GB**、D2H **2.146 GB**，迁移字节数相同。
 
@@ -134,13 +136,13 @@ A 的 259.2 GB 准入线决定开和关的可行性。归档还给了**放宽容
 | 4 | 258.995 | 6.608 | 162.48 | 0.292 |
 | 8 | 259.160 | 6.608 | 162.48 | 0.293 |
 
-深度 2 到 8 的步时在毫秒精度下持平，显存余量从 **0.288 GB** 缩至 **0.040 GB**。若允许层数随深度改变，此布局另有 46 层、深度 2 的候选。固定层数图统一取 52 层。[实际五档扫描](../outputs/training-20261127-tpcp-ep-fsdp2/offload_sweep.csv)
+深度 2 到 8 的步时在毫秒精度下持平，显存余量从 **0.288 GB** 缩至 **0.040 GB**。若允许层数随深度改变，此布局另有 46 层、深度 2 的候选。固定层数图统一取 52 层。[实际五档扫描](../../outputs/training-20261127-tpcp-ep-fsdp2/offload_sweep.csv)
 
-在原健康研究的 110 个不同负载和两种重算策略中，**128 个“负载×策略”组合**找到了可由权重迁移救回的超限布局。每组的最优迁移候选与其同层数按需搬运对照，步时降幅中位数为 **10.76%**。这一统计衡量预取对已迁移布局的帮助。判断整个任务的最快方案时仍要比较可行常驻候选。[健康报告中的预取对照](../outputs/training-20261127-tpcp-ep-fsdp2/report.html)
+在原健康研究的 110 个不同负载和两种重算策略中，**128 个“负载×策略”组合**找到了可由权重迁移救回的超限布局。每组的最优迁移候选与其同层数按需搬运对照，步时降幅中位数为 **10.76%**。这一统计衡量预取对已迁移布局的帮助。判断整个任务的最快方案时仍要比较可行常驻候选。[健康报告中的预取对照](../../outputs/training-20261127-tpcp-ep-fsdp2/report.html)
 
 ### 第 9–12 页　场景 03　故障与故障恢复
 
-本章用 **50T、1M、SU4096** 贯穿方案、机制和结果。每种购置规模内保持健康吞吐最优的算子布局固定。每次观测 **48 小时**，策略间使用 **32 条配对日历、种子 37**。每台主机八张卡。每物理单元每小时的故障率分别为单卡 **1.25×10⁻⁵**、主机 **5×10⁻⁶**、整个 SU **2×10⁻⁴**。三者检测时间分别为 60/60/30 秒，物理维修耗时分别为 1,200/1,800/900 秒。常规同步保存每 25 个完成步一次，每次 8 秒。故障率、维修、建链和状态恢复时长均为情景输入，实际部署需用对应机型的现场日志校准。[原始参数](../outputs/training-20261127-fault-recovery/campaign.json)
+本章用 **50T、1M、SU4096** 贯穿方案、机制和结果。每种购置规模内保持健康吞吐最优的算子布局固定。每次观测 **48 小时**，策略间使用 **32 条配对日历、种子 37**。每台主机八张卡。每物理单元每小时的故障率分别为单卡 **1.25×10⁻⁵**、主机 **5×10⁻⁶**、整个 SU **2×10⁻⁴**。三者检测时间分别为 60/60/30 秒，物理维修耗时分别为 1,200/1,800/900 秒。常规同步保存每 25 个完成步一次，每次 8 秒。故障率、维修、建链和状态恢复时长均为情景输入，实际部署需用对应机型的现场日志校准。[原始参数](../../outputs/training-20261127-fault-recovery/campaign.json)
 
 **第 9 页｜先比较已有的应对方案，说明各自改变的时间或故障范围。** 采用同一 50 万卡健康布局。右侧重点画“仅缩短通信组建链”单因素对照。
 
@@ -153,7 +155,7 @@ A 的 259.2 GB 准入线决定开和关的可行性。归档还给了**放宽容
 | **完整副本隔离** | 检测后花 60 秒隔离受损恢复单元，健康单元按原有配额降容训练 | **77.02%** | **58.21** |
 | 调整持久保存周期 | 由每 25 步保存一次改为每 42 步一次，约十分钟，改变保存次数与可能回滚的进度 | 4.70% | 3.55 |
 
-只缩短建链的净吞吐相对增加 **5.93%**，有效训练占比提高 **0.35 个百分点**，平均每 48 小时少停训 **13.12 分钟**。快速建链可以举 Mnemosyne 为例，它复用健康通信资源并局部调整失效节点连接。这里的 30 秒是仿真指定的灵敏度参数。热备在此例的在用 SU 中没有空闲位置，备卡不跨域调入。存档可补充 ByteCheckpoint 的并行无关表示与加载时重分片，文献的存储性能与本实验固定 8 秒保存的假设分别注释。[原始恢复策略](../outputs/training-20261127-fault-recovery/training_reliability.csv) · [仅改变建链的配对结果](../outputs/training-20261127-four-scenario-evidence/fault_rebuild_summary.json) · [Mnemosyne](https://zhangmenghao.github.io/papers/APNet2025-Mnemosyne.pdf) · [ByteCheckpoint](https://www.usenix.org/conference/nsdi25/presentation/wan-borui)
+只缩短建链的净吞吐相对增加 **5.93%**，有效训练占比提高 **0.35 个百分点**，平均每 48 小时少停训 **13.12 分钟**。快速建链可以举 Mnemosyne 为例，它复用健康通信资源并局部调整失效节点连接。这里的 30 秒是仿真指定的灵敏度参数。热备在此例的在用 SU 中没有空闲位置，备卡不跨域调入。存档可补充 ByteCheckpoint 的并行无关表示与加载时重分片，文献的存储性能与本实验固定 8 秒保存的假设分别注释。[原始恢复策略](../../outputs/training-20261127-fault-recovery/training_reliability.csv) · [仅改变建链的配对结果](../../outputs/training-20261127-four-scenario-evidence/fault_rebuild_summary.json) · [Mnemosyne](https://zhangmenghao.github.io/papers/APNet2025-Mnemosyne.pdf) · [ByteCheckpoint](https://www.usenix.org/conference/nsdi25/presentation/wan-borui)
 
 **第 10 页｜用一张图说明仿真怎样划定副本，以及它如何退出和重入。**
 
@@ -163,7 +165,7 @@ A 的 259.2 GB 准入线决定开和关的可行性。归档还给了**放宽容
 4. **故障单元重新加入。** **+1,260 秒**物理维修完成，**+1,320 秒**完成建链，**+1,380 秒**状态加载完毕。到优化步边界，**+1,388.021 秒**开始首个满编步。画出“119 个健康单元训练”和“1 个故障单元维修、建链、加载”两条并行时间线。
 5. **退化情形。** 新故障可再次触发暂停和隔离。如果所有完整状态单元都失效，作业回到最近写完的持久检查点，等待全局恢复。失效发生在空闲卡且没有其他共享故障时，在用训练布局可继续工作。
 
-FT-HSDP 论文提供以副本为容错单位、动态梯度聚合与非阻塞追赶的机制参照。本地模型用恢复单元、时间屏障和逐步进度提交来核算。论文 §6.1 的 18 分钟例子中，12 个各 8,192 张 H100 的副本遇到一次故障，公开计时在仓库中复算为 **44.44% / 80.09%**。第 9–12 页的 50 万卡数字来自本地故障归档。[案例原始事件](../outputs/training-20261127-fault-recovery/incidents/T1-N500000-S1048576_replica.json.gz) · [论文算例本地核验](../outputs/training-20261127-fault-recovery/reference_control/training_reliability.json) · [FT-HSDP](https://arxiv.org/abs/2602.00277)
+FT-HSDP 论文提供以副本为容错单位、动态梯度聚合与非阻塞追赶的机制参照。本地模型用恢复单元、时间屏障和逐步进度提交来核算。论文 §6.1 的 18 分钟例子中，12 个各 8,192 张 H100 的副本遇到一次故障，公开计时在仓库中复算为 **44.44% / 80.09%**。第 9–12 页的 50 万卡数字来自本地故障归档。[案例原始事件](../../outputs/training-20261127-fault-recovery/incidents/T1-N500000-S1048576_replica.json.gz) · [论文算例本地核验](../../outputs/training-20261127-fault-recovery/reference_control/training_reliability.json) · [FT-HSDP](https://arxiv.org/abs/2602.00277)
 
 **第 11 页｜恢复策略会改变扩卡后的净收益。** 画三列购置规模、三组策略的净吞吐柱形图。三档健康布局分别有 98,304 / 196,608 / 491,520 张参与卡，24 / 48 / 120 个完整恢复单元。
 
@@ -173,7 +175,7 @@ FT-HSDP 论文提供以副本为容错单位、动态梯度聚合与非阻塞追
 | 全局重启 | 11.61 | 13.51 | 4.52 |
 | 完整副本隔离 | 22.12 | 41.05 | 58.21 |
 
-20 万扩到 50 万时，全局重启的净吞吐下降约 **66.5%**，隔离续训的净吞吐增加约 **41.8%**。每种规模内策略配对，跨规模布局按该规模各自的健康最优点选取。[按规模与策略的原始记录](../outputs/training-20261127-fault-recovery/training_reliability.csv)
+20 万扩到 50 万时，全局重启的净吞吐下降约 **66.5%**，隔离续训的净吞吐增加约 **41.8%**。每种规模内策略配对，跨规模布局按该规模各自的健康最优点选取。[按规模与策略的原始记录](../../outputs/training-20261127-fault-recovery/training_reliability.csv)
 
 **第 12 页｜把停训、降容训练和最终保留的进度分开记账。** 固定 50 万卡案例。按下表画堆叠条，用右栏写有效进度。所有墙钟项是 32 条日历均值，单位为小时。
 
@@ -182,7 +184,7 @@ FT-HSDP 论文提供以副本为容错单位、动态梯度聚合与非阻塞追
 | 全局重启 | 4.066 | 0 | 43.869 | 0.065 | 2.87 |
 | 完整副本隔离 | 4.041 | 34.110 | 8.996 | 0.853 | 36.97 |
 
-前四项相加各为 48 小时，最后一列单独展示。全局重启平均因回滚损失约 **1.15 个满速等效小时**的已执行进度。单事件 P50 按故障根因、恢复策略、已观测终点取数，并保留截尾数。48 小时是观测窗，适用于比较有效训练占比与净吞吐。[故障进度汇总](../outputs/training-20261127-fault-recovery/training_summary.json) · [恢复里程碑](../outputs/training-20261127-fault-recovery/recovery_milestones.csv)
+前四项相加各为 48 小时，最后一列单独展示。全局重启平均因回滚损失约 **1.15 个满速等效小时**的已执行进度。单事件 P50 按故障根因、恢复策略、已观测终点取数，并保留截尾数。48 小时是观测窗，适用于比较有效训练占比与净吞吐。[故障进度汇总](../../outputs/training-20261127-fault-recovery/training_summary.json) · [恢复里程碑](../../outputs/training-20261127-fault-recovery/recovery_milestones.csv)
 
 ### 第 13–14 页　场景 04　10T 集群规模扩展的线性度
 
@@ -193,7 +195,7 @@ FT-HSDP 论文提供以副本为容错单位、动态梯度聚合与非阻塞追
 | 两条彼此独立的 256K | 0.50017 | 0.36057 | 0.86074 |
 | 一条完整的 512K | 0.50017 | 0.72114 | 1.22131 |
 
-注意力项约为 **2.000 倍**，总有效算量为 **1.419 倍**。接到 50 万卡的实际仿真，两档各自每步处理 1,024 条序列，并选中相同布局。256K→512K 的原始吞吐由 **318.75→328.39 百万 token/s（+3.02%）**，有效计算吞吐由 **523.31→764.97 EFLOP/s（+46.18%）**，购置卡 MFU 从 **26.17%→38.25%**。ByteScale 用于解释混合长短序列的负载均衡和动态分组，本地扫描每个点均为等长序列。[算量与实跑 CSV](../outputs/training-20261127-10t-cluster-scaling/cluster_scaling.csv) · [ByteScale](https://doi.org/10.1145/3718958.3754352)
+注意力项约为 **2.000 倍**，总有效算量为 **1.419 倍**。接到 50 万卡的实际仿真，两档各自每步处理 1,024 条序列，并选中相同布局。256K→512K 的原始吞吐由 **318.75→328.39 百万 token/s（+3.02%）**，有效计算吞吐由 **523.31→764.97 EFLOP/s（+46.18%）**，购置卡 MFU 从 **26.17%→38.25%**。ByteScale 用于解释混合长短序列的负载均衡和动态分组，本地扫描每个点均为等长序列。[算量与实跑 CSV](../../outputs/training-20261127-10t-cluster-scaling/cluster_scaling.csv) · [ByteScale](https://doi.org/10.1145/3718958.3754352)
 
 **第 14 页｜卡数五倍增长，4K 和 4M 分别兑现 48.9% 与 87.8% 的理想扩展效率。** 主图横轴为十档长度，纵轴为相对同长度 10 万卡的加速比。画 10/20/50 万三条线，标出 2× 和 5× 理想参考线。若横轴按倍数间隔绘制，1M 到 4M 占两个间隔。配下表两端点或从全量 CSV 取全部十档。每格为购置卡 MFU / 有效计算吞吐 EFLOP/s。
 
@@ -204,7 +206,7 @@ FT-HSDP 论文提供以副本为容错单位、动态梯度聚合与非阻塞追
 | 512K | 66.53% / 266.11 | 50.16% / 401.29 | 38.25% / 764.97 | 2.875× |
 | 4M | 83.95% / 335.78 | 83.89% / 671.11 | 73.70% / 1,474.06 | 4.390× |
 
-20 万卡的 4M 是 1.99866×，对应两倍扩卡效率 99.93%。50 万卡在 4K 使用 262,144 张参与卡，在 4M 使用 491,520 张。各点重新选优，曲线的局部回落按原数据保留。[全量十档、三规模明细](../outputs/training-20261127-10t-cluster-scaling/cluster_scaling.csv)
+20 万卡的 4M 是 1.99866×，对应两倍扩卡效率 99.93%。50 万卡在 4K 使用 262,144 张参与卡，在 4M 使用 491,520 张。各点重新选优，曲线的局部回落按原数据保留。[全量十档、三规模明细](../../outputs/training-20261127-10t-cluster-scaling/cluster_scaling.csv)
 
 **第 15 页｜按任务约束选择配置。** 用四行表收束。① 切分与通算掩盖按相同布局的单块对照核算净步时收益。② 显存受限先检查真实容量，再比较迁移后吞吐与仍可常驻的其他布局。③ 易中断训练按 48 小时净吞吐、回滚和停训判定恢复策略。④ 扩卡按同长度加速比和强扩展效率判定投入效果，跨长度再看有效 EFLOP/s。每行保留“适用条件、要调的开关、验收指标、代表点”四项，标明数据来自本地仿真或论文实机。
 
@@ -220,7 +222,7 @@ FT-HSDP 论文提供以副本为容错单位、动态梯度聚合与非阻塞追
 | 19 | 集群有效计算吞吐，EFLOP/s | 使用有效前反向 FLOPs/步时。各组同列取最大值，每个模型按自己的激活参数、层数和隐藏宽度计算 |
 | 20 | 吞吐获选布局的分块步时降幅，% | 在同一布局、重算和权重策略下，对比单块与获选多块。各组同列取最大有值降幅。负值用红色，整组均为负时标粗最接近 0 的一项 |
 
-**用未舍入数值选优，再格式化展示。** 精确并列的所有数字均加粗。各页应有 40 / 40 / 52 / 40 / 34 个加粗数值。第 20 页有 118 个有效单块对照，71 个多块更快，47 个更慢。另外 12 个单块对照因显存超限而缺失分母，显示“超限”。例如 T1 的 4M 三档均属于这一情况，该列本组没有加粗值。此页的“降幅”专指**分块相对单块**。激活重计算开关、主机权重 offload 开关和恢复策略均有各自的对照实验。[五表显示值、原始精度及格式掩码](../outputs/training-20261127-four-scenario-evidence/appendix_matrices.json)
+**用未舍入数值选优，再格式化展示。** 精确并列的所有数字均加粗。各页应有 40 / 40 / 52 / 40 / 34 个加粗数值。第 20 页有 118 个有效单块对照，71 个多块更快，47 个更慢。另外 12 个单块对照因显存超限而缺失分母，显示“超限”。例如 T1 的 4M 三档均属于这一情况，该列本组没有加粗值。此页的“降幅”专指**分块相对单块**。激活重计算开关、主机权重 offload 开关和恢复策略均有各自的对照实验。[五表显示值、原始精度及格式掩码](../../outputs/training-20261127-four-scenario-evidence/appendix_matrices.json)
 
 <details>
 <summary>展开五张附录的全部 650 个数据位置及组内最优粗体</summary>

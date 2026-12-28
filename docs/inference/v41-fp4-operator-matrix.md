@@ -1,5 +1,7 @@
 # V4.1 FP4 / POD 算子级矩阵
 
+[文档目录](../README.md) · [项目首页](../../README.md)
+
 入口为 `scripts/run_v41_fine_matrix.py`，使用当前 `supernode_sim.operator_trace.apply_kernel_traces` 和原生事件引擎。已有 `CaseConfig` 的固定 512 卡 / EP128 前端案例及其历史数值不变；此矩阵扩展走独立 CLI。
 
 ```powershell

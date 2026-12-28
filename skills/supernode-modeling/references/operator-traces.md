@@ -1,6 +1,6 @@
 # 训练与推理的子算子执行描述
 
-图解入口：[算子级架构设计](../../../docs/simulation-architecture.md#55-算子级架构详图从组件到资源事件) · [执行流程与三个可复现案例](../../../docs/simulation-function-flows.md#16-子算子展开融合与-kernel-校准)。架构图解释组件、子算子、资源事件和外部时序证据的边界；案例分别展示训练反向拆分、prefill/decode 绑定及 NPUSim CA 导入。
+图解入口：[算子级架构设计](../../../docs/architecture/simulation-architecture.md#55-算子级架构详图从组件到资源事件) · [执行流程与三个可复现案例](../../../docs/architecture/simulation-function-flows.md#16-子算子展开融合与-kernel-校准)。架构图解释组件、子算子、资源事件和外部时序证据的边界；案例分别展示训练反向拆分、prefill/decode 绑定及 NPUSim CA 导入。
 
 当组件级 roofline 无法表达多个串行算子的启动、访存和临时工作区时，使用 `hardware.kernel_traces`。它细化既有组件事件，随后由原有 `kernel_profiles` 校准子算子耗时。外部方法与参数映射见 [reference-simulators.md](reference-simulators.md)。
 
@@ -107,7 +107,7 @@ python -m supernode_sim simulate outputs/operator-traces/inference.operators.con
 
 ## V4.1 Pro 10T FP4 / POD / DFlash 专用矩阵
 
-此设计使用独立的 CED/CSA2/Engram 四阶段适配器，不能把普通 `Config` 的开关当成已接入。`supernode_sim.case_studies.v41_fp4.fine` 已将当前 `apply_kernel_traces` 接入该适配器；矩阵入口是 `scripts/run_v41_fine_matrix.py`，报告入口是 `scripts/report_v41_fine_matrix.py`。范围、复跑命令和检查点约定见 [专用矩阵说明](../../../docs/v41-fp4-operator-matrix.md)。原固定 512 卡前端案例仍保留历史模式。
+此设计使用独立的 CED/CSA2/Engram 四阶段适配器，不能把普通 `Config` 的开关当成已接入。`supernode_sim.case_studies.v41_fp4.fine` 已将当前 `apply_kernel_traces` 接入该适配器；矩阵入口是 `scripts/run_v41_fine_matrix.py`，报告入口是 `scripts/report_v41_fine_matrix.py`。范围、复跑命令和检查点约定见 [专用矩阵说明](../../../docs/inference/v41-fp4-operator-matrix.md)。原固定 512 卡前端案例仍保留历史模式。
 
 默认扫描 TP=1/2/4/8、SP=1 或 TP，DP 按总卡数推导，保持 Prefill batch1 和全卡 Decode 总 batch。若用户指定其他布局策略，应修改候选，不把当前默认当成用户指定值。
 
@@ -115,7 +115,7 @@ python -m supernode_sim simulate outputs/operator-traces/inference.operators.con
 
 ## 本仓库 owner-star SP/CP 实验细化
 
-此前按上下文分片 Attention/KV 的独立 CP 预算实验，可用 `scripts/run_scaling_cp_fine.py` 接入原生子算子 trace，实际重跑 QK/softmax/AV、KDA、索引及专家 gate/up/activation/down 链。报告入口为 `scripts/report_scaling_cp_fine.py`；范围、前置数据、API、输出与验证见 [SP/CP 细粒度说明](../../../docs/cp-fine-operator-study.md)。
+此前按上下文分片 Attention/KV 的独立 CP 预算实验，可用 `scripts/run_scaling_cp_fine.py` 接入原生子算子 trace，实际重跑 QK/softmax/AV、KDA、索引及专家 gate/up/activation/down 链。报告入口为 `scripts/report_scaling_cp_fine.py`；范围、前置数据、API、输出与验证见 [SP/CP 细粒度说明](../../../docs/inference/cp-fine-operator-study.md)。
 
 该路径是上下文并行实验扩展，不是把 `execution.sequence_parallel` 开关改名。共享 D 与非整数专家预算仍明确保留未知形状；网络启动不随 kernel 启动假设缩放。默认 0/1 μs kernel 启动对照是工程敏感性，不能称作实机校准或实际 megakernel 收益。
 

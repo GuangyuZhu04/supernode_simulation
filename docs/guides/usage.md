@@ -1,8 +1,8 @@
 # 命令行与 Python API
 
-[文档目录](index.md) · [项目首页](../README.md) · [网页工作台](web-interface.md)
+[文档目录](../README.md) · [项目首页](../../README.md) · [网页工作台](web-interface.md)
 
-按照[安装说明](../README.md#使用方法)准备 Python 3.11+ 环境，在仓库根目录执行命令。已安装依赖时也可把 `snmodel` 替换为 `python -m supernode_sim`。Windows 用户可先用 `.\.venv\Scripts\Activate.ps1` 激活已有虚拟环境。
+按照[安装说明](../../README.md#使用方法)准备 Python 3.11+ 环境，在仓库根目录执行命令。已安装依赖时也可把 `snmodel` 替换为 `python -m supernode_sim`。Windows 用户可先用 `.\.venv\Scripts\Activate.ps1` 激活已有虚拟环境。
 
 ## 运行单个场景
 
@@ -12,11 +12,11 @@ snmodel estimate examples/demo_training.yaml -o outputs/estimate-training
 snmodel simulate examples/demo_training.yaml -o outputs/demo-training
 ```
 
-1. 用 `validate` 检查完整配置，包括卡数与并行组是否匹配。可从[四卡训练](../examples/demo_training.yaml)或[四卡推理](../examples/demo_inference.yaml)复制一份 YAML 后修改。
+1. 用 `validate` 检查完整配置，包括卡数与并行组是否匹配。可从[四卡训练](../../examples/demo_training.yaml)或[四卡推理](../../examples/demo_inference.yaml)复制一份 YAML 后修改。
 2. 用 `estimate` 快速估算资源需求和执行时间下界。它忽略部分争用，不能据此确认容量和服务目标均满足。
 3. 用 `simulate` 跟踪事件依赖、资源争用和内存分配，查看是否可行。先从小规模开始，大规模环形集合通信展开的事件数可能随参与卡数呈平方增长。
 
-多方案比较见[设计搜索](modeling.md#比较候选方案)。评估十万卡级的规则布局，使用[分级训练](training-fidelity/README.md)的独立清单。故障策略的对照命令见[恢复指南](training-fault-recovery.md)。
+多方案比较见[设计搜索](modeling.md#比较候选方案)。评估十万卡级的规则布局，使用[分级训练](../training-fidelity/README.md)的独立清单。故障策略的对照命令见[恢复指南](../training/training-fault-recovery.md)。
 
 ## 推理与请求服务
 
@@ -34,9 +34,9 @@ snmodel serve examples/serving_synthetic_model.yaml --serving examples/serving_s
 | 输出吞吐 | 输出 token 总量除以整批执行时间 | 成功输出 token 数除以从首个请求到达到最后一批结束的时间 |
 | 服务目标（SLO） | 用最慢请求的 TTFT 和 TPOT 验证时延目标 | 按请求核对成功与达标情况，另报样本分位数 |
 
-`serve` 按先到先服务的顺序组成固定批次，每个实例等整批结束再接收下一批。增加隔离实例也会增加总硬件。P99 只描述输入的请求样本。详见[请求配置与指标](../skills/supernode-modeling/references/serving.md)和[与 ServingCast 的差异](../skills/supernode-modeling/references/msmodeling-servingcast.md)。
+`serve` 按先到先服务的顺序组成固定批次，每个实例等整批结束再接收下一批。增加隔离实例也会增加总硬件。P99 只描述输入的请求样本。详见[请求配置与指标](../../skills/supernode-modeling/references/serving.md)和[与 ServingCast 的差异](../../skills/supernode-modeling/references/msmodeling-servingcast.md)。
 
-要复现检查点开关和一个或两个隔离实例的合成对照，可执行下列脚本。[参考仿真器映射](../skills/supernode-modeling/references/reference-simulators.md)和[湛卢训练参考](../skills/supernode-modeling/references/zhanlu-training.md)说明了各项指标的计算依据。
+要复现检查点开关和一个或两个隔离实例的合成对照，可执行下列脚本。[参考仿真器映射](../../skills/supernode-modeling/references/reference-simulators.md)和[湛卢训练参考](../../skills/supernode-modeling/references/zhanlu-training.md)说明了各项指标的计算依据。
 
 ```bash
 python skills/supernode-modeling/scripts/evaluate_reference_simulators.py --output outputs/reference-simulators
@@ -51,9 +51,9 @@ python skills/supernode-modeling/scripts/evaluate_reference_simulators.py --outp
 | 容量、通信与服务目标 | `report.md` 给出结论与假设，`result.json` 保留参数来源、配置哈希、状态和详细指标 |
 | 复现实验 | 用 `config.resolved.json` 作为输入，文件已合并校准参数 |
 | 哪些资源最繁忙、何时出现内存峰值 | 查看 `resources.csv` 和 `memory.csv`，区分速率单位 `unit` 与累计工作量单位 `work_unit` |
-| 请求或算子耗时 | `latency_breakdown.csv` 按关键路径拆解 TTFT 和 TPOT，`operator_breakdown.csv` 给出推理与训练的算子排名和分项。[时延归因说明](../skills/supernode-modeling/references/latency-breakdown.md) |
+| 请求或算子耗时 | `latency_breakdown.csv` 按关键路径拆解 TTFT 和 TPOT，`operator_breakdown.csv` 给出推理与训练的算子排名和分项。[时延归因说明](../../skills/supernode-modeling/references/latency-breakdown.md) |
 | 事件次序 | `simulate` 另有 `events.csv` 和 `timeline.json`，可用 Perfetto 或 Chrome Trace 打开时间线 |
-| 训练和故障恢复 | [训练实验](training-experiments.md)说明步时和峰值卡显存的读法。[故障记录](training-fault-recovery.md#核对恢复时延与训练损失)说明恢复事件与训练损失的统计范围 |
+| 训练和故障恢复 | [训练实验](../training/training-experiments.md)说明步时和峰值卡显存的读法。[故障记录](../training/training-fault-recovery.md#核对恢复时延与训练损失)说明恢复事件与训练损失的统计范围 |
 
 基础单位为字节、秒和 FLOP，TB 采用十进制。报告和网页中的时延可按毫秒展示，机器可读字段 `_s` 使用秒。`tpop_s` 与 `tpot_s` 同值。不可用的分项不能按零计入。
 

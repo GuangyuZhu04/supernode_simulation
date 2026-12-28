@@ -178,7 +178,7 @@ def main() -> None:
     manifest = {
         "created_date": "2026-11-03", "result_sha256": hashlib.sha256(raw).hexdigest(),
         "numeric_fingerprint": data["provenance"]["numeric_fingerprint"],
-        "reference_documents": ["docs/simulation-architecture.md", "docs/simulation-function-flows.md", "docs/diagrams/08-event-engine.mmd", "docs/fp4-512-case.md"],
+        "reference_documents": ["docs/architecture/simulation-architecture.md", "docs/architecture/simulation-function-flows.md", "docs/diagrams/08-event-engine.mmd", "docs/inference/fp4-512-case.md"],
         "source_files": ["supernode_sim/case_studies/v41_fp4/__init__.py", "supernode_sim/case_studies/v41_fp4/architecture.py", "supernode_sim/case_studies/v41_fp4/model.py", "supernode_sim/case_studies/v41_fp4/target.py", "supernode_sim/engine.py"],
         "assets": {k: {"file": f"assets/{k}.png", "sha256": hashlib.sha256((folder/"assets"/(k+".png")).read_bytes()).hexdigest(), "kind": "imagegen conceptual illustration; original pixels and alpha preserved"} for k in images},
         "checks": {"all_event_roofline_durations_match": True, "all_phase_duration_sums_match": True, "all_phase_memory_sums_match": True, "event_count": sum(p["native_completed_events"] for p in data["phases"].values())},

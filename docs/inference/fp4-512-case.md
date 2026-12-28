@@ -1,5 +1,7 @@
 # FP4 512 卡 / EP128 前端案例
 
+[文档目录](../README.md) · [项目首页](../../README.md)
+
 工作台左侧的 **FP4 案例** 或模型预设下的案例链接进入 `/fp4-case.html`。默认是 **950DT 96 GB/卡**，可切换 **950PR 128 GB/卡**。
 
 该案例来自 `outputs/deepseek-v41-pro-10t-pod-dflash-fp4-20261102` 的已完成实验。数值模块及必需的结构/硬件配置已迁入 `supernode_sim/case_studies/v41_fp4/`，安装包包含它们，运行时不依赖原 `outputs/`。原 FP4 / FP8 实验产物保持原样。

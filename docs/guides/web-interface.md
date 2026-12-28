@@ -1,10 +1,10 @@
 # 网页仿真工作台
 
-[文档目录](index.md) · [项目首页](../README.md) · [命令行与 Python API](usage.md)
+[文档目录](../README.md) · [项目首页](../../README.md) · [命令行与 Python API](usage.md)
 
 网页复用 `supernode-modeling` skill 对应的 `supernode_sim` 数值引擎。普通仿真使用 `analysis.run` / `write_report`，大规模结构化推理自动选择 `run_streaming`，请求服务使用 `simulate_serving` / `write_serving_report`；浏览器不生成模拟指标。
 
-调用 `supernode-modeling` skill 时，默认自动准备并打开此网页。可复用启动器负责检查依赖、复用匹配服务及避让占用端口；详细调用约定见 [Skill 前端流程](../skills/supernode-modeling/references/frontend.md)。以下手动启动方式继续可用。
+调用 `supernode-modeling` skill 时，默认自动准备并打开此网页。可复用启动器负责检查依赖、复用匹配服务及避让占用端口；详细调用约定见 [Skill 前端流程](../../skills/supernode-modeling/references/frontend.md)。以下手动启动方式继续可用。
 
 ## 启动
 
@@ -63,7 +63,7 @@ Linux / macOS 使用 `SUPERNODE_WEB_MEMORY_MIB=8192 python -m supernode_sim web`
 
 ## FP4 512 卡 / EP128 独立案例入口
 
-左侧 **FP4 案例** 和模型预设下的链接打开 `/fp4-case.html`，默认 950DT 96 GB/卡，可切换 950PR 128 GB/卡。该案例使用原实验的 CED/CSA2/Engram 与 POD/DFlash 分阶段模型，输入为独立 `CaseConfig`，任务模式为 `pod_dflash`，不转成普通场景 `Config`。同一后台队列负责运行、取消、输入快照及报告；案例历史在案例页查看。具体默认负载、时延口径、复跑命令与检查点对照见 [案例说明](fp4-512-case.md)。
+左侧 **FP4 案例** 和模型预设下的链接打开 `/fp4-case.html`，默认 950DT 96 GB/卡，可切换 950PR 128 GB/卡。该案例使用原实验的 CED/CSA2/Engram 与 POD/DFlash 分阶段模型，输入为独立 `CaseConfig`，任务模式为 `pod_dflash`，不转成普通场景 `Config`。同一后台队列负责运行、取消、输入快照及报告；案例历史在案例页查看。具体默认负载、时延口径、复跑命令与检查点对照见 [案例说明](../inference/fp4-512-case.md)。
 
 ## 请求级服务仿真
 
@@ -91,13 +91,13 @@ Linux / macOS 使用 `SUPERNODE_WEB_MEMORY_MIB=8192 python -m supernode_sim web`
 | Atlas 950 保护端口降速与掉卡 | 区分降速期间继续训练和掉卡后的全停、回滚 |
 | 算子级掉卡恢复与短时链路降速 | 中断前作废的工作、Host 读回及整步重放 |
 | 心跳检测、告警排队与通信组重建 | 两次告警是在等调度线程，还是在等前一次恢复完成 |
-| [Ascend 950 HCCL 通信域重建](ascend950-hccl-recovery.md) | 对照 Rank Table 冷建与快照恢复，查看子域和邻接对数量、分阶段耗时及完成时间 |
+| [Ascend 950 HCCL 通信域重建](../training/ascend950-hccl-recovery.md) | 对照 Rank Table 冷建与快照恢复，查看子域和邻接对数量、分阶段耗时及完成时间 |
 | 集合通信分块重传与备路切换 | 已确认字节、重复发送字节、备路续传时延 |
 | DP 梯度桶局部恢复与反向计算重叠 | 快照开销、桶重试和整步回退次数 |
 | HSDP 同代副本迁移 | 稠密分片和专家分片各自由哪张卡提供、何时重新入组 |
 | MoE 专家分区重映射与局部补算 | 镜像、补算、激活回传与建链的重叠时间 |
 
-“—”表示该项不适用或缺少记录，“未观测”表示未看到该阶段完成。恢复总时延扣除控制面与数据面重叠，作业全停按停顿区间并集计算。局部恢复期间其他训练工作可能继续。独立的多规模、多策略清单用 CLI 运行，详见[预训练故障与故障恢复使用指南](training-fault-recovery.md)。
+“—”表示该项不适用或缺少记录，“未观测”表示未看到该阶段完成。恢复总时延扣除控制面与数据面重叠，作业全停按停顿区间并集计算。局部恢复期间其他训练工作可能继续。独立的多规模、多策略清单用 CLI 运行，详见[预训练故障与故障恢复使用指南](../training/training-fault-recovery.md)。
 
 ## 训练账本与执行证据
 

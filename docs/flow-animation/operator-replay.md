@@ -1,6 +1,6 @@
 # V4.1 Pro 10T 算子回放与复现
 
-[动画目录](README.md) · [文档目录](../index.md) · [项目首页](../../README.md)
+[动画目录](README.md) · [文档目录](../README.md) · [项目首页](../../README.md)
 
 ## 查看仿真记录
 
@@ -11,7 +11,7 @@
 
 ## 理解两种仿真范围
 
-**整网时延**来自 [FP4 / DFlash 案例](../fp4-512-case.md)对 64 层合成模型的分阶段仿真。配置使用 512 卡，TP4、EP128、SP1，输入长度 128K。Prefill 的批量为 1，Decode 的总批量为 32，两者分别计算。每个解码块长度为 8，净接受 6 个 token 是给定的条件。将 Draft、Verify 和 Commit 的耗时相加再除以 6，得到页面上的 TPOT。
+**整网时延**来自 [FP4 / DFlash 案例](../inference/fp4-512-case.md)对 64 层合成模型的分阶段仿真。配置使用 512 卡，TP4、EP128、SP1，输入长度 128K。Prefill 的批量为 1，Decode 的总批量为 32，两者分别计算。每个解码块长度为 8，净接受 6 个 token 是给定的条件。将 Draft、Verify 和 Commit 的耗时相加再除以 6，得到页面上的 TPOT。
 
 **子算子展开**在第 0 层共享专家的独立单卡计算图上运行。整网案例适配器将四个阶段交给 `engine.simulate()`，不会自动应用这份 `kernel_traces`。局部示例将三矩阵预算拆成 up、gate、down，保留原事件的完成标记和后继依赖，原 FLOPs 与 HBM 访问总量保持不变。每项另设 1 微秒启动时间和 256 KiB 工作区，SwiGLU 沿用独立的 FP32 预算。该演示未使用实测算子计时，局部结果不改变整网指标。
 
