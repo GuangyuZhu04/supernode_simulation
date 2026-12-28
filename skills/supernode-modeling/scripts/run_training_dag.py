@@ -70,14 +70,22 @@ def main(argv=None):
                 raw = {'source': graph.source.model_dump()}
             raw[key] = read_data(file)
         schedule = DagSchedule.model_validate(raw) if raw is not None else None
+        del raw
         ports = PortModel.model_validate(read_data(args.ports)) if args.ports else None
         policy = Mechanisms() if args.baseline else Mechanisms.detailed()
         if args.mechanisms:
             policy = Mechanisms(**dict.fromkeys(args.mechanisms, True))
 
         def results():
+            # The first compiler resolves any workload and update sequence,
+            # and supplies their original manifests to the report writer.
+            # Only static inputs survive; each level prices and schedules anew.
+            resolved_graph, resolved_schedule = graph, schedule
             for level in args.levels:
-                compiler = Compiler(study, graph, int(level[1:]), policy, ports=ports, schedule=schedule)
+                compiler = Compiler(
+                    study, resolved_graph, int(level[1:]), policy, ports=ports, schedule=resolved_schedule
+                )
+                resolved_graph, resolved_schedule = compiler.graph, compiler.schedule
                 summary, events = compiler.run()
                 yield compiler, summary, events
                 del compiler, summary, events

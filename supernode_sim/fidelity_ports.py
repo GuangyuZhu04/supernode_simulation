@@ -171,17 +171,23 @@ class PortMap:
             # First-chunk propagation hidden by serialization has already
             # been removed from startup_s by the pipelined ring probe.
             delay = max(0.0, probe['startup_s'] - probe['rendezvous_s']) / rounds
-            for i in range(rounds):
-                gaps.append(delay)
-                for old in job['legs']:
-                    d = old['lane']
-                    size = old['size'] / rounds
-                    wire = (
-                        probe['legs'][d]['wire_bytes'] / self.hops[d] / rounds if self.level >= 2 else size
-                    )
-                    legs.append(
-                        self._leg(job, route, d, size, wire, old['duration_s'] / rounds, i, phase(i))
-                    )
+            # Round geometry is identical even across the two AllReduce phases.
+            # Each scheduled leg still owns its mutable work and timing fields.
+            gaps = [delay] * rounds
+            for old in job['legs']:
+                d = old['lane']
+                size = old['size'] / rounds
+                wire = probe['legs'][d]['wire_bytes'] / self.hops[d] / rounds if self.level >= 2 else size
+                legs.append(self._leg(job, route, d, size, wire, old['duration_s'] / rounds, 0, phase(0)))
+            first_round = tuple(legs)
+            for i in range(1, rounds):
+                step = phase(i)
+                for template in first_round:
+                    leg = template.copy()
+                    leg['stage'] = i
+                    leg['step'] = step
+                    leg['work'] = template['work'].copy()
+                    legs.append(leg)
         if len(gaps) != rounds or not isclose(
             fsum(x['size'] for x in legs), fsum(x['size'] for x in job['legs'])
         ):

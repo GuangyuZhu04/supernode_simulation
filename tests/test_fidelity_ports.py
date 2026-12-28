@@ -244,3 +244,30 @@ def test_cli_keeps_stage_windows_and_port_ledger(tmp_path):
     assert any(row['port_work_B'] for row in legs)
     assert (tmp_path / 'L4/ports/pairs.csv').exists()
     assert case['port_summary']['max_integral_error_bytes'] < 0.1
+
+
+def test_mixed_ring_rounds_reuse_only_geometry(monkeypatch):
+    from supernode_sim.fidelity_ports import PortMap
+
+    c = compiler(kind='allreduce', group=range(8), amount=7 * 4096, algorithm='ring', only=True)
+    seen = []
+    make = PortMap._leg
+
+    def count(self, job, route, lane, *args):
+        seen.append(lane)
+        return make(self, job, route, lane, *args)
+
+    monkeypatch.setattr(PortMap, '_leg', count)
+    first_summary, (event,) = c.run()
+    assert sorted(seen) == ['SO', 'SU']
+    legs = event['legs']
+    assert len(legs) == len({id(leg['work']) for leg in legs}) == 28
+    assert [leg['stage'] for leg in legs] == [i // 2 for i in range(28)]
+    assert [leg['step'] for leg in legs] == ['reducescatter'] * 14 + ['allgather'] * 14
+    baseline = legs[2]['work']['HBM']
+    legs[0]['work']['HBM'] = -1
+    assert legs[2]['work']['HBM'] == baseline
+    second_summary, (other,) = c.run()
+    assert second_summary == first_summary
+    assert other['legs'][0]['work']['HBM'] == baseline
+    assert other['legs'][0] is not legs[0]

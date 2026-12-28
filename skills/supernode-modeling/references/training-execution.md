@@ -100,4 +100,18 @@ board:
 3. 核实每张卡的仅本地活动、通算重叠、单路暴露、多路暴露和空闲之和。多步与不平衡运行还需要 `global_step_s` 与 `finishing_rank`。将设备活动、首末设备跨度、官方 Stage、主机墙钟分别评分，不能把缺失分项记为实测零。
 4. 原任务先按完整事件和分组冻结预测，再读实测。对代表层、热点分桶、并发流、同类通信累计 WAPE、四项活动绝对误差和整步分别评分。保留不同触发条件和不同拓扑的退步项。详见[盘古跨卡调度验证](../../../docs/training-fidelity/pangu-schedule-v3.md)。
 
+## 7　测量本地仿真耗时
+
+比较引擎版本时，区分主机执行仿真所花的时间与模型预测的训练步时。用 [benchmark_training_dag.py](../../../scripts/benchmark_training_dag.py) 跑同一组 L4 输入。默认使用联合八卡三步样例，预热一次，测五次。计时覆盖编译、资源竞争调度、MGraph 复核和端口审计，不含读文件、输出摘要比对及结果导出。两次运行使用相同的 Python 环境、同一台机器和相同的预热与重复次数。
+
+```powershell
+# 旧版路径指向另一个可信的本地源码目录，需包含支持当前输入的 supernode_sim
+python -X utf8 scripts/benchmark_training_dag.py --implementation-root ../previous -o outputs/dag-before.json
+python -X utf8 scripts/benchmark_training_dag.py --compare outputs/dag-before.json -o outputs/dag-after.json
+```
+
+已有完整盘古归档时，两条命令均可附加 `--inputs outputs/pangu-schedule-v3/issue6/selected/L4`。输入目录需要 `study.json`、`graph.json.gz`、`schedule.json` 和 `ports.json`。长任务可先用 `--warmups 0 --repeats 1` 检查结果等价性，单次耗时容易受机器负载影响。主机中位耗时见 `median_s`，预测步时见 `prediction.step_s`。只有输入和预测摘要一致时才输出加速比。摘要逐项覆盖主卡及其他代表卡事件、阶段时钟、算子、关键路径、通信组和端口审计。
+
+一次运行中只复用不随当前时刻变化的计算。相同工作负载可复用展开模板，同一环协议的各轮复用分片参数。活动流按顺序、资源需求、独占时长下界与权重匹配，限量缓存仅在本次回放有效。进度、就绪、队列、等待和完成时钟始终按当前图重新求解。各级共享静态结构，但独立求解服务时间与竞争。物理全展开或高并发下仍需核对内存峰值。
+
 <!-- provenance: supernode-modeling/v1/6a59b538f5ef501d8e441336f7e18090 -->

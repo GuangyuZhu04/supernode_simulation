@@ -730,10 +730,17 @@ class Compiler:
                 callback(t0, t1, {k: v for k, v in rates.items() if k[0] < width})
 
             report = callback if physical else primary if callback else None
-            self.rank_events = replay(expanded, caps, on_interval=report)
+            # Compilation gives each invocation its own job and leg dictionaries.
+            # Rank expansion replaces every peer leg. No bind callback needs
+            # the original objects, so replay can consume them in place.
+            self.rank_events = replay(expanded, caps, on_interval=report, _take_ownership=True)
             initial = self.rank_events[:width]
         else:
-            initial = replay(jobs, self.capacities, on_interval=callback) if self.level else []
+            initial = (
+                replay(jobs, self.capacities, on_interval=callback, _take_ownership=not bind)
+                if self.level
+                else []
+            )
         self.group_coverage = coverage(
             initial or expanded[:width], self.rank_layout, self.graph, physical=bool(physical)
         )
@@ -760,6 +767,7 @@ class Compiler:
                     control_sum_s=fsum(e.get('control_s', 0) for e in events),
                     control_queue_sum_s=fsum(e.get('control_queue_s', 0) for e in events),
                 )
+        primary_host = host_summary(events) if host and events else None
         if self.rank_events:
             last = max(self.rank_events, key=lambda e: e['end_s'])
             activities = []
@@ -789,7 +797,7 @@ class Compiler:
                     },
                 )
                 if host:
-                    host_info = host_summary(local)
+                    host_info = host_summary(local) if i else primary_host
                     row.update(
                         host_ready_finish_s=host_info['runtime_finish_s'],
                         host_only_idle_s=host_info['host_only_idle_s'],
@@ -803,8 +811,8 @@ class Compiler:
                 global_positions_per_s=self.graph.positions / last['end_s'],
                 rendezvous_calls=sum('cohort' in e for e in events),
             )
-        if host and events:
-            summary['host'] = host_summary(events)
+        if primary_host is not None:
+            summary['host'] = primary_host
         if events and 'iteration' in events[0]:
             summary['iterations'] = iteration_stats(self.rank_events or events)
         if self.window_details:

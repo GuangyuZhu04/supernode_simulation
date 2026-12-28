@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
 from heapq import heappop, heappush
 from math import fsum, inf, isfinite, ulp
 
@@ -23,7 +23,7 @@ def _number(value, name, *, positive=False):
     return value
 
 
-def _rates(work, caps, weights):
+def _rates(work, caps, weights, services=None):
     """Apply weights only to flows sharing a congested physical port.
 
     First reserve the ordinary allocation of compute, DMA and flows not in
@@ -31,7 +31,7 @@ def _rates(work, caps, weights):
     original solo ceilings. This prevents a network label from buying a
     larger HBM share from a GEMM, even when memory and fabric are both full.
     """
-    baseline = max_min_rates(work, caps)
+    baseline = max_min_rates(work, caps) if services is None else _max_min_rates(services, caps)
     if not weights or len(work) == 1:
         return baseline
     users = defaultdict(list)
@@ -67,6 +67,129 @@ def _rates(work, caps, weights):
     return baseline
 
 
+class _SerialRates:
+    """One stream of single-leg jobs cannot have a competing transfer."""
+
+    def __init__(self, caps):
+        self.caps = caps
+        self.private = object()
+        self.caps[self.private] = 1.0
+        self.previous = None
+
+    def activate(self, key, leg):
+        signature = (leg['work'], leg['duration_s'])
+        if signature != self.previous:
+            # Use the same normalized arithmetic as the concurrent solver.
+            # Taking 1/solo_s directly can change ties by one ULP.
+            amounts = {**leg['work'], self.private: leg['duration_s']}
+            self.speed = max_min_rates({key: amounts}, self.caps)[key]
+            self.previous = signature
+        self.current = {key: self.speed}
+
+    def finish(self, key):
+        self.current = None
+
+    def solve(self):
+        return self.current
+
+
+class _ActiveRates:
+    """Reuse only fractional speeds, never progress, clocks or event IDs.
+
+    A leg's duration is an independent capacity-one constraint, so two
+    otherwise identical legs still own separate floors. Only the order of
+    flows and their demands, weights and floors can affect a rate solve
+    within one replay. Retain that order even for floating-point ties.
+    """
+
+    # Intern only small service descriptions. The vector keys hold tokens,
+    # not the underlying demand lists, so 256-way groups stay inexpensive.
+    _PROFILES = 1024
+    _MISS_LIMIT = 32
+    _MAX_RESOURCES = 64
+    # Short signatures can recur thousands of intervals apart. Cap total
+    # vector entries too, so wide physical groups cannot fill 4096 x 256 slots.
+    _LIMIT = 4096
+    _MAX_FLOWS = 256
+    _CACHE_FLOWS = 65536
+
+    def __init__(self, caps):
+        self.caps = caps
+        self.work = {}
+        self.weights = {}
+        self.services = {}
+        self.tokens = {}
+        self.profiles = OrderedDict()
+        self.cache = OrderedDict()
+        self.cached_flows = 0
+        self.profile_misses = 0
+        self.current = None
+
+    def activate(self, key, leg):
+        private = object()
+        self.caps[private] = 1.0
+        work = leg['work']
+        weight = leg.get('weight', 1)
+        floor = leg['duration_s']
+        amounts = {**work, private: floor}
+        self.work[key] = amounts
+        # Overflow entries get a fresh token. A profile evicted while
+        # still active cannot be confused with any later allocation.
+        signature = (tuple(work.items()), floor, weight) if len(work) <= self._MAX_RESOURCES else None
+        known = self.profiles.get(signature)
+        if known is None:
+            self.profile_misses += 1
+            token = object()
+            solo, demands = _prepare_service(amounts, self.caps)
+            if signature is not None:
+                if len(self.profiles) >= self._PROFILES:
+                    self.profiles.popitem(last=False)
+                self.profiles[signature] = token, solo, demands[:-1], demands[-1][1]
+        else:
+            self.profile_misses = 0
+            self.profiles.move_to_end(signature)
+            token, solo, shared, limit = known
+            demands = shared + ((private, limit),)
+        self.services[key] = solo, demands
+        self.tokens[key] = token
+        if weight != 1:
+            self.weights[key] = weight
+        self.current = None
+
+    def finish(self, key):
+        amounts = self.work.pop(key)
+        # The private duration constraint is always appended last.
+        del self.caps[next(reversed(amounts))], self.services[key], self.tokens[key]
+        self.weights.pop(key, None)
+        self.current = None
+
+    def solve(self):
+        if self.current is not None:
+            return self.current
+        width = len(self.services)
+        # Streams of entirely new demands rarely reuse joint rates. Resume
+        # admitting combinations as soon as an individual profile repeats.
+        cacheable = (
+            self.profile_misses < self._MISS_LIMIT and width <= self._MAX_FLOWS and width <= self._CACHE_FLOWS
+        )
+        if cacheable:
+            signature = tuple(self.tokens.values())
+            previous = self.cache.get(signature)
+            if previous is not None:
+                self.cache.move_to_end(signature)
+                self.current = dict(zip(self.services, previous, strict=True))
+                return self.current
+        rates = _rates(self.work, self.caps, self.weights, self.services)
+        if cacheable:
+            while len(self.cache) >= self._LIMIT or self.cached_flows + width > self._CACHE_FLOWS:
+                _, evicted = self.cache.popitem(last=False)
+                self.cached_flows -= len(evicted)
+            self.cache[signature] = tuple(rates.values())
+            self.cached_flows += width
+        self.current = rates
+        return rates
+
+
 def _solo_time(legs, indices, caps):
     """Replay only siblings if their simultaneous solo rates would overbook a port."""
     if not indices:
@@ -79,7 +202,7 @@ def _solo_time(legs, indices, caps):
             load[k] += v / legs[i]['solo_s']
     if all(speed <= caps[k] * (1 + 1e-12) for k, speed in load.items()):
         return max(legs[i]['solo_s'] for i in indices)
-    local = dict(caps)
+    local = {k: caps[k] for k in load}
     work = {}
     for i in indices:
         private = object()
@@ -100,9 +223,13 @@ def _solo_time(legs, indices, caps):
     return elapsed
 
 
-def replay(events: list[dict], capacities: dict[str, float], *, on_interval=None) -> list[dict]:
+def replay(
+    events: list[dict], capacities: dict[str, float], *, on_interval=None, _take_ownership=False
+) -> list[dict]:
     """Schedule logical operations in dependency order; return copies in input order.
 
+    The compiler may transfer ownership of unique, disposable job and leg
+    dictionaries. The default preserves every input for independent reruns.
     Each operation holds its stream from admission to completion of its last
     leg. Without phases all legs start after the same fixed startup. An
     optional 'phase_delays_s' sequence inserts gaps *between* successive
@@ -128,12 +255,8 @@ def replay(events: list[dict], capacities: dict[str, float], *, on_interval=None
     """
     caps = {name: _number(v, 'capacity', positive=True) for name, v in capacities.items()}
     jobs, successors, indegree = {}, defaultdict(list), {}
-    # A private resource with capacity one limits a leg to 1/duration_s.
-    # Object keys cannot alias any resource in the supplied capacity map.
-    demands, private = {}, {}
     stages, current = {}, {}
     groups_by_phase, phase_arrivals = defaultdict(list), defaultdict(dict)
-    active_weights = {}
     listeners, cohorts = defaultdict(list), defaultdict(list)
     controllers = {}
     for event in events:
@@ -156,18 +279,26 @@ def replay(events: list[dict], capacities: dict[str, float], *, on_interval=None
         empty = event.get('empty_expert_group') and event.get('kind') == 'compute'
         if not event['legs'] and not startup and 'phase_group' not in event and not empty:
             raise ValueError('An empty event needs a positive startup_s')
-        legs = []
+        legs = event['legs'] if _take_ownership else []
         for index, leg in enumerate(event['legs']):
             if 'weight' in leg:
                 _number(leg['weight'], 'leg weight', positive=True)
             floor = _number(leg['duration_s'], 'duration_s', positive=True)
-            work = {k: _number(v, 'work') for k, v in leg['work'].items()}
-            if work.keys() - caps.keys():
-                raise ValueError(f'Event {eid} references an unknown resource')
-            solo = max(floor, max((v / caps[k] for k, v in work.items()), default=0.0))
+            work = {}
+            solo = floor
+            for k, value in leg['work'].items():
+                if k not in caps:
+                    raise ValueError(f'Event {eid} references an unknown resource')
+                amount = work[k] = _number(value, 'work')
+                service = amount / caps[k]
+                if service > solo:
+                    solo = service
             if not isfinite(startup + solo) or not isfinite(1.0 / solo):
                 raise ValueError(f'Unrepresentable solo service for event {eid}, leg {index}')
-            legs.append(dict(leg, work=work, solo_s=solo))
+            if _take_ownership:
+                leg.update(work=work, solo_s=solo)
+            else:
+                legs.append(dict(leg, work=work, solo_s=solo))
         deps = list(event['deps'])
         if any(type(dep) is not int for dep in deps):
             raise ValueError(f'Invalid dependency for event {eid}')
@@ -190,15 +321,20 @@ def replay(events: list[dict], capacities: dict[str, float], *, on_interval=None
             solo = _solo_time(legs, range(len(legs)), caps)
         if not isfinite(startup + solo):
             raise ValueError('Non-finite collective service')
-        jobs[eid] = dict(event, deps=deps, legs=legs, solo_s=startup + solo)
+        if _take_ownership:
+            event.update(deps=deps, legs=legs, solo_s=startup + solo)
+            jobs[eid] = event
+        else:
+            jobs[eid] = dict(event, deps=deps, legs=legs, solo_s=startup + solo)
         if 'phase_group' in event:
             group = event['phase_group']
             if not isinstance(group, str) or not group.strip() or eid not in stages:
                 raise ValueError('Expected a named phase group with explicit stages')
             groups_by_phase[group].append(eid)
             jobs[eid]['phase_wait_s'] = 0.0
-        indegree[eid] = len(set(deps))
-        for dep in set(deps):
+        predecessors = set(deps)
+        indegree[eid] = len(predecessors)
+        for dep in predecessors:
             successors[dep].append(eid)
         for source, edge, delay in event.get('signals', ()):
             milestone = isinstance(edge, str) and edge.startswith('part:') and edge[5:].isdecimal()
@@ -231,6 +367,9 @@ def replay(events: list[dict], capacities: dict[str, float], *, on_interval=None
         if any(not any(group) for group in zip(*(stages[i][0] for i in ids))):
             raise ValueError('Empty physical phase')
 
+    first = next(iter(jobs.values()), None)
+    serial = first and all(len(j['legs']) <= 1 and j['stream'] == first['stream'] for j in jobs.values())
+    active = _SerialRates(caps) if serial else _ActiveRates(caps)
     now = 0.0
     queues = defaultdict(list)
     available = set()
@@ -343,12 +482,8 @@ def replay(events: list[dict], capacities: dict[str, float], *, on_interval=None
             # Only active legs participate in the next water-filling solve.
             # Materializing a private constraint for every future round
             # otherwise dominates memory on an expanded multi-rank graph.
-            private[key] = object()
-            demands[key] = {**legs[index]['work'], private[key]: legs[index]['duration_s']}
+            active.activate(key, legs[index])
             remaining[key] = 1.0
-            caps[private[key]] = 1.0
-            if legs[index].get('weight', 1) != 1:
-                active_weights[key] = legs[index]['weight']
 
     def launch(eid):
         job = jobs[eid]
@@ -442,31 +577,36 @@ def replay(events: list[dict], capacities: dict[str, float], *, on_interval=None
             continue
         if not remaining and not starting and not delivery and not host_pending:
             break
-        rates = _rates(demands, caps, active_weights) if remaining else {}
-        if any(rate <= 0 or not isfinite(rate) for rate in rates.values()):
-            raise ArithmeticError('Replay progress rates must be positive and finite')
-        times = {k: remaining[k] / v for k, v in rates.items()}
+        rates = active.solve() if remaining else {}
         next_start = starting[0][0] if starting else inf
         if delivery:
             next_start = min(next_start, delivery[0][0])
         if host_pending:
             next_start = min(next_start, host_pending[0][0])
-        dt = min(next_start - now, min(times.values(), default=inf))
+        dt = next_start - now
+        times = {}
+        for key, rate in rates.items():
+            if rate <= 0 or not isfinite(rate):
+                raise ArithmeticError('Replay progress rates must be positive and finite')
+            duration = times[key] = remaining[key] / rate
+            if duration < dt:
+                dt = duration
         end = min(now + dt, next_start)
         if not isfinite(end) or end <= now:
             raise ArithmeticError('Replay clock cannot advance')
         if on_interval is not None:
             on_interval(now, end, rates.copy())
         now = end
+        resolution = ulp(now)
         for key, rate in rates.items():
             remaining[key] -= dt * rate
             # Tied completions at a late absolute timestamp may leave a
             # sub-ULP residual even when the leg's relative remainder is
             # nontrivial. Complete these together before reallocating rates.
-            if times[key] - dt > ulp(now) and remaining[key] > 0:
+            if times[key] - dt > resolution and remaining[key] > 0:
                 continue
-            del remaining[key], caps[private.pop(key)], demands[key]
-            active_weights.pop(key, None)
+            del remaining[key]
+            active.finish(key)
             eid, index = key
             jobs[eid]['legs'][index]['end_s'] = now
             outstanding[eid] -= 1

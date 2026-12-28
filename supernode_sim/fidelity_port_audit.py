@@ -33,6 +33,13 @@ def _mean(amount, duration):
     return amount / duration if duration else None
 
 
+def _record_tx(stats, speed, dt):
+    stats['tx_s'] += dt
+    stats['payload_bytes'] += speed * dt
+    if speed > stats['peak_Bps']:
+        stats['peak_Bps'] = speed
+
+
 def _pair_fields(a, b, count):
     # For an intra-family pair there is no canonical left and right stream.
     # Report the combined rate once on side A.
@@ -102,51 +109,111 @@ class _Book:
         if len(active) > 1:
             self.record('window_overlap_s', set(_pairs(groups, self.order)), dt)
 
+    def two_legs(self, payload, shared, saturated, dt):
+        """Two distinct operations, one leg apiece: only one possible pair.
+
+        Every shared port carries both legs. No group membership sets or
+        per-resource pair discovery are needed, even for striped ports.
+        """
+        left, right = payload
+        a, b = self.labels[left[0]], self.labels[right[0]]
+        if self.order[a] > self.order[b]:
+            a, b, left, right = b, a, right, left
+        if a == b:
+            speeds = {a: payload[left] + payload[right]}
+        else:
+            speeds = {a: payload[left], b: payload[right]}
+        for name, speed in speeds.items():
+            group = self.groups[name]
+            _record_tx(group, speed, dt)
+            group['tx_overlap_s'] += dt
+            if shared:
+                group['shared_port_s'] += dt
+            if saturated:
+                group['saturated_port_s'] += dt
+        pairs = ((a, b),)
+        self.record('tx_overlap_s', pairs, dt)
+        if shared:
+            self.record('shared_port_s', pairs, dt)
+            pair = self.pairs[a, b]
+            if a == b:
+                # Match the ordinary per-leg accumulation order, including
+                # rounding when both legs contribute to the same side.
+                for key in {left, right}:
+                    pair['shared_a_bytes'] += payload[key] * dt
+            else:
+                pair['shared_a_bytes'] += payload[left] * dt
+                pair['shared_b_bytes'] += payload[right] * dt
+        if saturated:
+            self.record('saturated_port_s', pairs, dt)
+        if self.dimension == 'family':
+            for port, wire in shared.items():
+                c = self.port_pairs[port, a, b]
+                c['shared_port_s'] += dt
+                if port in saturated:
+                    c['saturated_port_s'] += dt
+                if a == b:
+                    c['shared_a_bytes'] += fsum(wire.values()) * dt
+                else:
+                    # As with fsum on a one-leg side, use float wire
+                    # rates even when the callback uses whole numbers.
+                    c['shared_a_bytes'] += float(wire[left]) * dt
+                    c['shared_b_bytes'] += float(wire[right]) * dt
+        return speeds
+
     def transfer(self, payload, shared, saturated, dt):
+        """Book two or more simultaneous operations by leg, in input order."""
+        if len(payload) == 2:
+            return self.two_legs(payload, shared, saturated, dt)
         by_category = defaultdict(set)
-        totals = Counter()
+        totals = {}
         for (eid, _), rate in payload.items():
             name = self.labels[eid]
             by_category[name].add(eid)
-            totals[name] += rate
-        multi = sum(map(len, by_category.values())) > 1
+            totals[name] = totals.get(name, 0) + rate
         for name, speed in totals.items():
             c = self.groups[name]
-            c['tx_s'] += dt
-            c['payload_bytes'] += speed * dt
-            c['peak_Bps'] = max(c['peak_Bps'], speed)
-            if multi:
-                c['tx_overlap_s'] += dt
-        if not multi:
-            return totals
+            _record_tx(c, speed, dt)
+            c['tx_overlap_s'] += dt
         self.record('tx_overlap_s', set(_pairs(by_category, self.order)), dt)
+        if not shared:
+            return totals
 
         # A pair may share both a rail and an endpoint, or distinct legs may
         # share different ports. Collapse by *leg identity* before charging
         # endpoint bytes. Port-pair bytes instead retain the local wire work.
         hits = defaultdict(set)
         tight = set()
+        previous = None
         for port, wire in shared.items():
-            members = defaultdict(set)
-            legs = defaultdict(list)
-            for leg in wire:
-                key = self.labels[leg[0]]
-                members[key].add(leg[0])
-                legs[key].append(leg)
-            for a, b in _pairs(members, self.order):
-                hits[a, b].update(legs[a])
-                if a != b:
-                    hits[a, b].update(legs[b])
-                if port in saturated:
-                    tight.add((a, b))
-                if self.dimension == 'family':
+            # Adjacent TX and RX ports often have identical leg membership.
+            # Reuse only that grouping, not the port's rates or saturation.
+            signature = tuple(wire)
+            if signature != previous:
+                previous = signature
+                members = defaultdict(set)
+                legs = defaultdict(list)
+                for leg in wire:
+                    key = self.labels[leg[0]]
+                    members[key].add(leg[0])
+                    legs[key].append(leg)
+                pairs = tuple(_pairs(members, self.order))
+                for a, b in pairs:
+                    hits[a, b].update(legs[a])
+                    if a != b:
+                        hits[a, b].update(legs[b])
+            if port in saturated:
+                tight.update(pairs)
+            if self.dimension == 'family':
+                speeds = {name: fsum(wire[key] for key in keys) for name, keys in legs.items()}
+                for a, b in pairs:
                     c = self.port_pairs[port, a, b]
                     c['shared_port_s'] += dt
                     if port in saturated:
                         c['saturated_port_s'] += dt
-                    c['shared_a_bytes'] += fsum(wire[lid] for lid in legs[a]) * dt
+                    c['shared_a_bytes'] += speeds[a] * dt
                     if a != b:
-                        c['shared_b_bytes'] += fsum(wire[lid] for lid in legs[b]) * dt
+                        c['shared_b_bytes'] += speeds[b] * dt
         for (a, b), keys in hits.items():
             for leg in keys:
                 side = 'shared_a_bytes' if self.labels[leg[0]] == a else 'shared_b_bytes'
@@ -345,9 +412,11 @@ class PortAudit:
             raise ValueError('Expected contiguous, positive replay intervals')
         self.count += 1
         self.clock = end
+        if not rates and self.intervals is None:
+            return
         dt = end - start
-        payload = {}
-        flows, lane_rates, loads = Counter(), Counter(), Counter()
+        slop = 3 * ulp(end)
+        payload, flows, lane_rates, loads = {}, {}, {}, {}
         users = defaultdict(dict)
         for key, rate in rates.items():
             if not isfinite(rate) or rate <= 0:
@@ -362,19 +431,20 @@ class PortAudit:
             self.last[idx] = end
             self.part[idx] += dt * rate
             # Sub-ULP tails may complete simultaneously in the scheduler.
-            self.slop[idx] += 3 * ulp(end) * rate
+            self.slop[idx] += slop * rate
             for resource, amount in leg['work'].items():
                 load = rate * amount
-                loads[resource] += load
+                loads[resource] = loads.get(resource, 0) + load
                 if load and resource in self.ports:
                     users[resource][key] = load
             size = leg.get('size', 0.0)
             if not size or eid not in self.family.labels:
                 continue
-            lane = leg.get('lane', 'other')
-            payload[key] = size * rate
-            flows[eid] += size * rate
-            lane_rates[lane] += size * rate
+            payload[key] = speed = size * rate
+            flows[eid] = flows.get(eid, 0) + speed
+            if self.intervals is not None:
+                lane = leg.get('lane', 'other')
+                lane_rates[lane] = lane_rates.get(lane, 0) + speed
         for resource, load in loads.items():
             if not isfinite(load) or load > self.caps[resource] * (1 + _EPS):
                 raise ArithmeticError(f'Capacity exceeded on {resource}')
@@ -382,6 +452,7 @@ class PortAudit:
             if self.intervals is not None:
                 self.intervals.append(_Slice(start, end, {}, {}, {}, {}, (), ()))
             return
+        multi = len(flows) > 1
         shared = {}
         saturated = set()
         port_rates = {}
@@ -391,12 +462,18 @@ class PortAudit:
             stat = self.port_stats[key]
             stat['bytes'] += speed * dt
             stat['busy_s'] += dt
-            stat['peak_Bps'] = max(stat['peak_Bps'], speed)
+            if speed > stat['peak_Bps']:
+                stat['peak_Bps'] = speed
             at_cap = speed >= self.ports[key] * (1 - _EPS)
             if at_cap:
                 stat['saturated_s'] += dt
+            if not multi or len(wire) == 1:
+                if not stat['max_operations']:
+                    stat['max_operations'] = 1
+                continue
             ids = {k[0] for k in wire}
-            stat['max_operations'] = max(stat['max_operations'], len(ids))
+            if len(ids) > stat['max_operations']:
+                stat['max_operations'] = len(ids)
             if len(ids) > 1:
                 shared[key] = wire
                 sharing.update(ids)
@@ -406,20 +483,28 @@ class PortAudit:
                     tight.update(ids)
                     stat['saturated_port_s'] += dt
         self.totals['tx_s'] += dt
-        self.totals['max_operations'] = max(self.totals['max_operations'], len(flows))
-        for eid, rate in flows.items():
-            stats = self.by_id[eid]
-            stats['tx_s'] += dt
-            stats['payload_bytes'] += rate * dt
-            stats['peak_Bps'] = max(stats['peak_Bps'], rate)
-            if len(flows) > 1:
+        if len(flows) > self.totals['max_operations']:
+            self.totals['max_operations'] = len(flows)
+        if not multi:
+            # A single operation may span multiple legs, but cannot
+            # overlap itself. The operation rate already sums these legs.
+            ((eid, rate),) = flows.items()
+            family = self.family.labels[eid]
+            _record_tx(self.by_id[eid], rate, dt)
+            _record_tx(self.family.groups[family], rate, dt)
+            _record_tx(self.classes.groups[self.classes.labels[eid]], rate, dt)
+            family_rates = {family: rate}
+        else:
+            for eid, rate in flows.items():
+                stats = self.by_id[eid]
+                _record_tx(stats, rate, dt)
                 stats['tx_overlap_s'] += dt
-            if eid in sharing:
-                stats['shared_port_s'] += dt
-            if eid in tight:
-                stats['saturated_port_s'] += dt
-        family_rates = self.family.transfer(payload, shared, saturated, dt)
-        self.classes.transfer(payload, shared, saturated, dt)
+                if eid in sharing:
+                    stats['shared_port_s'] += dt
+                if eid in tight:
+                    stats['saturated_port_s'] += dt
+            family_rates = self.family.transfer(payload, shared, saturated, dt)
+            self.classes.transfer(payload, shared, saturated, dt)
         if self.intervals is not None:
             self.intervals.append(
                 _Slice(
