@@ -14,8 +14,8 @@ def package(dest):
     files = [base / p for p in ("LICENSE", "supernode_sim/__init__.py", "supernode_sim/fidelity_trace.py",
                                 "supernode_sim/fidelity_trace_export.py", "supernode_sim/templates/operator_trace.html")]
     files += [ROOT / p for p in (
-        "README.md", ".gitignore", ".gitattributes", "experiment.py", "run.py", "titan_recipe.py",
-        "validate_recipe.py", "config/950dt.json", "data/sample.txt", "env/README.md", "env/activate.sh",
+        "README.md", "guide.md", ".gitignore", ".gitattributes", "experiment.py", "run.py", "titan_recipe.py",
+        "validate_recipe.py", "config/950dt.json", "data/sample.txt", "env/README.md", "env/setup.md", "env/activate.sh",
         "env/check.py", "env/container.sh", "env/runtime.py", "env/LICENSE.torchtitan-npu",
         "env/torchtitan-npu-c787b59e.tgz", "env/torchtitan-npu-c787b59e.tgz.sha256",
         "tools/__init__.py", "tools/weights.py", "tools/weights_manifest.json", "tools/local_weights.py", "tools/package.py",

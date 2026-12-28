@@ -1,0 +1,60 @@
+# 使用 supernode-modeling Skill
+
+[文档目录](index.md) · [项目首页](../README.md) · [Skill 入口](../skills/supernode-modeling/SKILL.md)
+
+Skill 负责收集模型、负载、并行策略与拓扑，调用 `supernode_sim` 执行仿真，再根据配置来源、报告和时间线解释结果。你可以直接引用仓库中的 [SKILL.md](../skills/supernode-modeling/SKILL.md)，也可将整个 [supernode-modeling 目录](../skills/supernode-modeling/)复制到个人技能目录，保留 `scripts/`、`references/`、`assets/` 与 `subskills/`。运行环境应能访问本项目或已安装的 Python 包。使用随仓示例需要仓库文件。
+
+## 提交建模需求
+
+例如，想复现首页的八卡训练对照，可以直接提出以下要求。
+
+> 使用 $supernode-modeling 分析 examples/training_overlap_qos.yaml。总卡数和每步处理的 token 数保持不变，比较两种排布的训练步时和跨节点流量。请给出复跑命令和报告路径。
+
+实际建模时，Skill 默认启动或复用[网页工作台](web-interface.md)，打开可编辑的输入页。启动器不会自行提交仿真。如需只用命令行，在任务里注明即可。手动启动方式如下。
+
+```powershell
+python skills/supernode-modeling/scripts/launch_frontend.py --project-root .
+```
+
+启动器会显示实际页面地址、输出目录与日志位置，端口被占用时会尝试其他端口。默认任务目录为 `outputs/skill-web/<端口>/`。环境检查与服务复用规则见[前端启动说明](../skills/supernode-modeling/references/frontend.md)。
+
+## 生成网络拓扑
+
+只做组网时，可以直接使用 [supernode-topology](../skills/supernode-modeling/subskills/supernode-topology/SKILL.md)。它先整理独立的拓扑规范，再编译为硬件片段或完整场景。
+
+> 4 个超节点，每个 2 张卡，前两个在 SO 域 A，后两个在域 B。SU 用全互联，SO 用 Clos，两域之间每方向 400 Gbit/s。
+
+[双域示例](../skills/supernode-modeling/subskills/supernode-topology/examples/two_domains.yaml)区分了 4 个 SU 域和 2 个 SO 域，并注明了带宽、时延和效率的假设。以下命令在仓库根目录运行。
+
+```bash
+python skills/supernode-modeling/subskills/supernode-topology/scripts/build_topology.py --schema -o outputs/topology.schema.json
+python skills/supernode-modeling/subskills/supernode-topology/scripts/build_topology.py skills/supernode-modeling/subskills/supernode-topology/examples/two_domains.yaml -o outputs/topology.hardware.yaml
+```
+
+`topology.hardware.yaml` 只包含硬件、来源和假设。用 `--base` 合入[八卡推理配置](../examples/independent_parallel_groups.yaml)，生成可以校验和执行的场景。
+
+```bash
+python skills/supernode-modeling/subskills/supernode-topology/scripts/build_topology.py skills/supernode-modeling/subskills/supernode-topology/examples/two_domains.yaml --base examples/independent_parallel_groups.yaml -o outputs/scenario.topology.yaml
+snmodel validate outputs/scenario.topology.yaml
+snmodel simulate outputs/scenario.topology.yaml -o outputs/topology-simulation
+```
+
+编译器将域成员展开为有向链路，使用 `routing_policy: su_so`。同一超节点内走 SU 链路，跨超节点走 SO 链路。改变卡数或域划分后需要重新编译，并确保并行组与卡数匹配。字段和子技能独立安装方式见[拓扑输入说明](../skills/supernode-modeling/references/topology.md)与[子技能入口](../skills/supernode-modeling/subskills/supernode-topology/SKILL.md)。
+
+## 检查 Skill 来源
+
+主技能、拓扑子技能和各自的 Markdown 参考文档带有独立的来源注释。正常渲染时注释不可见，读取文件源码的 AI 和本地脚本可以识别。拿到待查原文件或目录后，从仓库根目录运行下方命令，将路径换成待查材料的位置。
+
+```powershell
+python skills/supernode-modeling/scripts/skill_watermark.py check "path/to/candidate"
+```
+
+- `watermarks` 给出已知标记所在文件、行号及对应的原文路径。`report` 代表技能交付物的通用标记。
+- `text_matches` 列出需要人工比对的原文和待查行号。脚本忽略大小写、空白和标点，要求同一篇文档中至少有两个不同且不重叠的 24 字符片段，每段至少含 8 个汉字。重复一个片段不累计。
+- `scanned` 记录已检查的文件数。退出码 0 表示有线索，1 表示未命中，2 表示出错。目录扫描递归读取常见的 UTF-8 文档、图形源码、Python 和 YAML 文件，检查 `errors` 了解未读成功的文件。
+
+技能自带的运行时校准、DeepEP 拟合、硬件拓扑评估、参考仿真器对照和训练任务评估脚本会自动标记新生成的 `report.md`。单独运行仿真引擎不添加技能标记。
+
+通过技能交付其他新报告时可运行 `python skills/supernode-modeling/scripts/skill_watermark.py stamp outputs/demo-inference/report.md`。此命令只给明确列出的 Markdown、HTML、SVG 或 Mermaid 文件追加注释，重复运行不会重复添加。保留原始配置、数值结果和已有签名文件。
+
+检测只在本地进行，无联网回传或使用者标识。公开标记可以被复制或删除，文本重合也可能来自正常引用。请结合原文件和版本记录复核。只读过资料、完全改写或只提供截图时，可能没有可检测的线索。

@@ -1,5 +1,7 @@
 # 网页仿真工作台
 
+[文档目录](index.md) · [项目首页](../README.md) · [命令行与 Python API](usage.md)
+
 网页复用 `supernode-modeling` skill 对应的 `supernode_sim` 数值引擎。普通仿真使用 `analysis.run` / `write_report`，大规模结构化推理自动选择 `run_streaming`，请求服务使用 `simulate_serving` / `write_serving_report`；浏览器不生成模拟指标。
 
 调用 `supernode-modeling` skill 时，默认自动准备并打开此网页。可复用启动器负责检查依赖、复用匹配服务及避让占用端口；详细调用约定见 [Skill 前端流程](../skills/supernode-modeling/references/frontend.md)。以下手动启动方式继续可用。
@@ -15,7 +17,7 @@
 首次安装的环境使用：
 
 ```powershell
-python -m pip install -e ".[test]"
+python -m pip install -e .
 python -m supernode_sim web
 ```
 
