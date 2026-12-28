@@ -1,7 +1,8 @@
 """Uncalibrated descriptor expansion for collective calls.
 
-The scheduler holds the issuing stream, but the rank-local command processor
-does not reserve data ports or HBM. Control descriptors are not payload bytes.
+A prepared command can run on a rank-local AICPU after runtime enqueue.
+Residual commands stay on the post-arrival controller. Neither consumes
+data ports or HBM, and their descriptor counts partition the same batch.
 """
 
 from __future__ import annotations
@@ -28,6 +29,7 @@ class CommandRule(Spec):
     per_round: Nonnegative = 0
     per_peer_batch: Nonnegative = 0
     peers_per_batch: Count = 1
+    prepare_commands: Nonnegative | Literal['setup', 'all'] = 0
 
     @model_validator(mode='after')
     def validate_rule(self):
@@ -35,6 +37,8 @@ class CommandRule(Spec):
             raise ValueError('Empty endpoint payload range')
         if not (self.per_call or self.per_round or self.per_peer_batch):
             raise ValueError('Empty control rule')
+        if self.prepare_commands == 'setup' and not (self.per_call or self.per_peer_batch):
+            raise ValueError('No setup descriptors to prepare')
         if len(set(self.ops)) != len(self.ops) or len(set(self.kinds)) != len(self.kinds):
             raise ValueError('Duplicate control selector')
         return self
@@ -56,12 +60,12 @@ class ControlPlan(Spec):
 
 
 def control_jobs(plan, jobs, level):
-    """One batch per bucket after participant arrival. No aggregate cost at L0."""
+    """One batch per bucket. Optional preparation moves, never duplicates, work."""
     found = set()
     for j in jobs:
         if j['kind'] != 'hccl':
             continue
-        size = fsum(leg['size'] for leg in j['legs'])
+        size = j.get('control_payload_bytes', fsum(leg['size'] for leg in j['legs']))
         matched = [i for i, rule in enumerate(plan.rules) if rule.matches(j, size)]
         if len(matched) > 1:
             raise ValueError(f'Overlapping command rules on {j["op"]} bucket {j["bucket"]}')
@@ -73,10 +77,19 @@ def control_jobs(plan, jobs, level):
             continue
         rule = plan.rules[index]
         batches = ceil((len(j['ranks']) - 1) / rule.peers_per_batch)
-        commands = rule.per_call + rule.per_round * j['rounds'] + rule.per_peer_batch * batches
+        setup = rule.per_call + rule.per_peer_batch * batches
+        commands = setup + rule.per_round * j['rounds']
+        move = rule.prepare_commands
+        prepare = commands if move == 'all' else setup if move == 'setup' else move
+        if prepare > commands:
+            raise ValueError('More preparation commands than available in the bucket')
         duration = commands * plan.cycles_per_command / plan.clock_hz
         if not isfinite(duration) or duration <= 0:
             raise ValueError('Invalid command work')
-        j.update(command_rule=index, commands=commands, control_s=duration, engines=plan.engines)
+        j.update(command_rule=index, commands=commands, engines=plan.engines)
+        if prepare:
+            j.update(prepare_commands=prepare, prepare_s=prepare * plan.cycles_per_command / plan.clock_hz)
+        if prepare < commands:
+            j['control_s'] = (commands - prepare) * plan.cycles_per_command / plan.clock_hz
     if len(found) < len(plan.rules):
         raise ValueError(f'Unused command rules: {sorted(set(range(len(plan.rules))) - found)}')

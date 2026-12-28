@@ -28,11 +28,13 @@ python $tool $study --graph $graph --levels L4 --mechanisms buckets ordering pro
 - 训练图支持 YAML、JSON 和 JSON.GZ。资源沿用 `training-fidelity` 清单格式，须显式给出 `operator_model`。计算图拥有实际的层、分组、工作量和位置数。资源清单中的同构模型仅用于原有格式校验。请独立核实容量、损失掩码、数据副本、卡数和分片组，图模式不自动补齐原始轨迹缺失的节点。
 - `rank` 是代表卡，`cards` 须出现在资源清单中，`positions` 是所有数据副本的总位置数。`groups` 逐组列出有序 rank，须包含代表卡。连续每 `su_size` 个 rank 一个域。可用 `endpoint_Bps` 指定单向有效注入上限，省略时取两条路径有效带宽之和。单程时延为各自 RTT 的一半。例如标称注入 400 GB/s、两路各 2∶1 时，资源清单中两路分别填 200 GB/s 和 0.8，得到各 160 GB/s，端点 320 GB/s。
 - `nodes` 列出 `id/op/phase/layer/stream/recipe/deps`。以依赖表达数据就绪和强制顺序。无依赖的同流操作按就绪时刻执行，同时就绪按 ID 排序。配置 `ordered_after` 可以补充有依据的等待边，如归约队列达到深度后等待最早的一组、微批收尾先排空记忆表再同步词表梯度。不要根据两次开始的实测时间差添加等待。
-- `recipes` 为节点复用的算子描述。计算节点给 `parts`，可选更细的替代链 `refined`。每个子项写 `name`、`kernel`，可选 `repeat` 和 `fraction`。详细模式按子项顺序调度算力和 HBM，最后一个子项完成后才释放流和消费者。需要中途释放结果时拆成独立节点。除矩阵、融合与辅助算子外，`kind: work` 支持指定 `unit: vector|bf16|fp8`、操作数 `operations`、读取和写出字节 `read_bytes/write_bytes`。按通信块分配一次分组专家计算时，各块工作量分数合计应为 1。
-- 通信节点写 `kind/group/buckets`。每个桶按**本卡向其他卡发送的有效载荷字节**给出，AllReduce 已含两阶段，广播按每卡平均发送量。片段间按对端数拆分框内外发送量。头部与 Flit 补齐只计入链路，按收发对称估计通信读写 HBM 共两倍载荷。融合核内部 EP 设 `fused: true`，占用网络和 HBM，观察时并入计算。图不含真实环序、逐卡到达差、跨算子缓存状态或主机空档。
+- `recipes` 为节点复用的算子描述。计算节点给 `parts`，可选更细的替代链 `refined`。每个子项写 `name`、`kernel`，可选 `repeat` 和 `fraction`。详细模式按子项顺序调度算力和 HBM，最后一个子项完成后才释放流和消费者。需要中途发布信号时可用 `signals.after_part`，资源所有权或流发生变化时再拆节点。除矩阵、融合与辅助算子外，`kind: work` 支持指定 `unit: vector|bf16|fp8`、操作数 `operations`、读取和写出字节 `read_bytes/write_bytes`。按通信块分配一次分组专家计算时，各块工作量分数合计应为 1。
+- 通信节点写 `kind/group/buckets`。每个桶按**本卡向其他卡发送的有效载荷字节**给出，AllReduce 已含两阶段，广播按每卡平均发送量。片段间按对端数拆分框内外发送量。头部与 Flit 补齐只计入链路，按收发对称估计通信读写 HBM 共两倍载荷。融合核内部 EP 设 `fused: true`，占用网络和 HBM，观察时并入计算。仅给基础图时未指定真实环序、逐卡到达差、跨算子缓存状态和主机空档。详见[联合调度](training-execution.md)。
 - 入口拒绝实测时长字段、非零启动覆盖、拟合规则、CA 捕获和校准效率。估计所需的峰值、时钟、协议、队列、内存层级与软件结构仍需说明依据。务必分开保存结构输入、预测和用于评分的测量。不能用聚合预测误差反调倍率。
 
 ### 多流与跨卡训练预测
+
+以下沿用手动掩码清单。需要自动等价类、非规则组、逐调用同步、主机队列、真实物理路径、板内分层或动态负载时，先看[训练 DAG 联合调度](training-execution.md)。原来的 `ranks.mask` 对应 `mode: mask`，该限制只适用于手工模式。显式物理拓扑按源发、目的收分别计费。
 
 按以下顺序核对同一训练图。首条建立同图基线，第二条只加调度，第三条再启用逐波 GEMM 和分阶段专家。用相同层级比较。示例的所有负载、通知和控制处理器参数都是合成假设。
 
@@ -46,7 +48,7 @@ python $tool examples/training_dag_study.yaml --graph $graph --ports $ports --sc
 python $tool examples/training_dag_precision.yaml --graph $graph --ports $ports --schedule $plan -o outputs/dag-precision
 ```
 
-读取[调度清单](../../../examples/training_dag_schedule.yaml)时按以下字段逐项确认。清单的 `source` 记录依据。每项都可单独省略。L0 检查结构并只算代表卡资源下界，L1–L4 同步重新排程。规则 MoE 的 `training-fidelity --mgraph` 使用[另一份同构清单](mgraph.md#逐层跨卡预测)。
+读取[调度清单](../../../examples/training_dag_schedule.yaml)时按以下字段逐项确认。清单的 `source` 记录依据。每项都可单独省略。L0 检查结构并计算资源下界，代表卡或多类卡口径见 `bound_scope`。L1–L4 同步重新排程。规则 MoE 的 `training-fidelity --mgraph` 使用[另一份同构清单](mgraph.md#逐层跨卡预测)。
 
 | 字段 | 建模与核查 |
 |---|---|

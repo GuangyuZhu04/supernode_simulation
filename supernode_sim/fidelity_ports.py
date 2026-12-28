@@ -111,7 +111,7 @@ class PortMap:
             lane=lane, size=size, duration_s=duration, stage=stage, step=step, wire_bytes=wire, work=work
         )
 
-    def attach(self, job, probe):
+    def classify(self, job):
         kind = job['collective']
         name = job['op']
         route = self.model.routes.get(name)
@@ -123,6 +123,11 @@ class PortMap:
         if _ALLOWED.get(route.family, kind) != kind:
             raise ValueError(f'Incorrect family {route.family} for {name} ({kind})')
         job.update(family=route.family, port_class=route.port_class or name)
+        return route
+
+    def attach(self, job, probe):
+        route = self.classify(job)
+        kind = job['collective']
         algo = job['algorithm']
         added = len(job['legs'])
         if self.level and self.model.staged:

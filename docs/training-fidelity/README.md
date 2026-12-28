@@ -1,5 +1,7 @@
 # L0–L4 分级训练仿真实现方案
 
+[联合调度与复跑入口](../../skills/supernode-modeling/references/training-execution.md) · [物理网络](physical-fabric.md) · [主机提交](host-execution.md) · [板内资源](board-resources.md) · [盘古分项验证](pangu-schedule-v3.md)
+
 [异构训练图的跨卡调度和方向形状](../../skills/supernode-modeling/references/training-operators.md#多流与跨卡训练预测)覆盖 MGraph 信号、FSDP 生命周期、命令队列、MegaMoE 分阶段反向和小矩阵逐波仿真。[8 卡配置](../../examples/training_dag_precision.yaml)和[调度清单](../../examples/training_dag_schedule.yaml)可直接从仓库运行。
 
 [盘古 200B-VL 逐算子验证](pangu-200b-accuracy.md)记录历史单卡活动与新训练日志的证据边界、方向切分、误差变化、退步项和复跑入口。

@@ -1,0 +1,30 @@
+# Pass to run_training_dag.py as --schedule, with the synthetic DAG,
+# training_dag_precision.yaml and training_dag_ports.yaml.
+source:
+  status: assumed
+  description: 两类 DP 卡的板内竞争示例，模拟单块前反向，无实测时长。
+fifo_streams: [compute, cp, ep, ag, prefetch]
+ranks:
+  mask: 2
+  sync_ops: [DenseAG, ExpertAG, ExpertRS, DenseRS]
+  variants:
+    - rank: 2
+      replace: {attention: peer_attention, attention_grad: peer_attention_grad}
+board:
+  source:
+    status: assumed
+    description: 每卡两颗 die。HCCL 接入 die 0，缓冲跨两颗 die 均匀分布，融合 EP 使用 MTE 路径。容量均为合成假设。
+  rate_scope: chip
+  sdma_Bps: 6.4e+11
+  hbm_read_Bps: 1.3e+12
+  hbm_write_Bps: 1.0e+12
+  dma_uses_l2: false
+  hccl:
+    engine_dies: [0]
+    read_dies: [0, 1]
+    write_dies: [0, 1]
+  ep: {path: mte}
+  operations:
+    ExpertAG: {engine_dies: [1], read_dies: [0, 1], write_dies: [1]}
+  parts:
+    pack_cp: {path: sdma}

@@ -1,0 +1,18 @@
+# Same structural study as training_dag_schedule. Rank 2 and 3 use longer documents.
+source:
+  status: assumed
+  description: 8 卡，跨 DP 的文档分布不同。按实际组内状态递归细分，展开模式可用 full。
+fifo_streams: [compute, cp, ep, ag, prefetch]
+ranks:
+  mode: adaptive
+  sync_ops: [DenseAG, ExpertAG, ExpertRS, DenseRS, CountAR, CPIn, CPOut, CPOutGrad, CPInGrad]
+  communicators:
+    dense: [[0,1,2,3,4,5,6,7]]
+    cp: [[0,1],[2,3],[4,5],[6,7]]
+    ep: [[0,1],[2,3],[4,5],[6,7]]
+    expert_shards: [[0,2,4,6],[1,3,5,7]]
+  variants:
+    - rank: 2
+      replace: {attention: peer_attention, attention_grad: peer_attention_grad}
+    - rank: 3
+      replace: {attention: peer_attention, attention_grad: peer_attention_grad}

@@ -1,0 +1,53 @@
+# Use as --schedule with training_dag_precision.yaml, training_dag_synthetic.yaml
+# and training_dag_ports.yaml. The hierarchy and rates are assumptions.
+source:
+  status: assumed
+  description: 八卡、四主机、双柜双平面，按实际发送方向计费，示例只展开一个训练块。
+fifo_streams: [compute, cp, ep, ag, prefetch]
+ranks:
+  mode: full
+  sync_ops: [DenseAG, ExpertAG, ExpertRS, DenseRS, CountAR]
+  variants:
+    - rank: 2
+      replace: {attention: peer_attention, attention_grad: peer_attention_grad}
+physical:
+  source:
+    status: assumed
+    description: 每台主机两卡，保留接入和共享有向上联的独立速率上限。参数只用于机制验证。
+  placement:
+    - {rank: 0, host: h0, rack: r0, plane: p0}
+    - {rank: 1, host: h0, rack: r0, plane: p0}
+    - {rank: 2, host: h1, rack: r0, plane: p0}
+    - {rank: 3, host: h1, rack: r0, plane: p0}
+    - {rank: 4, host: h2, rack: r1, plane: p1}
+    - {rank: 5, host: h2, rack: r1, plane: p1}
+    - {rank: 6, host: h3, rack: r1, plane: p1}
+    - {rank: 7, host: h3, rack: r1, plane: p1}
+  endpoint_Bps: 3.2e+11
+  host_Bps: 3.2e+11
+  rack_Bps: 4.0e+11
+  plane_Bps: 2.0e+11
+  intra_host_us: 0.5
+  intra_rack_us: 1.6
+  intra_plane_us: 2.1
+  inter_plane_us: 3.2
+  collectives:
+    DenseAG: {algorithm: hierarchical}
+    DenseRS: {algorithm: hierarchical}
+    ExpertAG: {algorithm: ring, rings: [[0, 2, 4, 6, 1, 3, 5, 7], [0, 6, 4, 2, 1, 7, 5, 3]]}
+    ExpertRS: {algorithm: ring, order: [0, 2, 4, 6, 1, 3, 5, 7]}
+    CountAR: {algorithm: recursive}
+    CPIn: {algorithm: direct, matrices: [[[0, 327680], [196608, 0]]]}
+    CPOut: {algorithm: direct, weight: 2.0}
+  # Only this intra-host pair has an explicit interior path. Endpoint TX/RX
+  # still apply. Other directions follow placement automatically.
+  links:
+    local01: {rate_Bps: 1.6e+11, latency_us: 0.45}
+  routes:
+    - {src: 0, dst: 1, op: CPIn, path: [local01]}
+control:
+  clock_hz: 1.0e+9
+  cycles_per_command: 512
+  engines: 2
+  rules:
+    - {kinds: [allreduce, allgather, reducescatter], per_call: 2, per_round: 1}

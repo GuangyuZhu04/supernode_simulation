@@ -1,0 +1,32 @@
+# Use with training_dag_physical.yaml. Structural input only, no timings.
+source:
+  status: assumed
+  description: 按每个源 rank 的路由直方图生成双向 EP 流量和本地分组矩阵。另设激活卸载往返。
+expert_flows:
+  - group: ep
+    tokens: [512, 512]
+    top_k: 2
+    # Each row contains 1024 choices. Experts 0..3 are on local rank 0,
+    # experts 4..7 on local rank 1. Both local and remote rows are counted.
+    assignments:
+      - [128, 192, 128, 128, 64, 128, 128, 128]
+      - [192, 128, 128, 128, 128, 128, 96, 96]
+    compute: [12, 14, 20]
+    exchanges:
+      - {nodes: [11, 13], direction: to_experts, bytes_per_row: 512}
+      - {nodes: [15, 16], direction: to_sources, bytes_per_row: 512}
+      - {nodes: [18], direction: to_experts, bytes_per_row: 512}
+      - {nodes: [21], direction: to_sources, bytes_per_row: 512}
+packing:
+  - ranks: [4, 5]
+    cp_group: cp
+    nodes: [5, 25]
+    lengths: [640, 256, 128]
+host_links:
+  h2d_Bps: 4.0e+10
+  d2h_Bps: 4.0e+10
+  dram_Bps: 8.0e+10
+  full_duplex: true
+  staging_bytes: 8388608
+activations:
+  - {name: attention_context, producer: 5, restore_after: 18, consumer: 25, size: 262144}

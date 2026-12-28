@@ -65,11 +65,15 @@ def from_dag(path: Path, rank: int) -> dict:
         raise ValueError('Expected a nonnegative integer rank')
     kinds = {'compute': 'compute', 'ep': 'compute', 'hccl': 'communication'}
     nodes = []
+    order = {}
     for row, start, end in _rows(path, 'id', 'deps'):
         eid = row['id']
         _index(eid)
-        if row['kind'] not in kinds or start == end:
+        instant = (row.get('empty_expert_group') == 'True' and row['kind']=='compute') or (
+            row.get('phase_group') and row['kind'] in ('hccl','ep'))
+        if row['kind'] not in kinds or (start == end and not instant):
             raise ValueError(f'Invalid DAG kind or duration at {eid}')
+        order[eid] = _index(row['admission_index']) if row.get('admission_index') else len(nodes)
         deps = json.loads(row['deps'])
         if (not isinstance(deps, list) or any(type(i) is not int or i < 0 for i in deps)
                 or len(set(deps)) != len(deps)):
@@ -78,7 +82,7 @@ def from_dag(path: Path, rank: int) -> dict:
                           deps=list(map(str, deps)), start_us=start, end_us=end))
     # The DAG scheduler admits ready operations, so export ID order can differ
     # from actual stream order. Never infer cross-stream edges from timestamps.
-    nodes.sort(key=lambda node: node['start_us'])
+    nodes.sort(key=lambda node: (node['start_us'],order[node['id']]))
     return _execution(
         f'Simulated training DAG, rank {rank}. Stream order frozen at admission. '
         'Fused EP counts as compute. No peer arrivals available.',

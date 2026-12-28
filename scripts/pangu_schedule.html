@@ -1,0 +1,207 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>盘古 200B-VL · 跨卡训练调度验证</title>
+<style>
+:root{--ink:#172e3a;--navy:#102938;--muted:#4b6470;--teal:#00776c;--amber:#b95721;--blue:#28658b;--rule:#dfe5e3}
+*{box-sizing:border-box}body{margin:0;background:#f4f6f3;color:var(--ink);font:15px/1.65 system-ui,"Microsoft YaHei",sans-serif;font-variant-numeric:tabular-nums}
+.wrap{width:min(1370px,94vw);margin:auto}header{background:var(--navy);padding:25px 0 32px;color:white}header .over{font-size:12px;letter-spacing:.19em;color:#7dd7cd;font-weight:600}header p{color:#c8dadd}
+h1,h2,h3,p{margin:0}h1{font-size:clamp(25px,3vw,40px);letter-spacing:-.025em;line-height:1.35;margin:.34em 0}h2{font-size:20px;line-height:1.35;margin-bottom:7px}h2 span{margin-right:12px;color:var(--teal);font:600 14px Consolas,monospace}
+a{color:var(--blue);text-decoration:none}header a{color:#daebe7}a:hover{text-decoration:underline}nav{display:flex;gap:18px;flex-wrap:wrap}
+.row,.tabs{display:flex;align-items:center;gap:12px;flex-wrap:wrap}.row{justify-content:space-between}.controls{padding:14px 0;background:#f4f6f3;position:sticky;top:0;z-index:6;border-bottom:1px solid var(--rule)}
+input,button,select{background:white;color:inherit;font:inherit;border:1px solid #b9caca;border-radius:6px;max-width:100%;padding:7px 12px}button,select{cursor:pointer}button:hover{background:#ebf5f3}button.active{background:var(--blue);border-color:var(--blue);color:white}
+.cards,.pair{display:grid;gap:14px;margin:16px 0}.cards{grid-template-columns:repeat(4,1fr)}.pair{grid-template-columns:1.35fr 1fr}section,.tile{border:1px solid var(--rule);border-radius:10px;padding:20px 22px;background:white;min-width:0;margin:15px 0;scroll-margin-top:100px}.pair section,.tile{margin:0}
+.tile b{display:block;font-size:clamp(22px,2.4vw,34px);line-height:1.55;letter-spacing:-.025em}.tile span,.tile small,.muted,label,footer{color:var(--muted);font-size:13px}.tile:first-child{background:var(--navy);color:white}.tile:first-child span,.tile:first-child small{color:#bfe0de}.tile small{display:block}
+section p{max-width:1020px;color:var(--muted);margin:4px 0 11px}strong{font-weight:650}.callout{border-left:4px solid var(--teal);padding:12px 15px;background:#edf7f3;margin:17px 0 4px}.warn{background:#fff6e9;border-color:var(--amber);color:#753b17}.scroll{overflow:auto;max-height:480px;margin-top:13px;border:1px solid var(--rule);border-radius:6px}table{font-size:14px;text-align:right;border-spacing:0;border-collapse:separate;width:100%;white-space:nowrap}
+th{background:#f0f4f4;font-weight:550;color:var(--muted);position:sticky;top:0;z-index:2}td,th{padding:9px 12px;border-bottom:1px solid var(--rule)}td:first-child,th:first-child{text-align:left}tr:last-child td{border:0}tbody tr:hover{background:#f0f7fa}tr.sel{background:#e0f1eb;font-weight:650}tr.link{cursor:pointer}
+.key{display:flex;gap:12px;font-size:12px;flex-wrap:wrap;color:var(--muted);margin:12px 0 16px}.key i{display:inline-block;width:11px;height:11px;border-radius:2px;margin-right:5px}
+.stack{display:grid;grid-template-columns:72px minmax(10px,1fr) 77px;gap:10px;align-items:center;margin:12px 0;font-size:14px}.track{display:flex;background:#f0f3f2;height:28px;border-radius:4px;overflow:hidden}.seg{color:white;text-align:center;overflow:hidden;font-size:12px;line-height:28px}
+.track .thin{font-size:0}.stack b{text-align:right}.bars .stack{grid-template-columns:90px minmax(10px,1fr) 70px}.bars .track{height:10px}.bars p{margin:3px 0 14px}.bars .measured{height:10px;background:var(--blue)}
+.filelinks{padding:10px 0}footer{margin:20px 0 40px}button:focus-visible,select:focus-visible,input:focus-visible,tr:focus-visible,a:focus-visible{outline:3px solid #59c2ae;outline-offset:2px}
+#choices{gap:7px}#choices button{font-size:14px;padding:5px 9px}#find{width:min(26em,100%)}#definition{margin-top:12px}.tabs select[hidden]{display:none}
+@media(max-width:1060px){.pair{grid-template-columns:1fr}.cards{grid-template-columns:1fr 1fr}.controls{position:static}section{scroll-margin-top:12px}}
+@media(max-width:590px){section,.tile{padding:12px}.cards{gap:8px}th,td{padding:7px 9px}header{padding:16px 0}nav{gap:10px}select{width:100%}.seg{font-size:0}.stack{grid-template-columns:56px 1fr 64px;font-size:12px;gap:6px}.tile small{font-size:12px}.tabs{gap:6px}.tabs button{padding:6px 9px}}
+</style></head>
+<body>
+<header><div class="wrap"><div class="row"><div class="over">PANGU 200B-VL　 /　 MGRAPH · L0–L4</div>
+<nav><a href="#cases">场景对照</a><a href="#ops">逐算子</a><a href="#waits">跨卡等待</a><a href="#checks">数值校验</a><a href="scores/summary.csv">结果表 ↓</a></nav></div>
+<h1>盘古训练仿真　跨卡调度验证</h1>
+<p>256 卡 · 41 组整步 L4 情景 · 24 组七柜实验 · 2 套分级验证 · <a href="https://github.com/GuangyuZhu04/supernode_simulation/commit/008986e29e1dcbd707184625152dcd32d79b1283">已同步基线 008986e</a></p></div></header>
+<main class="wrap">
+<div class="controls row"><div class="tabs">
+<select id="data" aria-label="训练工作量"><option value="matched">历史结构 · DP64 / CP4</option><option value="issue6">Issue 6 · DP32 / CP8</option></select>
+<div id="exp" class="tabs"><button id="e9" class="active">实验 9</button><button id="e8">实验 8</button></div>
+<select id="case" aria-label="仿真场景"></select><button id="primary">恢复主对照</button></div><a href="scores/details.csv">全部算子 CSV ↓</a></div>
+<div id="scope" class="muted"></div>
+<div class="cards" id="cards"></div>
+<div class="pair">
+<section><h2><span>01</span>设备活动的四个组成部分</h2><p>同一张卡的时间并集，单位 ms。内部 EP 计入本地活动。</p><div id="legend" class="key"></div><div id="stack"></div><div id="net" class="callout warn"></div></section>
+<section><h2 id="sideTitle"></h2><div id="side"></div></section>
+</div>
+<section id="cases"><div class="row"><h2><span>02</span>比较不同调度与拓扑假设</h2><div class="tabs" id="groups"></div></div>
+<p id="desc"></p><div id="variants"></div><p class="muted">选择任意一行更新图表。通信 WAPE 用 22 类累计窗口，四段误差为四个互斥活动区间的绝对误差之和除以实测活动。候选均为同任务复核，不代表独立验证精度。</p></section>
+<section id="handoff"><h2><span>03</span>微批交接的 32 卡词表归约</h2>
+<p>每卡发送 2,104,754,176 B，同一组预算下单独改变四台八卡主机的通信顺序或算法。表中包含命令开销。</p><div id="handoffTable"></div>
+<div class="callout">真实环序和主机上联尚未确认。即使单个窗口与实测接近，仍要检查整步的暴露通信和其他通信族。</div></section>
+<section id="racks" hidden>
+<div class="row"><h2><span>03</span>七柜双超平面上的视觉梯度归约</h2><a href="racks/comparison.csv">24 组局部实验 ↓</a></div>
+<p>32 主机各出 1 张卡组成一组 DP32，同时启动 1、2、4 或 8 组。每张卡发送 20,570,112 B。取一个视觉梯度桶单独测试，未计入 CPU 提交、命令开销和前后算子。</p>
+<div class="row"><strong>同时启动的通信组</strong><div class="tabs" id="parallel"></div></div>
+<div id="rackbars" class="bars"></div><div id="rackTable"></div>
+<div class="callout" id="rackNote"></div>
+<p class="muted">Issue 6 确认 256 卡、32 台主机、7 个机柜和 2 个超平面。假设柜内主机数为 4、4、4、4、5、5、6。卡、主机、机柜、超平面的单向预算依次为 160、320、1,280、1,280 GB/s。算法、卡序、分组和带宽均未实测。这些局部结果未加到整步时间中。</p>
+</section>
+<section id="ops"><div class="row"><h2><span>04</span>同一场景的算子与交集</h2><div class="tabs"><select hidden id="phase" aria-label="GEMM 方向"><option value="">全部方向</option><option value="forward">前向</option><option value="recompute">重算</option><option value="dgrad">输入梯度</option><option value="wgrad">权重梯度</option></select><input type="search" id="find" aria-label="搜索操作、形状和精度" placeholder="搜索算子、层或形状，如 KV、4096、FP8"></div></div>
+<div class="row"><div class="tabs" id="choices"></div><span class="muted" id="count" aria-live="polite"></span></div><p id="definition"></p><div id="detail"></div>
+<p class="muted">各类时间可能重叠。交集不代表端口同时传输或一直饱和。横线表示缺测、定义不一致或不适用。</p></section>
+<section id="waits"><div class="row"><h2><span>05</span>主对照的组内到达与主卡等待</h2><a id="waitfile">逐类等待 CSV ↓</a></div>
+<p id="waitDescription"></p>
+<div id="waitRows"></div>
+<p class="muted">按实际调度桶计算分位数，包含无需等待的样本。组内到达跨度取最早与最晚启动之差，主卡等待从主卡启动计到本组最晚启动。不同通信流可同时等待。表中的成员是最长等待对应的模拟组内成员，不能据此认定真机慢卡。仅统计初始汇合，不包含协议轮间等待。</p>
+<details><summary>未计入到达跨度分布的操作</summary><div id="unknown"></div></details></section>
+<section id="checks"><h2><span>06</span>主对照的分级校验</h2><div id="levels"></div><p id="audit" class="muted"></p>
+<nav class="filelinks" id="links"></nav>
+<h3>八卡联合示例</h3><p>完整展开两机柜、双平面。联合调度 CPU 提交、共享上联、板内资源、EP 双向路由与激活卸载。第二次更新结束后同步复制检查点至主机。仅用于校验机制，未计入存储持久化。</p>
+<div id="example"></div>
+<nav class="filelinks"><a href="joint/L4/updates.csv">连续更新</a><a href="joint/L4/board.csv">板内负荷</a><a href="joint/L4/rank_traffic.csv">逐卡收发</a><a href="joint/L4/offload.csv">激活驻留</a><a href="joint/workload_audit.json">路由账本</a><a href="joint/traces/L4.trace.json">联合 Trace</a></nav>
+</section>
+<footer>计算输入与观测分开保存。双 die 带宽作用范围、命令周期、文档分配、物理路径和触发点均有假设。不同训练结构间不计算设备侧误差。<br><a href="scores/levels.csv">五级对照</a>　<a href="scores/fusion.csv">融合并发</a>　<a href="scores/exclusive.csv">单路暴露</a>　<a href="verification.json">校验记录</a></footer>
+</main>
+<script id="payload" type="application/json">__RESULTS__</script>
+<script>
+'use strict';
+const $=id=>document.getElementById(id),d=JSON.parse($('payload').textContent);
+const esc=x=>String(x??'—').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const fmt=(n,k=2)=>n==null?'—':Number(n).toLocaleString('zh-CN',{minimumFractionDigits:k,maximumFractionDigits:k});
+const sign=v=>v==null?'—':(v>0?'+':'')+fmt(v);
+const percent=v=>v==null?'—':sign(v)+'%';
+const row=(xs,attr='')=>'<tr '+attr+'>'+xs.map(v=>'<td>'+esc(v)+'</td>').join('')+'</tr>';
+const table=(head,rs)=>'<div class="scroll"><table><thead><tr>'+head.map(x=>'<th>'+esc(x)+'</th>').join('')+'</tr></thead><tbody>'+rs.join('')+'</tbody></table></div>';
+const tile=(label,v,sub)=>'<div class="tile"><span>'+esc(label)+'</span><b>'+esc(v)+'</b><small>'+esc(sub)+'</small></div>';
+const palettes=['#234f70','#0e786e','#ae5726','#855683'];
+const segs=['仅本地','通算重叠','单路暴露','多路暴露'];
+const sets={'主路径':['reference','classes','milestone','lifecycle','dispatch','selected'],'网络与视觉':['selected','natural','striped','hierarchical','vision','offload','visual_tree','visual_xor'],'负载与同步':['classes','distributed','per_call','adaptive','signals','hooks','host','board','affinity','die'],'全部':Object.keys(d.labels)};
+const groups={'主路径':'保留相同文档负载和同步范围，依次增加自动划分、算子内通知、参数使用边界、主机入队和双 die 调度。','网络与视觉':'词表窗口与视觉分桶是相对主对照的不同分支。视觉分层和递归使用同一个合成物理布局。','负载与同步':'整族同步是一组压力实验。将不同负载放入更多组后，所有稠密桶都等到齐会过度放大等待。','全部':'不同路径包含多项假设。先用上方分组隔离单个机制，再比较组合。'};
+const filters=[['计算与融合','compute','window','窗口内的本地活动并集。层窗、阶段和全部微批的覆盖范围不同。'],
+ ['GEMM 形状','gemm','service','每个形状的单次服务时间。M、N 为输出矩阵的两条轴，K 为归约轴。输入与输出精度是模拟假设。'],
+ ['通信累计','comm','window','各通信族的累计窗口，包含启动、等待和传输。同族条目参与通信 WAPE。'],
+ ['单次通信','comm','mean_us','按每类累计窗口除以调用次数。调用次数或通信边界不同时，先核对范围。'],
+ ['暴露通信','comm','exposed','每类未被本地活动覆盖的部分。多路同时暴露会在各路中重复出现。'],
+ ['独占暴露','comm','only_exposed','只有一路通信在执行且没有本地活动时，按该通信所属类别归属。'],
+ ['通算重叠','comm','overlap','各通信族与本地活动的交集，包含被本地覆盖的等待。'],
+ ['通信交集','pair','overlap','两个通信族同时活跃的区间并集。'],
+ ['整步指标','step','window','设备活动取主卡的时间并集。全局训练窗口取最后一张模拟卡的结束时刻。']];
+const direction={forward:'前向',recompute:'重算',dgrad:'输入梯度',wgrad:'权重梯度'};
+let dataset='matched',exp='9',variant='selected',group='主路径',tab=0;
+const get=key=>d.summary.find(x=>x.dataset===dataset&&x.step===key);
+const nameOf=k=>d.labels[k]||k;
+function graph(label,r,max){
+ let values=[r.compute_ms-r.overlap_ms,r.overlap_ms,r.one_ms,r.multi_exposed_ms];
+ return '<div class="stack"><span>'+label+'</span><div class="track">'+values.map((v,i)=>'<span title="'+segs[i]+' '+fmt(v)+' ms" class="seg '+(v/max<.09?'thin':'')+'" style="background:'+palettes[i]+';width:'+100*v/max+'%">'+fmt(v,0)+'</span>').join('')+'</div><b>'+fmt(r.device_ms)+'</b></div>';
+}
+function detail(){
+ const h=dataset==='matched',f=filters[tab],q=$('find').value.trim().toLowerCase().replace(/(\d)\s*[x*]\s*(?=\d)/g,'$1×');
+ const gemm=f[1]==='gemm',comm=f[1]==='comm',unit=gemm||f[2]==='mean_us'?'µs':'ms';
+ $('phase').hidden=!gemm;
+ const phase=gemm?$('phase').value:'';
+ $('definition').textContent=f[3]+(gemm&&h?' 实测列取对应窗口的单次中位值，次数分别列出模拟全步调用和实测样本量。':'');
+ const candidates=d.details.filter(x=>x.dataset===dataset&&x.kind===f[1]&&x.metric===f[2]);
+ const base=new Map(candidates.filter(x=>x.step==='reference').map(x=>[x.key,x.pred]));
+ const rows=candidates.filter(x=>x.step===variant&&(!phase||x.phase===phase)&&[x.name,x.scope,x.key,x.dtype,x.output_dtype,direction[x.phase]].join(' ').toLowerCase().includes(q));
+ const sort=x=>h?Math.abs(x['delta'+exp]??0):x.pred??0;
+ rows.sort((a,b)=>sort(b)-sort(a));
+ $('choices').innerHTML=filters.map((v,i)=>'<button class="'+(i===tab?'active':'')+'" data-index="'+i+'">'+v[0]+'</button>').join('');
+ const eligible=rows.filter(x=>x['delta'+exp]!=null),denom=eligible.reduce((s,x)=>s+x['real'+exp],0);
+ const score=h&&gemm&&denom>0?' · WAPE '+fmt(eligible.reduce((s,x)=>s+Math.abs(x['delta'+exp]),0)/denom*100)+'%':'';
+ $('count').textContent=rows.length+' 项'+score;
+ const shapeHead=gemm?['方向','M × N × K','输入 → 输出']:[],countHead=gemm||comm?['模拟次数',...(h?[gemm?'实测样本':'实测次数']:[])]:[];
+ $('detail').innerHTML=rows.length?table(['操作 · '+unit,...shapeHead,'范围','基线','所选方案',...(h?['实测 '+exp,'差值','相对差']:[]),...countHead],
+ rows.map(x=>row([x.name,...(gemm?[direction[x.phase],[x.m,x.n,x.k].join(' × '),x.dtype+' → '+x.output_dtype]:[]),x.scope,fmt(base.get(x.key),3),fmt(x.pred,3),...(h?[fmt(x['real'+exp],3),sign(x['delta'+exp]),percent(x['err'+exp+'_pct'])]:[]),...(gemm||comm?[fmt(x.calls,0),...(h?[fmt(x['calls'+exp],0)]:[])]:[])]))):'<div class="callout">这个场景和筛选条件下没有对应的记录。</div>';
+}
+let parallel=8;
+function drawRacks(){
+ const data=d.racks.filter(x=>x.groups===parallel),names={ring:'环',recursive:'递归交换',hierarchical:'平面内外分层'};
+ const place=x=>x.layout==='contiguous'?'连续放置':'交替放置';
+ const max=Math.max(...d.racks.map(x=>x.global_us));
+ $('parallel').innerHTML=[1,2,4,8].map(x=>'<button data-count="'+x+'" class="'+(parallel===x?'active':'')+'">'+x+' 组 · '+x*32+' 卡</button>').join('');
+ $('rackbars').innerHTML='<div class="key"><span><i style="background:#234f70"></i>连续放置</span><span><i style="background:#ae5726"></i>跨平面交替放置</span><span>全部参与卡完成时间 · µs</span></div>'+Object.entries(names).map(([key,label])=>{
+  const pair=data.filter(x=>x.algorithm===key);
+  return pair.map((x,i)=>'<div class="stack"><span>'+(i===0?label:'')+'</span><div class="track"><div title="'+place(x)+' '+fmt(x.global_us)+' µs" style="width:'+100*x.global_us/max+'%;background:'+(x.layout==='contiguous'?palettes[0]:palettes[2])+'"></div></div><b>'+fmt(x.global_us)+'</b></div>').join('')
+ }).join('');
+ $('rackTable').innerHTML=table(['算法与放置','轮数','跨平面占比','主机口下界 µs','机柜口下界 µs','平面口下界 µs','窗口 µs','对单组倍数'],data.map(x=>row([names[x.algorithm]+' · '+place(x),x.rounds,fmt(x.cross_plane_pct)+'%',fmt(x.host_bound_us),fmt(x.rack_bound_us),fmt(x.plane_bound_us),fmt(x.global_us),fmt(x.relative_to_one)+'×'])));
+ const getRack=(layout,alg)=>data.find(x=>x.layout===layout&&x.algorithm===alg);
+ $('rackNote').textContent=parallel+' 组并发时，采用环算法，从连续放置改为交替放置，跨平面载荷占比从 6.25% 升至 100%，时间从 '+fmt(getRack('contiguous','ring').global_us)+' 变为 '+fmt(getRack('interleaved','ring').global_us)+' µs。递归交换的时间则从 '+fmt(getRack('contiguous','recursive').global_us)+' 变为 '+fmt(getRack('interleaved','recursive').global_us)+' µs。不同端口的工作可重叠，下界不能相加。';
+}
+function draw(){
+ const h=dataset==='matched',r=get(variant),b=get('reference'),real=d.measured[exp];
+ $('exp').style.display=h?'flex':'none';
+ $('e9').classList.toggle('active',exp==='9');$('e8').classList.toggle('active',exp==='8');
+ $('case').innerHTML=Object.keys(d.labels).filter(get).map(k=>'<option value="'+esc(k)+'">'+esc(nameOf(k))+'</option>').join('');
+ $('case').value=variant;
+ $('scope').textContent=h?'单卡、单次更新 · 四个微批 · 实验 '+exp+' · 两个实验使用相同预测，尚未确认真实环序。':'最新训练 · 两个微批 · 并行配置与工作量已改变，实测仅有主机日志。';
+ $('cards').innerHTML=h?
+ tile('设备活动',fmt(r.device_ms)+' ms','实测 '+fmt(real.device_ms)+' ms · '+percent(r['device_err'+exp+'_pct']))+
+ tile('四段绝对误差',fmt(r['split_error'+exp+'_pct'])+'%','基线 '+fmt(b['split_error'+exp+'_pct'])+'%')+
+ tile('通信 WAPE',fmt(r['comm_wape'+exp+'_pct'])+'%','基线 '+fmt(b['comm_wape'+exp+'_pct'])+'%')+
+ tile('反向外部通信交集',fmt(r.bwd_hccl_ms)+' ms','实测 '+fmt(real.bwd_hccl_ms)+' ms'):
+ tile('模拟全局步时',fmt(r.global_step_ms)+' ms',percent(r.host_err_pct)+' 相对主机 P50')+
+ tile('主机日志 P50',fmt(r.host_p50_ms)+' ms','第 2–50 步，含长步')+
+ tile('模拟暴露通信',fmt(r.exposed_ms)+' ms','仅代表卡 · 无设备实测')+
+ tile('模拟汇合等待并集',fmt(r.waiting_ms)+' ms','可能与计算重叠');
+ $('legend').innerHTML=segs.map((t,i)=>'<span><i style="background:'+palettes[i]+'"></i>'+t+'</span>').join('');
+ const m=Math.max(r.device_ms,b.device_ms,h?real.device_ms:0)*1.015;
+ $('stack').innerHTML=(h?graph('实测 '+exp,real,m):'')+graph('基线',b,m)+graph('所选',r,m);
+ $('net').textContent=h?'与实测相比，本地活动差 '+sign(r.compute_ms-real.compute_ms)+' ms，暴露通信差 '+sign(r.exposed_ms-real.exposed_ms)+' ms。合计差 '+sign(r.device_ms-real.device_ms)+' ms。':'主机经过时间和模拟设备活动的边界不同。没有设备记录，无法将差额分摊给算子。';
+ $('sideTitle').textContent=h?'MegaMoE 反向的通信组合':'跨卡等待覆盖';
+ if(h){
+   $('side').innerHTML=table(['交集 · ms','实测 '+exp,'基线','所选'],['hccl','s56','s46','s47'].map((k,i)=>row([['全部外部 HCCL','s56 · 稠密 AG','s46 · 稠密 RS','s47 · 副本 AR'][i],...[real,b,r].map(x=>fmt(x['bwd_'+k+'_ms']))])))+
+   '<div class="callout">有外部通信交集的反向窗口为 <strong>'+r.bwd_hccl_hits+'/148</strong>，实测 '+real.bwd_hccl_hits+'/148。各流交集不能相加。</div>';
+ }else{
+   $('side').innerHTML=table(['代表卡 · ms','基线','所选'],[['等待并集','waiting_ms'],['未被计算遮住','exposed_wait_ms'],['只有等待','wait_only_ms'],['设备空闲','idle_ms']].map(([t,k])=>row([t,fmt(b[k],3),fmt(r[k],3)])))+
+   '<div class="callout">有 '+r.one_class_calls+' 次外部调用仅覆盖一种组内状态，不能用它们推断真实跨卡等待。</div>';
+ }
+ $('groups').innerHTML=Object.keys(sets).map(k=>'<button data-group="'+k+'" class="'+(group===k?'active':'')+'">'+k+'</button>').join('');
+ $('desc').textContent=groups[group];
+ const variants=sets[group].filter(get).map(get);
+ $('variants').innerHTML=table(['场景 · ms','设备活动',h?'设备偏差':'主机差异','本地','暴露','汇合等待','权重×全交换',...(h?['通信 WAPE','四段误差']:[])],variants.map(x=>row([nameOf(x.step),fmt(x.device_ms),percent(h?x['device_err'+exp+'_pct']:x.host_err_pct),fmt(x.compute_ms),fmt(x.exposed_ms),fmt(x.waiting_ms),fmt(x.aw_ms),...(h?[fmt(x['comm_wape'+exp+'_pct'])+'%',fmt(x['split_error'+exp+'_pct'])+'%']:[])],'class="link '+(variant===x.step?'sel':'')+'" tabindex="0" data-step="'+x.step+'"')));
+ $('handoff').hidden=!h;
+ $('racks').hidden=h;
+ if(!h)drawRacks();
+ if(h){
+   const keys=['selected','natural','striped','hierarchical'];
+   const times=k=>d.handoffs.filter(x=>x.step===k).sort((u,v)=>u.phase.localeCompare(v.phase));
+   const items=times('selected').map(t=>t['exp'+exp+'_ms']);
+   $('handoffTable').innerHTML=table(['算法 · ms','B1','B2','B3','三次合计','整步活动误差'],[row(['实测 '+exp,...items.map(v=>fmt(v)),fmt(items.reduce((u,v)=>u+v,0)),'—']),...keys.map(k=>row([k==='selected'?'原传输模板':nameOf(k),...times(k).map(t=>fmt(t.simulated_ms)),fmt(get(k).handoff_ms),percent(get(k)['device_err'+exp+'_pct'])]))]);
+ }
+ const w=d.waits[dataset],eligible=w.operations.filter(x=>x.samples).sort((a,b)=>b.wait_union_ms-a.wait_union_ms);
+ $('waitDescription').textContent='当前数据集主对照共 '+numInt(w.samples)+' 个多状态汇合样本，主卡等待并集为 '+fmt(w.wait_union_ms)+' ms，其中未被本地活动覆盖 '+fmt(w.exposed_wait_ms)+' ms。切换调度场景不会改变本节。';
+ $('waitfile').href='trace/'+dataset+'/L4/waits.csv';
+ $('waitRows').innerHTML=table(['操作','状态 / 组内卡','正等待 / 样本','到达 P95 µs','主卡 P50 µs','主卡 P95 µs','最长 µs','等待并集 ms','未覆盖 ms','最大等待位置 · 最晚成员'],eligible.map(x=>row([x.op,x.primary_classes+' / '+x.physical_ranks,x.positive+' / '+x.samples,fmt(x.span_p95_us),fmt(x.wait_p50_us),fmt(x.wait_p95_us),fmt(x.wait_max_us),fmt(x.wait_union_ms,3),fmt(x.exposed_wait_ms,3),x.witness_rank==null?'—':x.peak_phase+' · 层 '+x.peak_layer+' · 桶 '+x.peak_bucket+' · rank '+x.witness_rank])));
+ const reasons={one_class:'组内仅一种状态',independent:'未设初始汇合',fused_ep:'融合核内部',point_to_point:'点对点',peer_phases:'逐轮物理传输'};
+ $('unknown').innerHTML=table(['操作','通信组','状态 / 组内卡','调用次数','原因'],w.operations.filter(x=>!x.samples).map(x=>row([x.op,x.group,x.primary_classes+' / '+x.physical_ranks,numInt(x.calls),reasons[x.mode]||x.mode])));
+ const paths=dataset==='matched'?'历史图':'最新图';
+ $('levels').innerHTML=table(['级别','全局 ms','主卡 ms','资源下界 ms','事件数','时钟残差 ns'],d.levels.filter(r=>r.dataset===dataset).map(q=>row(['L'+q.level,fmt(q.global_ms),fmt(q.primary_ms),fmt(q.lower_bound_ms),fmt(q.events,0),fmt(q.clock_error_ns,5)])));
+ const check=d.check[dataset],dir='trace/'+dataset+'/L4/';
+ $('audit').textContent=paths+'主对照独立复跑 '+check.events+' 个事件，最大时钟差 '+fmt(check.max_clock_error_ns,4)+' ns。端口积分覆盖 '+numInt(check.intervals)+' 个区间。L0 只表示下界。';
+ $('links').innerHTML=[['events.csv','主卡事件'],['group_coverage.csv','通信组覆盖'],['rendezvous.csv','汇合'],['mgraph_path.csv','关键路径'],['matrix_shapes.csv','矩阵形状'],['board.csv','板内资源'],['../traces/L4.trace.json','Perfetto Trace']].map(([p,t])=>'<a href="'+dir+p+'">'+t+' ↗</a>').join('');
+ $('example').innerHTML=table(['执行','第 1 次 µs','第 2 次 µs','第 3 次 µs','合计 µs','有效载荷 B'],d.check.joint.filter(q=>q.updates_us).map(q=>row([q.level,...q.updates_us.map(v=>fmt(v)),fmt(q.elapsed_us),fmt(q.payload_bytes,0)])));
+ detail();
+}
+const numInt=x=>fmt(x,0);
+$('parallel').onclick=e=>{const n=Number(e.target.dataset.count);if([1,2,4,8].includes(n)){parallel=n;drawRacks()}};
+function resetCase(){parallel=8;variant='selected';group='主路径';tab=0;$('find').value='';$('phase').value='';draw()}
+$('data').onchange=e=>{dataset=e.target.value;resetCase()};
+$('primary').onclick=resetCase;
+$('case').onchange=e=>{variant=e.target.value;if(!sets[group].includes(variant))group=Object.keys(sets).find(k=>sets[k].includes(variant));draw()};
+$('e9').onclick=()=>{exp='9';draw()};$('e8').onclick=()=>{exp='8';draw()};
+$('groups').onclick=e=>{let k=e.target.dataset.group;if(k){group=k;if(!sets[k].includes(variant))variant=sets[k].filter(get)[0];draw()}};
+$('choices').onclick=e=>{if(e.target.dataset.index!=null){tab=Number(e.target.dataset.index);$('find').value='';$('phase').value='';detail()}};
+$('phase').onchange=detail;
+$('find').oninput=detail;
+function choose(e){let r=e.target.closest('tr[data-step]');if(r){variant=r.dataset.step;draw()}}
+$('variants').onclick=choose;$('variants').onkeydown=e=>{if(e.key==='Enter')choose(e)};
+draw();
+</script>
+</body></html>

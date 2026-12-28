@@ -80,6 +80,10 @@ Ascend 多机训练用 `training-fidelity` 的 `--ascend-profile examples/npu_si
 
 已有 GEMM 形状、精度、FlashAttention 分段或分组专家行数时，用[训练算子与整步反馈](references/training-operators.md)选择 `operator_model`。不拟合时优先用 `gemm_policy: dataflow`、`fused_policy: staged`。异构层、多微批、FSDP 分桶或特定通信顺序用[无时长训练图](references/training-operators.md#无时长训练图)和 `scripts/run_training_dag.py`，保留同图基线。只从配置和轨迹中提取结构、分组、顺序和字节，预测落盘后再用实测时长评分。分别验证局部算子、代表层、计算活动、暴露通信和整步，记录退步项和未覆盖的等待。
 
+**异构多流和物理网络**使用 [训练 DAG 联合调度](references/training-execution.md)。按顺序核对逻辑组与物理放置、首次消费与梯度生产者、主机提交与设备入队、网络的收发与逐跳共享、片内带宽与拷贝。无实际放置时保留代表卡或 `ranks.mode: adaptive` 基线。已知通信组顺序时用 `full` 和 `physical` 展开关键窗口。在大图里用 `windows` 替换指定调用的每轮传输服务，保留外层同步和资源争用。用 `group_coverage.csv` 标出没有建模组内到达差的通信。用 `scripts/summarize_training_waits.py <DAG 输出目录>` 区分组内跨度和主卡等待，定位 P95 与最长等待对应的分桶。
+
+**负载不均与连续更新**用 `run_training_dag.py --workload` 从源卡选路行数同时派生专家形状、Dispatch 和 Combine，配合文档分段、显式激活卸载与回迁。多步用 `--iterations` 统一调度输入预取、更新边界和同步检查点复制。对照 `rank_activity.csv`、`rendezvous.csv`、`updates.csv` 和最慢卡。先用[八卡三步例子](references/training-execution.md#可直接运行的示例)检查方法，再换实际任务结构和有来源的参数。
+
 **逐算子误差与并发偏差**先按微批、层、方向和精度对齐。用 [MGraph 多流训练配置](references/training-operators.md#多流与跨卡训练预测) 的 `--schedule` 和 `--ports` 对照 FIFO、跨流通知、集合汇合、FSDP 预取与梯度生产者、控制处理器排队。无跨卡数据时保留均衡对照并标明负载假设。用 `matrix_shapes.csv` 逐项检查前向、重算、输入梯度、权重梯度的 M/N/K、补齐、波数和写回精度。分组专家在 dW 沿路由行数归约，按实际专家直方图建模。报告中并列计算、通信暴露、空闲和整步，说明误差抵消与未覆盖的计时区间。
 
 已有对齐的带时长训练图时，用 [MGraph 反事实回放](references/mgraph.md#可复跑的合成双卡示例) 和 `scripts/run_mgraph.py`。先检查原图复现，再保留实测启动间隙比较候选。只有单卡时保留未拆分通信。已有 L4 窗口且只改计算时，加 `--l4-study` 复核端口与 HBM。跨硬件预测要重新估算服务。

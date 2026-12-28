@@ -10,16 +10,30 @@ from __future__ import annotations
 from collections import defaultdict, deque
 from math import ceil, fsum
 
-from pydantic import Field
+from pydantic import Field, model_validator
 
 from .config import Spec
 from .fidelity_kernels import Count, Label, Nonnegative
+
+
+class ParameterRead(Spec):
+    """The final AG bucket needed by a consumer. Earlier buckets are ordered."""
+
+    node: Nonnegative
+    through_bucket: Nonnegative | None = None
 
 
 class GatherUnit(Spec):
     gather: Nonnegative
     consume: Nonnegative
     release: Nonnegative
+    reads: list[ParameterRead] = Field(default_factory=list)
+
+    @model_validator(mode='after')
+    def consumers(self):
+        if len({x.node for x in self.reads}) != len(self.reads):
+            raise ValueError('Duplicate parameter consumer')
+        return self
 
 
 class PrefetchQueue(Spec):
@@ -35,9 +49,20 @@ class GradientUnit(Spec):
     reduce: Nonnegative
     # Optional producer node per bucket in transfer order.
     ready: list[Nonnegative] | None = Field(default=None, min_length=1)
+    # Multiple microbatches can accumulate locally before one RS per bucket.
+    contributions: list[list[Nonnegative]] | None = Field(default=None, min_length=1)
     # If the host hook waits for a queue slot, its continuation also waits.
     continuation: Nonnegative | None = None
     replica: Nonnegative | None = None
+
+    @model_validator(mode='after')
+    def accumulated(self):
+        if self.contributions:
+            if self.ready is not None or any(not x or len(x) != len(set(x)) for x in self.contributions):
+                raise ValueError(
+                    'Choose one producer or a nonempty list of distinct contributions per bucket'
+                )
+        return self
 
 
 class ReductionQueue(Spec):
@@ -89,6 +114,7 @@ def attach_queues(config, jobs, first, last):
         claim(q.name)
         held = deque()
         reserved = 0
+        previous = ()
         for i, u in enumerate(q.units):
             job = collective(u.gather, 'allgather')
             checked(u.consume)
@@ -105,19 +131,34 @@ def attach_queues(config, jobs, first, last):
             if i:
                 after_launch(u.gather, q.units[i - 1].gather)
             if not q.distance and i:
-                require(first[u.gather], q.units[i - 1].release)
+                for parent in previous:
+                    require(first[u.gather], parent)
             elif i >= q.distance > 0:
                 after_launch(u.gather, q.units[i - q.distance].consume)
             while len(held) >= q.slots or (q.buffer_bytes and reserved + size > q.buffer_bytes):
                 evicted, amount = held.popleft()
-                require(first[u.gather], evicted)
+                for parent in evicted:
+                    require(first[u.gather], parent)
                 reserved -= amount
-            require(first[u.consume], u.gather)
+            references = {x.node: x.through_bucket for x in u.reads}
+            references.setdefault(u.consume, None)
+            for reader, idx in references.items():
+                dest = first[checked(reader)]
+                source = last[u.gather] if idx is None else first[u.gather] + idx
+                if source > last[u.gather] or reader == u.gather:
+                    raise ValueError('Invalid FSDP consumer or gather bucket')
+                if source not in jobs[dest]['deps']:
+                    jobs[dest]['deps'].append(source)
             if u.release != u.consume:
                 require(first[u.release], u.consume)
             reserved += size
-            held.append((u.release, size))
+            # A reader on a different stream can outlive the declared
+            # release. Protect storage without serializing these consumers.
+            previous = tuple(dict.fromkeys([u.release, u.gather, *references])) if u.reads else (u.release,)
+            held.append((previous, size))
             job.update(fsdp_queue=q.name, fsdp_unit=i, reserved_bytes=size, release_event=last[u.release])
+            if u.reads:
+                job['release_events'] = [last[x] for x in previous]
 
     for q in config.reductions:
         claim(q.name)
@@ -131,6 +172,13 @@ def attach_queues(config, jobs, first, last):
                     raise ValueError(f'Expected one producer per bucket of {u.reduce}')
                 for j, parent in enumerate(u.ready):
                     require(first[u.reduce] + j, parent)
+            if u.contributions is not None:
+                if len(u.contributions) != last[u.reduce] - first[u.reduce] + 1:
+                    raise ValueError(f'Expected one contribution set per bucket of {u.reduce}')
+                for j, parents in enumerate(u.contributions):
+                    for parent in parents:
+                        require(first[u.reduce] + j, parent)
+                    jobs[first[u.reduce] + j]['gradient_sources'] = len(parents)
             if i:
                 after_launch(u.reduce, q.units[i - 1].reduce)
             if u.continuation is not None:
@@ -160,7 +208,8 @@ def occupancy(events, config):
             name = e['fsdp_queue']
             size = e['reserved_bytes']
             edges[name].append((e['start_s'], 1, size))
-            edges[name].append((by_id[e['release_event']]['end_s'], -1, -size))
+            finish = max(by_id[i]['end_s'] for i in e.get('release_events', [e['release_event']]))
+            edges[name].append((finish, -1, -size))
     result = {}
     for q in config.prefetch:
         held = peak = slots = high = 0
