@@ -1,0 +1,79 @@
+# Combine with training_dag_precision.yaml, training_dag_synthetic.yaml,
+# training_dag_ports.yaml, training_dag_workload.yaml and training_dag_iterations.yaml.
+source: {status: assumed, description: 八卡双平面、主机队列、分桶、双 die 与可变 EP 负荷的合成联合案例。}
+fifo_streams: ['*']
+ranks:
+  mode: full
+  sync_ops: [DenseAG, ExpertAG, ExpertRS, DenseRS, CountAR]
+  communicators:
+    cp: [[0,1],[2,3],[4,5],[6,7]]
+    ep: [[0,1],[2,3],[4,5],[6,7]]
+    expert_shards: [[0,2,4,6],[1,3,5,7]]
+  variants:
+    - rank: 2
+      replace: {attention: peer_attention, attention_grad: peer_attention_grad}
+    - rank: 3
+      replace: {attention: peer_attention, attention_grad: peer_attention_grad}
+signals:
+  - {producer: 3, after_part: project, consumer: 2, notify_cycles: 40}
+prefetch:
+  - name: block
+    distance: 1
+    slots: 2
+    buffer_bytes: 1500000
+    units:
+      - {gather: 0, consume: 3, release: 27}
+      - {gather: 2, consume: 12, release: 20}
+reductions:
+  - name: gradients
+    depth: 2
+    units:
+      - {reduce: 22, ready: [20, 20]}
+      - {reduce: 28, ready: [23, 27, 27]}
+physical:
+  source: {status: assumed, description: 四主机、双柜、双平面。共用的上联按方向计量。}
+  placement:
+    - {rank: 0, host: h0, rack: r0, plane: p0}
+    - {rank: 1, host: h0, rack: r0, plane: p0}
+    - {rank: 2, host: h1, rack: r0, plane: p0}
+    - {rank: 3, host: h1, rack: r0, plane: p0}
+    - {rank: 4, host: h2, rack: r1, plane: p1}
+    - {rank: 5, host: h2, rack: r1, plane: p1}
+    - {rank: 6, host: h3, rack: r1, plane: p1}
+    - {rank: 7, host: h3, rack: r1, plane: p1}
+  endpoint_Bps: 3.2e+11
+  host_Bps: 3.2e+11
+  rack_Bps: 4.0e+11
+  plane_Bps: 2.0e+11
+  intra_host_us: 0.5
+  intra_rack_us: 1.6
+  intra_plane_us: 2.1
+  inter_plane_us: 3.2
+  collectives:
+    DenseAG: {algorithm: hierarchical}
+    DenseRS: {algorithm: hierarchical}
+    ExpertAG: {algorithm: ring, rings: [[0,2,4,6,1,3,5,7],[0,6,4,2,1,7,5,3]]}
+    ExpertRS: {algorithm: ring, order: [0,2,4,6,1,3,5,7]}
+    CountAR: {algorithm: recursive}
+    CPOut: {algorithm: direct, weight: 2.0}
+host:
+  clock_hz: 2.0e+9
+  submit_cycles: 2048
+  runtime_clock_hz: 1.0e+9
+  runtime_cycles: 512
+  runtime_depth: 8
+  queue_depth: 4
+  prepare_engines: 1
+control:
+  clock_hz: 1.0e+9
+  cycles_per_command: 512
+  engines: 2
+  rules:
+    - {kinds: [allreduce], per_call: 2, per_peer_batch: 1, per_round: 1, prepare_commands: setup}
+    - {kinds: [allgather, reducescatter], per_call: 2, per_round: 1, prepare_commands: 1}
+board:
+  source: {status: assumed, description: 芯片有效速率，通信 DMA 经第一颗 die 接入，缓存按显式声明。}
+  sdma_Bps: 6.4e+11
+  hccl: {engine_dies: [0], read_dies: [0,1], write_dies: [0,1]}
+  ep: {path: mte}
+  dma_uses_l2: true

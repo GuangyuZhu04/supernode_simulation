@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run an untimed representative-rank training DAG, without service calibration."""
+"""Schedule one representative, adaptive rank classes or a fully routed training graph."""
 
 from __future__ import annotations
 
@@ -39,6 +39,8 @@ def main(argv=None):
     parser.add_argument('--ascend-profile', type=Path, help='外部 Ascend 参数文件，不能与内联 ascend 并用')
     parser.add_argument('--levels', nargs='+', choices=tuple(LEVELS), default=list(LEVELS))
     parser.add_argument('--schedule', type=Path, help='可选 MGraph 流序、通知、跨卡与分桶调度清单')
+    parser.add_argument('--workload', type=Path, help='可选文档分段、逐源专家行数与激活卸载清单')
+    parser.add_argument('--iterations', type=Path, help='可选连续更新、输入预取和同步检查点拷贝')
     parser.add_argument(
         '--ports', type=Path, help='可选有向通信端口及操作分类，须同时启用 buckets 和 protocols'
     )
@@ -58,17 +60,29 @@ def main(argv=None):
         # Skip CA file resolution: the compiler rejects all timing overrides.
         study = load_fidelity_study(args.study, ascend_profile=args.ascend_profile, targets_only=True)
         graph = read_graph(args.graph)
-        schedule = DagSchedule.model_validate(read_data(args.schedule)) if args.schedule else None
+        raw = read_data(args.schedule) if args.schedule else None
+        for key, file in [('workload', args.workload), ('iterations', args.iterations)]:
+            if not file:
+                continue
+            if raw is not None and raw.get(key) is not None:
+                raise ValueError(f'Select either --{key} or the embedded {key}')
+            if raw is None:
+                raw = {'source': graph.source.model_dump()}
+            raw[key] = read_data(file)
+        schedule = DagSchedule.model_validate(raw) if raw is not None else None
         ports = PortModel.model_validate(read_data(args.ports)) if args.ports else None
         policy = Mechanisms() if args.baseline else Mechanisms.detailed()
         if args.mechanisms:
             policy = Mechanisms(**dict.fromkeys(args.mechanisms, True))
-        results = []
-        for level in args.levels:
-            compiler = Compiler(study, graph, int(level[1:]), policy, ports=ports, schedule=schedule)
-            summary, events = compiler.run()
-            results.append((compiler, summary, events))
-        write_dag_report(args.output, results)
+
+        def results():
+            for level in args.levels:
+                compiler = Compiler(study, graph, int(level[1:]), policy, ports=ports, schedule=schedule)
+                summary, events = compiler.run()
+                yield compiler, summary, events
+                del compiler, summary, events
+
+        write_dag_report(args.output, results())
     except (OSError, EOFError, ValueError, ArithmeticError) as exc:
         parser.error(str(exc))
     mode = 'custom' if args.mechanisms else 'baseline' if args.baseline else 'detailed'

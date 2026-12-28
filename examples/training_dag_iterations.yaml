@@ -1,0 +1,14 @@
+source:
+  status: assumed
+  description: 三次连续执行，第二次在边界将检查点复制至主机。未模拟落盘，短序列分位数只用于检查。
+input_lookahead: 1
+host_links:
+  h2d_Bps: 4.0e+10
+  d2h_Bps: 4.0e+10
+  dram_Bps: 8.0e+10
+  full_duplex: true
+  staging_bytes: 8388608
+updates:
+  - {name: update_1, input_bytes: 65536}
+  - {name: update_2, input_bytes: 65536, checkpoint_bytes: 2097152}
+  - {name: update_3, input_bytes: 131072}

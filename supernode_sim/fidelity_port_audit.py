@@ -501,6 +501,7 @@ class PortAudit:
             ops.append(
                 dict(
                     id=eid,
+                    rank=e.get('rank'),
                     node=e.get('node'),
                     bucket=e.get('bucket'),
                     group=e.get('group'),
@@ -517,8 +518,15 @@ class PortAudit:
                     queue_s=e['start_s'] - e['ready_s'],
                     startup_s=e['startup_s'],
                     phase_delay_s=fsum(e.get('phase_delays_s', ())),
-                    contention_s=max(0.0, duration - solo - e.get('rendezvous_wait_s', 0)
-                                     - e.get('control_queue_s', 0)),
+                    contention_s=max(
+                        0.0,
+                        duration
+                        - solo
+                        - e.get('rendezvous_wait_s', 0)
+                        - e.get('control_queue_s', 0)
+                        - e.get('phase_wait_s', 0),
+                    ),
+                    phase_wait_s=e.get('phase_wait_s', 0),
                     rendezvous_wait_s=e.get('rendezvous_wait_s', 0),
                     control_s=e.get('control_s', 0),
                     control_queue_s=e.get('control_queue_s', 0),

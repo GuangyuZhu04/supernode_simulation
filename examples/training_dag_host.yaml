@@ -1,0 +1,31 @@
+# Pair this --schedule file with examples/training_dag_synthetic.yaml.
+# Uncalibrated cycle budgets. Each graph node may expand into several buckets.
+source:
+  status: assumed
+  description: 合成的双类卡主机提交、有限队列、AICPU 预备和 CCU 消费示例。周期预算不是实测时长。
+fifo_streams: [compute, cp, ep, ag, prefetch]
+ranks:
+  mask: 2
+  sync_ops: [DenseAG, ExpertAG, ExpertRS, DenseRS]
+  variants:
+    - rank: 2
+      replace: {attention: peer_attention, attention_grad: peer_attention_grad}
+host:
+  clock_hz: 2.0e+9
+  submit_cycles: 2048
+  runtime_clock_hz: 1.0e+9
+  runtime_cycles: 512
+  runtime_depth: 4
+  queue_depth: 2
+  prepare_engines: 1
+  rules:
+    - {ops: [ExpertA, ExpertB], submit_cycles: 1024}
+  hooks:
+    - {producer: 17, consumer: 19, at: end, cycles: 1024}
+control:
+  clock_hz: 1.0e+9
+  cycles_per_command: 512
+  engines: 2
+  rules:
+    - {kinds: [allreduce], per_call: 2, per_peer_batch: 2, per_round: 1, prepare_commands: setup}
+    - {kinds: [allgather, reducescatter], per_call: 2, prepare_commands: 1}

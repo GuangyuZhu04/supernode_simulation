@@ -1,0 +1,26 @@
+# Use local group indices even if the enclosing graph uses noncontiguous ranks.
+source: {status: assumed, description: 仅细化稠密 AG 的八卡物理窗口，其余算子继续按代表卡执行。}
+fifo_streams: [compute, cp, ep, ag, prefetch]
+ranks:
+  mode: adaptive
+  sync_nodes: [0]
+windows:
+  - name: dense_weights
+    nodes: [0]
+    fabric:
+      source: {status: assumed, description: 两个机柜，每柜两台双卡主机，分层聚合。}
+      placement:
+        - {rank: 0, host: h0, rack: r0, plane: p0}
+        - {rank: 1, host: h0, rack: r0, plane: p0}
+        - {rank: 2, host: h1, rack: r0, plane: p0}
+        - {rank: 3, host: h1, rack: r0, plane: p0}
+        - {rank: 4, host: h2, rack: r1, plane: p1}
+        - {rank: 5, host: h2, rack: r1, plane: p1}
+        - {rank: 6, host: h3, rack: r1, plane: p1}
+        - {rank: 7, host: h3, rack: r1, plane: p1}
+      endpoint_Bps: 1.6e+11
+      host_Bps: 2.4e+11
+      rack_Bps: 3.2e+11
+      plane_Bps: 2.0e+11
+      collectives:
+        DenseAG: {algorithm: hierarchical}

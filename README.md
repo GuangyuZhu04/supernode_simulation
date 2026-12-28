@@ -1,5 +1,7 @@
 # 超节点通信与资源需求建模
 
+[多流训练图联合调度](skills/supernode-modeling/references/training-execution.md)支持等价卡自动划分、跨机柜有向共享端口、分层集合、CPU 和 Runtime 队列、双 die 竞争、路由直方图、激活卸载与连续更新。用 [8 卡示例](examples/training_dag_joint.yaml) 对比 L0–L4，再用[盘古验证说明](docs/training-fidelity/pangu-schedule-v3.md)核对误差和适用范围。
+
 [MGraph 全局时序](skills/supernode-modeling/references/mgraph.md#逐层跨卡预测) 将 L1 的算子、流序、通信组和启动间隙用于 L1–L4 的整步调度。运行 `python -m supernode_sim training-fidelity examples/training_fidelity_operators.yaml --mgraph examples/mgraph_training.yaml --levels L1 L2 L3 L4 -o outputs/mgraph-slow` 查看单卡延迟如何传到其他 rank。用 `mgraph_critical_path.csv` 查阻塞源，`mgraph_events.csv` 查等待与通信主体。只写 `--mgraph` 运行无扰动逐层基线。
 
 [MGraph 训练图回放](skills/supernode-modeling/references/mgraph.md) 用同一份带时长的图对比局部优化前后，分开看启动间隙、集合通信等待和通信主体。运行 `python skills/supernode-modeling/scripts/run_mgraph.py --trace examples/mgraph_window.yaml --edits examples/mgraph_edits.yaml -o outputs/mgraph-demo`，查看 `summary.json`、`critical_path.csv` 和 `timeline.trace.json`。有原始 L4 窗口时可重新调度分包与 HBM 核对收益。

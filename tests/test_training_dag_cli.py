@@ -57,8 +57,7 @@ def test_schedule_cli_all_levels_and_reuse_from_exported_graph(tmp_path):
     out = tmp_path / 'full'
     study = example / 'training_dag_precision.yaml'
     ports = example / 'training_dag_ports.yaml'
-    run(tmp_path, out, '--schedule', example / 'training_dag_schedule.yaml',
-        '--ports', ports, study=study)
+    run(tmp_path, out, '--schedule', example / 'training_dag_schedule.yaml', '--ports', ports, study=study)
     report = read(out / 'summary.json')
     assert report['schedule_file'] == 'schedule.resolved.json'
     assert len(report['cases']) == 5
@@ -73,12 +72,25 @@ def test_schedule_cli_all_levels_and_reuse_from_exported_graph(tmp_path):
         assert sum(float(x['service_s']) for x in path) == pytest.approx(case['global_step_s'])
         shapes = rows(directory / 'matrix_shapes.csv')
         assert {x['service_scope'] for x in shapes} == {
-            'one_matrix', 'expert_stage', 'masked_stage_unmasked_axes'}
+            'one_matrix',
+            'expert_stage',
+            'masked_stage_unmasked_axes',
+        }
         assert any(x['section'] == 'gate_up_wgrad' and x['output'] == 'fp32' for x in shapes)
         assert any(x['section'] == 'down_dgrad' and x['n'] == '128' for x in shapes)
     other = tmp_path / 'rerun'
-    run(tmp_path, other, '--schedule', out / report['schedule_file'], '--ports', ports,
-        '--levels', 'L4', study=study, graph=out / 'graph.resolved.json.gz')
+    run(
+        tmp_path,
+        other,
+        '--schedule',
+        out / report['schedule_file'],
+        '--ports',
+        ports,
+        '--levels',
+        'L4',
+        study=study,
+        graph=out / 'graph.resolved.json.gz',
+    )
     assert read(other / 'summary.json')['cases'][0] == report['cases'][-1]
 
 
@@ -191,3 +203,24 @@ def test_programmatic_dag_export_preserves_input_and_replay_floor(tmp_path):
     assert float(floor['hbm_bytes']) == float(floor['injection_bytes']) == 0
     with pytest.raises(ValueError, match='distinct'):
         write_dag_report(tmp_path, [(compiler, summary, events)] * 2)
+
+
+def test_training_graph_generator_releases_previous_compiler_before_next_level(tmp_path):
+    import gc
+    import weakref
+
+    g = Graph.model_validate(read_data(GRAPH))
+    study = load_fidelity_study(STUDY)
+
+    def sequential():
+        for level in (1, 2, 4):
+            c = Compiler(study, g, level, Mechanisms.detailed())
+            old = weakref.ref(c)
+            s, events = c.run()
+            yield c, s, events
+            del c, s, events
+            gc.collect()
+            assert old() is None
+
+    result = write_dag_report(tmp_path, sequential())
+    assert [x['level'] for x in result['cases']] == ['L1', 'L2', 'L4']

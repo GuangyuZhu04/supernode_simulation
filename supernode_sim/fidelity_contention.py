@@ -6,7 +6,8 @@ from collections import defaultdict
 from heapq import heappop, heappush
 from math import fsum, inf, isfinite, ulp
 
-from .engine import max_min_rates
+from .engine import _max_min_rates, _prepare_service, max_min_rates
+from .fidelity_host import HostTimeline
 from .mgraph import last_arrival
 
 
@@ -20,6 +21,50 @@ def _number(value, name, *, positive=False):
     if not isfinite(value) or value < 0 or (positive and not value):
         raise ValueError(f'Invalid {name}: {value!r}')
     return value
+
+
+def _rates(work, caps, weights):
+    """Apply weights only to flows sharing a congested physical port.
+
+    First reserve the ordinary allocation of compute, DMA and flows not in
+    a weighted port conflict. Refill the residual resources using the
+    original solo ceilings. This prevents a network label from buying a
+    larger HBM share from a GEMM, even when memory and fabric are both full.
+    """
+    baseline = max_min_rates(work, caps)
+    if not weights or len(work) == 1:
+        return baseline
+    users = defaultdict(list)
+    for key, amounts in work.items():
+        for port, size in amounts.items():
+            if size and isinstance(port, str) and port.startswith('port:physical.'):
+                users[port].append(key)
+    active = set()
+    for port, ids in users.items():
+        if len(ids) > 1 and len({weights.get(i, 1.0) for i in ids}) > 1:
+            load = fsum(work[i][port] * baseline[i] for i in ids)
+            if load >= caps[port] * (1 - 1e-10):
+                active.update(ids)
+    if not active:
+        return baseline
+    largest = max(weights.get(key, 1.0) for key in active)
+    prepared, reserved = {}, defaultdict(float)
+    for key, amounts in work.items():
+        if key not in active:
+            for k, value in amounts.items():
+                reserved[k] += value * baseline[key]
+            continue
+        solo, demands = _prepare_service(amounts, caps)
+        scale = weights.get(key, 1.0) / largest
+        if scale <= 0 or not isfinite(scale * solo) or scale * solo <= 0:
+            raise ArithmeticError('Unrepresentable weighted replay rate')
+        prepared[key] = scale * solo, tuple((k, value * scale) for k, value in demands)
+    residual = {k: caps[k] - reserved.get(k, 0.0) for _, demands in prepared.values() for k, _ in demands}
+    if min(residual.values()) <= 0:
+        # Keep the valid baseline when tiny residual capacities round to zero.
+        return baseline
+    baseline.update(_max_min_rates(prepared, residual))
+    return baseline
 
 
 def _solo_time(legs, indices, caps):
@@ -43,7 +88,7 @@ def _solo_time(legs, indices, caps):
     left = {i: 1.0 for i in indices}
     elapsed = 0.0
     while left:
-        rates = max_min_rates(work, local)
+        rates = _rates(work, local, {i: legs[i]['weight'] for i in left if legs[i].get('weight', 1) != 1})
         if any(not isfinite(v) or v <= 0 for v in rates.values()):
             raise ArithmeticError('Invalid isolated collective rates')
         dt, k = min((left[i] / v, i) for i, v in rates.items())
@@ -76,6 +121,10 @@ def replay(events: list[dict], capacities: dict[str, float], *, on_interval=None
     A synchronous cohort holds every arrived stream until the last member
     arrives. Only then does protocol startup begin. A startup that rounds
     to the current clock releases its work immediately.
+
+    Physical sends can share a phase_group. All members retain their
+    streams to the common end of the round, including receive-only members.
+    A positive leg weight changes fair sharing, not the isolated service.
     """
     caps = {name: _number(v, 'capacity', positive=True) for name, v in capacities.items()}
     jobs, successors, indegree = {}, defaultdict(list), {}
@@ -83,6 +132,8 @@ def replay(events: list[dict], capacities: dict[str, float], *, on_interval=None
     # Object keys cannot alias any resource in the supplied capacity map.
     demands, private = {}, {}
     stages, current = {}, {}
+    groups_by_phase, phase_arrivals = defaultdict(list), defaultdict(dict)
+    active_weights = {}
     listeners, cohorts = defaultdict(list), defaultdict(list)
     controllers = {}
     for event in events:
@@ -99,13 +150,16 @@ def replay(events: list[dict], capacities: dict[str, float], *, on_interval=None
                 raise ValueError('Invalid controller count')
             rank = event.get('rank', 0)
             if rank not in controllers:
-                controllers[rank] = [(0., i, None) for i in range(engines)]
+                controllers[rank] = [(0.0, i, None) for i in range(engines)]
             if len(controllers[rank]) != engines:
                 raise ValueError('Inconsistent rank-local controller counts')
-        if not event['legs'] and not startup:
+        empty = event.get('empty_expert_group') and event.get('kind') == 'compute'
+        if not event['legs'] and not startup and 'phase_group' not in event and not empty:
             raise ValueError('An empty event needs a positive startup_s')
         legs = []
         for index, leg in enumerate(event['legs']):
+            if 'weight' in leg:
+                _number(leg['weight'], 'leg weight', positive=True)
             floor = _number(leg['duration_s'], 'duration_s', positive=True)
             work = {k: _number(v, 'work') for k, v in leg['work'].items()}
             if work.keys() - caps.keys():
@@ -125,7 +179,7 @@ def replay(events: list[dict], capacities: dict[str, float], *, on_interval=None
                 if type(stage) is not int or not 0 <= stage < len(groups):
                     raise ValueError('Invalid transmission stage')
                 groups[stage].append(index)
-            if not all(groups):
+            if not all(groups) and 'phase_group' not in event:
                 raise ValueError('Empty transmission stage')
             stages[eid] = groups, delays
             current[eid] = 0
@@ -137,11 +191,18 @@ def replay(events: list[dict], capacities: dict[str, float], *, on_interval=None
         if not isfinite(startup + solo):
             raise ValueError('Non-finite collective service')
         jobs[eid] = dict(event, deps=deps, legs=legs, solo_s=startup + solo)
+        if 'phase_group' in event:
+            group = event['phase_group']
+            if not isinstance(group, str) or not group.strip() or eid not in stages:
+                raise ValueError('Expected a named phase group with explicit stages')
+            groups_by_phase[group].append(eid)
+            jobs[eid]['phase_wait_s'] = 0.0
         indegree[eid] = len(set(deps))
         for dep in set(deps):
             successors[dep].append(eid)
         for source, edge, delay in event.get('signals', ()):
-            if type(source) is not int or edge not in ('start', 'end') or source == eid:
+            milestone = isinstance(edge, str) and edge.startswith('part:') and edge[5:].isdecimal()
+            if type(source) is not int or (edge not in ('start', 'end') and not milestone) or source == eid:
                 raise ValueError(f'Invalid signal for event {eid}')
             listeners[source, edge].append((eid, _number(delay, 'signal delay')))
             indegree[eid] += 1
@@ -149,10 +210,26 @@ def replay(events: list[dict], capacities: dict[str, float], *, on_interval=None
             cohorts[event['cohort']].append(eid)
     if successors.keys() - jobs.keys() or any(src not in jobs for src, _ in listeners):
         raise ValueError('Missing dependency')
+    for src, edge in listeners:
+        if edge.startswith('part:'):
+            stage = int(edge[5:])
+            if (
+                jobs[src].get('kind') != 'compute'
+                or stage not in jobs[src].get('part_records', {})
+                or (stage >= len(jobs[src]['legs']) or jobs[src]['legs'][stage].get('stage', 0) != stage)
+            ):
+                raise ValueError(f'Unknown compute milestone for event {src}')
     pending = {key: len(ids) for key, ids in cohorts.items()}
     for ids in cohorts.values():
         if len({jobs[i]['stream'] for i in ids}) != len(ids):
             raise ValueError('Repeated participant stream in rendezvous')
+    for ids in groups_by_phase.values():
+        if len(ids) < 2 or len({jobs[i]['stream'] for i in ids}) != len(ids):
+            raise ValueError('A physical phase needs distinct participants')
+        if len({len(stages[i][0]) for i in ids}) != 1:
+            raise ValueError('Inconsistent physical phase count')
+        if any(not any(group) for group in zip(*(stages[i][0] for i in ids))):
+            raise ValueError('Empty physical phase')
 
     now = 0.0
     queues = defaultdict(list)
@@ -160,15 +237,36 @@ def replay(events: list[dict], capacities: dict[str, float], *, on_interval=None
     held = set()
     starting = []
     delivery = []
+    host_pending = []
+    host = None
+    last_finish = {}
     remaining, outstanding = {}, {}
 
-    def ready(eid):
+    def enqueue(eid):
         job = jobs[eid]
         job['ready_s'] = now
         stream = job['stream']
         heappush(queues[stream], eid)
         if stream not in held:
             available.add(stream)
+
+    def release_submission(eid):
+        when = jobs[eid]['host_ready_s']
+        if when > now:
+            heappush(host_pending, (when, eid))
+        else:
+            enqueue(eid)
+
+    def ready(eid):
+        job = jobs[eid]
+        if 'host_order' not in job:
+            enqueue(eid)
+            return
+        # Host submission and tensor readiness are independent predecessors.
+        # Whichever arrives last releases the device stream candidate.
+        job['device_ready_s'] = now
+        if 'host_ready_s' in job:
+            release_submission(eid)
 
     def satisfy(eid):
         indegree[eid] -= 1
@@ -190,6 +288,9 @@ def replay(events: list[dict], capacities: dict[str, float], *, on_interval=None
         job['end_s'] = now
         stream = job['stream']
         held.remove(stream)
+        if host:
+            last_finish[stream] = now
+            host.notify(eid, 'end', release_submission)
         if queues[stream]:
             available.add(stream)
         for dep in successors.get(eid, ()):
@@ -197,11 +298,42 @@ def replay(events: list[dict], capacities: dict[str, float], *, on_interval=None
         if listeners:
             emit(eid, 'end')
 
+    def advance(eid):
+        if eid in stages and current[eid] < len(stages[eid][1]):
+            when = now + stages[eid][1][current[eid]]
+            if not isfinite(when):
+                raise ArithmeticError('Stage delay exceeds clock range')
+            current[eid] += 1
+            heappush(starting, (when, eid))
+        else:
+            finish(eid)
+
+    def complete_phase(eid):
+        if 'part_records' in jobs[eid]:
+            stage = current.get(eid, 0)
+            if stage in jobs[eid]['part_records']:
+                emit(eid, f'part:{stage}')
+        group = jobs[eid].get('phase_group')
+        if group is None:
+            advance(eid)
+            return
+        ids = groups_by_phase[group]
+        arrivals = phase_arrivals[group]
+        arrivals[eid] = now
+        if len(arrivals) != len(ids):
+            return
+        # Transfer legs are no longer active during the wait. The next
+        # stage sees only data available at the last sender's completion.
+        for member in ids:
+            jobs[member]['phase_wait_s'] += now - arrivals[member]
+            advance(member)
+        arrivals.clear()
+
     def activate(eid):
         legs = jobs[eid]['legs']
         indices = stages[eid][0][current[eid]] if eid in stages else range(len(legs))
         if not indices:
-            finish(eid)
+            complete_phase(eid)
             return
         outstanding[eid] = len(indices)
         for index in indices:
@@ -215,6 +347,8 @@ def replay(events: list[dict], capacities: dict[str, float], *, on_interval=None
             demands[key] = {**legs[index]['work'], private[key]: legs[index]['duration_s']}
             remaining[key] = 1.0
             caps[private[key]] = 1.0
+            if legs[index].get('weight', 1) != 1:
+                active_weights[key] = legs[index]['weight']
 
     def launch(eid):
         job = jobs[eid]
@@ -226,8 +360,13 @@ def replay(events: list[dict], capacities: dict[str, float], *, on_interval=None
             free, lane, previous = heappop(pool)
             start = max(free, now)
             release = start + job['control_s']
-            job.update(control_start_s=start, control_end_s=release, control_queue_s=start - now,
-                       controller=lane, controller_after=previous)
+            job.update(
+                control_start_s=start,
+                control_end_s=release,
+                control_queue_s=start - now,
+                controller=lane,
+                controller_after=previous,
+            )
             heappush(pool, (release, lane, eid))
         job['active_s'] = release + job['startup_s']
         if not isfinite(job['active_s']):
@@ -237,9 +376,19 @@ def replay(events: list[dict], capacities: dict[str, float], *, on_interval=None
         else:
             activate(eid)
 
+    admitted = 0
+
     def arrive(eid):
+        nonlocal admitted
         job = jobs[eid]
+        job['admission_index'] = admitted
+        admitted += 1
         job['start_s'] = now
+        if host:
+            if 'host_order' in job:
+                available_at = max(job['device_ready_s'], last_finish.get(job['stream'], 0.0))
+                job['host_exposed_s'] = max(0.0, job['host_ready_s'] - available_at)
+            host.notify(eid, 'start', release_submission)
         if listeners:
             emit(eid, 'start')
         if 'cohort' not in job:
@@ -254,15 +403,30 @@ def replay(events: list[dict], capacities: dict[str, float], *, on_interval=None
         for i in ids:
             cls = jobs[last]['rank']
             witness = jobs[i].get('witnesses', {}).get(cls, cls)
-            jobs[i].update(rendezvous_wait_s=rho - jobs[i]['start_s'], body_start_s=rho,
-                           last_arrival_id=last, last_arrival_rank=witness, last_arrival_class=cls)
+            jobs[i].update(
+                rendezvous_wait_s=rho - jobs[i]['start_s'],
+                body_start_s=rho,
+                last_arrival_id=last,
+                last_arrival_rank=witness,
+                last_arrival_class=cls,
+            )
             launch(i)
 
+    if any('host_order' in j or 'prepare_s' in j for j in jobs.values()):
+        for j in jobs.values():
+            # The caller may reuse event dictionaries from another replay.
+            for field in ('start_s', 'end_s', 'device_ready_s', 'host_ready_s'):
+                j.pop(field, None)
+        host = HostTimeline(jobs)
+        for rank in host.sequences:
+            host.advance(rank, release_submission)
     for eid, degree in indegree.items():
         if not degree:
             ready(eid)
-    while available or starting or remaining or delivery:
+    while available or starting or remaining or delivery or host_pending:
         # Process all simultaneous completions before deciding stream order.
+        while host_pending and host_pending[0][0] <= now:
+            enqueue(heappop(host_pending)[1])
         while delivery and delivery[0][0] <= now:
             satisfy(heappop(delivery)[1])
         while starting and starting[0][0] <= now:
@@ -274,17 +438,19 @@ def replay(events: list[dict], capacities: dict[str, float], *, on_interval=None
             eid = heappop(queues[stream])
             held.add(stream)
             arrive(eid)
-        if available:
+        if available or (starting and starting[0][0] <= now):
             continue
-        if not remaining and not starting and not delivery:
+        if not remaining and not starting and not delivery and not host_pending:
             break
-        rates = max_min_rates(demands, caps) if remaining else {}
+        rates = _rates(demands, caps, active_weights) if remaining else {}
         if any(rate <= 0 or not isfinite(rate) for rate in rates.values()):
             raise ArithmeticError('Replay progress rates must be positive and finite')
         times = {k: remaining[k] / v for k, v in rates.items()}
         next_start = starting[0][0] if starting else inf
         if delivery:
             next_start = min(next_start, delivery[0][0])
+        if host_pending:
+            next_start = min(next_start, host_pending[0][0])
         dt = min(next_start - now, min(times.values(), default=inf))
         end = min(now + dt, next_start)
         if not isfinite(end) or end <= now:
@@ -300,18 +466,14 @@ def replay(events: list[dict], capacities: dict[str, float], *, on_interval=None
             if times[key] - dt > ulp(now) and remaining[key] > 0:
                 continue
             del remaining[key], caps[private.pop(key)], demands[key]
+            active_weights.pop(key, None)
             eid, index = key
             jobs[eid]['legs'][index]['end_s'] = now
             outstanding[eid] -= 1
             if not outstanding[eid]:
-                if eid in stages and current[eid] < len(stages[eid][1]):
-                    when = now + stages[eid][1][current[eid]]
-                    if not isfinite(when):
-                        raise ArithmeticError('Stage delay exceeds clock range')
-                    current[eid] += 1
-                    heappush(starting, (when, eid))
-                else:
-                    finish(eid)
+                complete_phase(eid)
+    if host and host.blocked:
+        raise ValueError('Blocked host fence or device queue credit cycle')
     if any(indegree.values()) or held:
         raise ValueError('Dependency cycle or blocked rendezvous')
     return list(jobs.values())
