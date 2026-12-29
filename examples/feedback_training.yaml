@@ -1,0 +1,8 @@
+# Use with examples/training_overlap_qos.yaml. Keep 8 samples/step.
+# Twelve grid points. Keep the source configuration and a contrasting layout, deduplicating overlaps.
+top_k: 2
+objective: step_time_s
+fsdp_sizes: [1, 2, 4]
+prefetch_layers: [0, 2]
+overlap_gradient_sync: [false, true]
+max_candidates: 12

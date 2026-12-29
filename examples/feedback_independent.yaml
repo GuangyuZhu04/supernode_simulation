@@ -1,0 +1,9 @@
+# Use with examples/independent_parallel_groups.yaml. Fixed global workload.
+layout_search: independent
+ttft_s: 1.0
+tpot_s: 1.0
+prefill_lengths: [8]
+decode_batch_sizes: [2]
+output_length: 3
+# Reuse CP=2 and expert TP=1. Override with --layout-search configured for the baseline.
+max_candidates: 64

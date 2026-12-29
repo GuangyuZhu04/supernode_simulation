@@ -10,6 +10,7 @@
 | --- | --- |
 | [训练与扩卡分析](docs/training/training-experiments.md) | 扩卡或调整并行策略后，训练一步需要多久？多少通信能与计算重叠？ |
 | [推理与请求服务](docs/guides/usage.md#推理与请求服务) | 输入长度、批量和请求排队如何影响首个 token 的时延、生成速度和吞吐量？ |
+| [反向寻优](docs/guides/skill.md#选择反向寻优方式) | 给定时延或显存目标，哪些并行布局、预取窗口和张量分片更合适？如何用事件仿真复核推荐？ |
 | [容量与组网设计](docs/guides/modeling.md) | 显存够用吗？哪种超节点规模和卡间布局能满足性能目标？ |
 | [瓶颈定位与校准](docs/guides/calibration.md) | 耗时主要来自计算、访存还是链路争用？如何用实测数据校准预测？ |
 | [训练故障与恢复](docs/training/training-fault-recovery.md) | 掉卡或链路降速会损失多少训练进度？检查点周期和恢复策略如何影响总工期？ |

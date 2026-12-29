@@ -1,6 +1,6 @@
 ---
 name: supernode-modeling
-description: Model supernode training and inference with supernode_sim and its editable dashboard. Use for standalone MegaMoE forward/backward, AICPU dispatch, AIV transfers, PanGu 200B-VL CP4, MGraph global scheduling and what-if replay, cross-rank critical paths, training trace calibration, HCCL concurrency, shared link and HBM contention, SU/SO topology, packet-level communication, PFC/ECN, Flit/Credit, chip microarchitecture, GEMM tiling, cache and bank conflicts, operator traces, resource sizing, TTFT/TPOT (TPOP), latency-driven TP/SP/EP and minimum-SU searches. Covers Ascend 950, CANN NPUSim/cannsim reports, AIC/AIV pipelines, L0–L4 training projections for 10T/20T MoE on 100k–200k cards, Kimi K3, weak scaling, HSDP, pretraining fault recovery and Effective MFU, SFT, DPO, PPO/GRPO, megakernel, prefill/decode disaggregation, DSpark, CSA/HCA/KDA, quantization, checkpoint/offload and Adam/Muon. Also check local files for reuse of the supernode-modeling skill.
+description: Model supernode training and inference with supernode_sim and its editable dashboard. Use for standalone MegaMoE forward/backward, AICPU dispatch, AIV transfers, PanGu 200B-VL CP4, MGraph global scheduling and what-if replay, cross-rank critical paths, training trace calibration, HCCL concurrency, shared link and HBM contention, SU/SO topology, packet-level communication, PFC/ECN, Flit/Credit, chip microarchitecture, GEMM tiling, cache and bank conflicts, operator traces, resource sizing, TTFT/TPOT (TPOP), two-stage feedback search, SMART-Sharding, EP/FSDP planning and minimum-SU searches. Covers Ascend 950, CANN NPUSim/cannsim reports, AIC/AIV pipelines, L0–L4 training projections for 10T/20T MoE on 100k–200k cards, Kimi K3, weak scaling, HSDP, pretraining fault recovery and Effective MFU, SFT, DPO, PPO/GRPO, megakernel, prefill/decode disaggregation, DSpark, CSA/HCA/KDA, quantization, checkpoint/offload and Adam/Muon. Also check local files for reuse of the supernode-modeling skill.
 ---
 
 # 超节点资源与通信建模
@@ -20,6 +20,8 @@ description: Model supernode training and inference with supernode_sim and its e
 引擎由仓库或已安装的 `supernode_sim` 包提供。按用户指定路径、`SUPERNODE_SIM_ROOT`、当前目录及其父目录的顺序查找仓库。根目录含 `supernode_sim/` 和 `pyproject.toml`。仓库自带的 skill 位于 `skills/supernode-modeling/`。
 
 下文从仓库根目录运行，`python` 指项目的 Python 3.11+ 解释器。Windows 有项目虚拟环境时，可将 `python` 换成 `.\.venv\Scripts\python.exe`。用 `python -m supernode_sim --help` 确认入口。仅安装了包时可直接传入自己的场景，随仓示例需要仓库路径。缺少模块或文件时报告具体依赖或路径。
+
+调用反向寻优前，按本次入口检查 `--help` 是否支持所需选项，例如 `feedback --top-k`、`smart-sharding --joint-search`、`training-fidelity --search`。若缺失，先切到与本 Skill 同一版本的仓库和解释器再检查。独立安装时同步更新引擎和 Skill，保留自定义配置。不能静默省略用户指定的复核或审计步骤。
 
 ### 调用时自动准备前端
 
@@ -70,7 +72,13 @@ python skills/supernode-modeling/scripts/skill_watermark.py stamp outputs/demo-i
 | 固定一批请求，首 token 和后续 token 各要等多久？ | `simulate` 加推理场景，填写每条请求的输入和输出长度 | 看模型执行的 TTFT（首 token 时延）和 TPOT（首 token 后的平均间隔，别名 TPOP），按需检查 KV、offload 和 Engram。[固定 batch 推理](references/inference.md) · [计时边界](references/runtime-calibration.md#指标定义) |
 | 请求先后到达，排队后有多少能满足 SLO？ | `serve` 加模型场景和 `--serving` 请求调度文件，`serving-schema` 查其字段 | 客户端 TTFT 从到达算起。查看排队时间、达标吞吐（goodput）和样本分位数。当前使用隔离实例、先到先服务（FCFS）、固定成批。[服务仿真](references/serving.md) · [ServingCast 支持范围](references/msmodeling-servingcast.md) |
 | 对比一组精度或布局，或找可行的最小 SU | `sweep` 加 `--axes` 扫描组合，`size-su` 按单域或多域搜索 | 报告已检查的候选、调度策略和失败原因。显式图改变卡数、SU 大小或域成员时，逐候选重建并校验。[扫描示例](references/configuration.md#cli) · [最小 SU 与路径](references/topology.md) |
-| 已知 TTFT/TPOT 目标，如何选 TP/SP/EP、输入长度与 Decode batch？ | `feedback` 固定模型、硬件和拓扑，在每个候选上联合执行 Prefill 和 Decode | 在满足时延与资源约束的已检查候选中选 Decode 吞吐最高者。SP 共用 TP rank，推荐值取自同一候选的长度和 batch。[反向搜索与复跑](references/feedback.md) |
+| 反向寻优，或已知 TTFT/TPOT 目标求吞吐最高的推理配置 | 默认用 `feedback`。结构化 MoE 要自由组合注意力和专家分片时，加 `--layout-search independent` | 在同一候选上检查 Prefill、Decode、显存和所有 SLO，报告完整布局、长度与 batch。[推理反向搜索与复跑](references/feedback.md) |
+| 固定训练负载，找步时最短或 MFU 最高的并行和调度方案 | 原生训练场景用 `feedback --top-k K`，十万卡等分级清单用 `training-fidelity --search` 逐模型和卡数复核 | 核对全局 batch、HBM、通信暴露和基线。带故障日历时可按有效 MFU 排序。[训练反向寻优](references/training-feedback.md) |
+| 给定训练算子图和显存预算，逐张量选择分片 | 用 `smart-sharding` 从末块反推。加 `--top-k K` 做事件复核，加 `--joint-search` 让两类梯度、重算及更新参与初筛 | 分开报告解析单层时间、整图复核时间、常驻量和动态峰值。对比多个硬件设计点用 `--designs`。[逐张量搜索与边界](references/smart-sharding.md) |
+
+**反向寻优默认走 `feedback`**。先按场景确认推理时延目标或训练全局 batch，固定模型和硬件。推理默认完整遍历。用户要快速筛选、候选较多或做训练寻优时，用两阶段搜索，未指定 K 可先取 4，说明取值。保留原布局和多样化候选，核对估计与复核排名。只推荐通过完整仿真和目标检查的同一配置。新模型、排名变化较大或用户要求证明有限网格最优时，在能承受全量成本的小网格用 `--audit` 检查漏选，注明覆盖率和差距。仅估算的候选不能算作不可行。
+
+用户明确要求逐张量分片时改用 `smart-sharding`。原生训练、分级训练和逐张量清单各走自己的复跑入口。多个硬件方案要在每组上重新寻优，保持比较的工作量和计时口径一致。
 
 ### 训练扩展与故障恢复
 

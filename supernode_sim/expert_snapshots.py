@@ -10,20 +10,23 @@ from .rank_layout import RankLayout
 from .replica_transfers import ReplicaTransfers
 
 
-def _routed_layers(config, graph):
+def validate_expert_replay(config, groups, domains, training_steps):
+    """Placement and schedule prerequisites, also checkable before building a DAG."""
     execution = config.execution
-    groups = graph.metadata.get('parallel_groups', {})
-    if execution.pp != 1 or config.workload.gradient_accumulation != 1 or graph.metadata.get('training_steps') != 1:
+    if execution.pp != 1 or config.workload.gradient_accumulation != 1 or training_steps != 1:
         raise ValueError('expert_replay requires a single pretraining step with PP=1 and gradient_accumulation=1')
     if execution.ep < 2 or groups.get('expert_tp') != 1:
         raise ValueError('expert_replay requires independent grouped MoE with EP>1 and expert_tp=1')
-    domains = graph.metadata.get('fsdp_domains', {})
     if execution.fsdp != 1 or any(domains.get(family, {}).get('degree', 1) > 1 for family in ('dense', 'expert')):
         raise ValueError('expert_replay requires unsharded resident state for the expert computation')
     if (execution.prefetch or execution.prefetch_layers or execution.features.activation_checkpointing
             or execution.features.optimizer_offload):
         raise ValueError('expert_replay cannot combine with prefetch, activation checkpointing or optimizer offload')
 
+
+def _routed_layers(config, graph):
+    validate_expert_replay(config, graph.metadata.get('parallel_groups', {}),
+                           graph.metadata.get('fsdp_domains', {}), graph.metadata.get('training_steps'))
     layers = defaultdict(dict)
     for event in graph.events:
         meta = event.metadata

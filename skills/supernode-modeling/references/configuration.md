@@ -70,7 +70,12 @@ python -m supernode_sim simulate examples/demo_inference.yaml --output outputs/d
 python -m supernode_sim sweep examples/demo_training.yaml --axes examples/sweep_precision.yaml --mode simulate --output outputs/precision-sweep
 python -m supernode_sim size-su examples/demo_training.yaml --mode both --output outputs/su-search
 python -m supernode_sim feedback examples/demo_inference.yaml --search examples/feedback_inference.yaml --output outputs/demo-feedback
+python -m supernode_sim feedback examples/training_overlap_qos.yaml --search examples/feedback_training.yaml -o outputs/training-search
+python -m supernode_sim smart-sharding examples/smart_sharding.yaml --top-k 4 --joint-search -o outputs/tensor-search
+python -m supernode_sim training-fidelity examples/training_fidelity.yaml --search examples/feedback_fidelity.yaml --levels L2 --mgraph -o outputs/fleet-search
 ```
+
+反向寻优默认走 `feedback`。推理保留全量搜索，`--top-k` 可启用两阶段筛选。原生训练需要给出 K。用 [训练反向搜索](training-feedback.md) 区分原生与分级清单，用 [逐张量搜索](smart-sharding.md) 选择分片、窗口和多个设计点。原生与分级命令可加 `--audit` 验证未入选项。
 
 `sweep` 的 axes 文件是“点分字段路径 → 非空候选列表”的映射，例如：
 

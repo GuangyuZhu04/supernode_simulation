@@ -1,0 +1,10 @@
+# Use with examples/training_cp_ep_fsdp.yaml. Preserve the configured physical FSDP groups.
+top_k: 2
+layout_search: independent
+tp_sizes: [1, 2]
+cp_sizes: [1, 2]
+ep_sizes: [2, 4, 8]
+expert_tp_sizes: [1, 2]
+prefetch_layers: [0, 1]
+overlap_gradient_sync: [false, true]
+max_candidates: 96

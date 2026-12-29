@@ -1,0 +1,15 @@
+# Apply to examples/smart_sharding.yaml with --top-k 4.
+# Synthetic rates. The last design has a different workload and is ranked separately.
+points:
+  base: {}
+  constrained_network:
+    mesh:
+      Y: {bandwidth_Bps: 12000000000}
+    verification:
+      axis_fabric: {X: nic, Y: nic}
+      shared_bandwidth_Bps: {nic: 25000000000}
+  faster_compute:
+    flops_s: 600000000000000
+    hbm_Bps: 4000000000000
+  longer_context:
+    dimensions: {T: 1024}

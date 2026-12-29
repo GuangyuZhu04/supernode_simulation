@@ -1,0 +1,20 @@
+# Synthetic two-projection residual block. All rates are effective per device.
+mesh:
+  X: {size: 2, bandwidth_Bps: 200000000000, latency_s: 0.000001}
+  Y: {size: 2, bandwidth_Bps: 50000000000, latency_s: 0.000003}
+flops_s: 300000000000000
+hbm_Bps: 3000000000000
+capacity_bytes: 4000000000
+fixed_bytes: 2000000000
+layers: 12
+activation_bytes: 2
+weight_bytes: 2
+state_bytes_per_weight: 14  # gradient, FP32 master copy and two Adam moments
+dimensions: {B: 4, T: 512, D: 2048, F: 8192}
+input: {name: x, dims: [B, T, D]}
+blocks:
+  - {name: up, inputs: [x], weight: [D, F], dims: [B, T, F]}
+  - {name: down, inputs: [up], weight: [F, D], dims: [B, T, D]}
+  - {name: out, op: add, inputs: [x, down], dims: [B, T, D]}
+prefetch: true
+tie_io: true
