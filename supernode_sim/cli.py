@@ -9,7 +9,7 @@ from pathlib import Path
 
 from .analysis import run
 from .config import Config, import_hf_config, load_config, read_data
-from .feedback import FeedbackSpec, feedback
+from .feedback import feedback
 from .features import build_feature_plan, feature_catalog
 from .report import write_report
 from .search import size_su, sweep
@@ -51,7 +51,17 @@ def parser() -> argparse.ArgumentParser:
         if name == 'size-su':
             p.add_argument('--mode', choices=['single', 'multi', 'both'], default='both')
         if name == 'feedback':
+            p.add_argument('--top-k', type=int, help='启用两阶段搜索，复核解析前 K 项并保留基线与多样化候选')
+            p.add_argument('--screening', choices=['roofline', 'graph'], help='配合 --top-k 使用的初筛代价模型')
+            p.add_argument('--audit', action='store_true', default=None, help='配合 --top-k 复核完整网格，量化初筛损失')
+            p.add_argument('--objective', choices=['step_time_s', 'mfu', 'effective_mfu'], help='训练复核的排序指标')
             p.add_argument('--search', type=Path, help='JSON/YAML feedback 搜索参数；显式命令行参数覆盖文件值')
+            p.add_argument('--layout-search', choices=['configured', 'independent'],
+                           help='默认沿用现有分组约束，independent 独立组合注意力和专家分片')
+            p.add_argument('--tp-sizes', type=int, nargs='+', help='注意力 TP 候选')
+            p.add_argument('--ep-sizes', type=int, nargs='+', help='专家并行度候选')
+            p.add_argument('--cp-sizes', type=int, nargs='+', help='独立分片模式下的 CP 候选')
+            p.add_argument('--expert-tp-sizes', type=int, nargs='+', help='独立分片模式下的专家 TP 候选')
             p.add_argument('--ttft-s', type=float, help='目标首 token 时延 / s；默认使用 config.targets.ttft_s')
             p.add_argument('--tpot-s', '--tpop-s', dest='tpot_s', type=float, action=_ConsistentTPOT,
                            help='目标每输出 token 时延 / s；TPOP 作为 TPOT 的兼容别名')
@@ -60,8 +70,16 @@ def parser() -> argparse.ArgumentParser:
             p.add_argument('--output-length', type=int, help='输出 token 数（含首 token），至少为 2')
             p.add_argument('--max-candidates', type=int, help='允许评估的最大候选数')
             p.add_argument('--engine', choices=['auto', 'simulate', 'streaming'], help='候选仿真引擎')
+    p = sub.add_parser('smart-sharding', help='给定训练前向块图和单卡显存，反向搜索逐张量分片')
+    p.add_argument('manifest', type=Path, help='含 mesh、张量维度和有序算子块的 YAML/JSON')
+    p.add_argument('--top-k', type=int, help='保留解析前 K 项，启用事件复核')
+    p.add_argument('--joint-search', action='store_true', help='在训练复核前，将两类梯度、重算和优化器也计入初筛')
+    p.add_argument('--designs', type=Path, help='在多个模型和硬件设计点复用代价公式并重新寻优')
+    p.add_argument('-o', '--output', type=Path, default=Path('outputs') / 'smart-sharding')
     p = sub.add_parser('training-fidelity', help='分级仿真 MoE 训练，支持代表卡与跨卡逐层调度')
     p.add_argument('manifest', type=Path)
+    p.add_argument('--search', type=Path, help='按模型和卡数独立初筛、复核 EP/FSDP/SU 和调度策略')
+    p.add_argument('--audit', action='store_true', help='配合 --search 全量核对入选方案')
     p.add_argument('--ascend-profile', type=Path, help='启用 Ascend 芯片参数与可选 NPUSim CA 校准')
     p.add_argument('--operator-profile', type=Path, help='按形状、精度和实现选择分块，使用融合注意力和专家模型')
     p.add_argument('--l4-replay', type=Path, help='额外模拟一个多卡通信窗口，按 rank 与逐跳队列调度，需包含 L4')
@@ -122,8 +140,59 @@ def _main(argv: list[str] | None = None) -> int:
             else:
                 print(data)
             return 0
+        if args.command == 'smart-sharding':
+            from .smart_sharding import smart_sharding, write_sharding_report
+            manifest = read_data(args.manifest)
+            if args.top_k is not None:
+                if manifest.get('verification') is None:
+                    manifest['verification'] = {}
+                if not isinstance(manifest['verification'], dict):
+                    raise ValueError('verification must be a mapping')
+                manifest['verification']['top_k'] = args.top_k
+            if args.joint_search:
+                if not isinstance(manifest.get('verification'), dict):
+                    raise ValueError('--joint-search requires --top-k or verification in the manifest')
+                manifest['verification']['joint_search'] = True
+            if args.designs:
+                from .sharding_study import sharding_study, write_sharding_study
+                study = sharding_study(manifest, read_data(args.designs))
+                path = write_sharding_study(study, args.output)
+                print(json.dumps(dict(status=study['status'], output=str(path), winners=study['winners'],
+                                      formulas_compiled=study['formulas_compiled'],
+                                      formulas_reused=study['formulas_reused']), ensure_ascii=False))
+                return 2 if study['status'] == 'error' else 0 if study['winners'] else 3
+            result = smart_sharding(manifest)
+            path = write_sharding_report(result, args.output)
+            best = result['best']
+            summary = dict(status=result['status'], output=str(path), stats=result['stats'],
+                           objective=result['objective'], analytical_scope=result['analytical_scope'],
+                           best={k: best[k] for k in ('time_s', 'resident_bytes')} if best else None)
+            if result.get('verified'):
+                summary['best'].update(id=result['best_id'], verified_time_s=result['verified']['duration_s'],
+                                       peak_hbm_bytes=result['verified']['peak_hbm_bytes'])
+            print(json.dumps(summary, ensure_ascii=False, allow_nan=False))
+            return 2 if result['status'] == 'error' else 0 if best else 3
         if args.command == 'training-fidelity':
             from .training_fidelity import list_npusim_targets, run_training_fidelity, write_fidelity_report
+            if args.search:
+                from .fidelity_search import search_fidelity, write_fidelity_search
+                if args.list_npusim_targets or args.l4_replay:
+                    raise ValueError('Use --list-npusim-targets or --l4-replay on a single layout outside --search')
+                if args.levels and len(args.levels) != 1:
+                    raise ValueError('Choose one verification level for --search')
+                axes = read_data(args.search)
+                if args.audit:
+                    axes['audit'] = True
+                study = search_fidelity(args.manifest, axes, (args.levels or ['L1'])[0],
+                                        ascend_profile=args.ascend_profile, operator_profile=args.operator_profile,
+                                        mgraph=args.mgraph)
+                path = write_fidelity_search(study, args.output)
+                print(json.dumps(dict(status=study['status'], search_complete=study['search_complete'],
+                                      output=str(path), level=study['level'], groups=len(study['groups'])),
+                                 ensure_ascii=False))
+                return 2 if study['status'] == 'error' else 0 if study['status'] == 'complete' else 3
+            if args.audit:
+                raise ValueError('training-fidelity --audit requires --search')
             if args.list_npusim_targets:
                 if args.mgraph is not None:
                     raise ValueError('--mgraph cannot be combined with --list-npusim-targets')
@@ -226,13 +295,14 @@ def _main(argv: list[str] | None = None) -> int:
             if not isinstance(search, dict):
                 raise ValueError('feedback --search must contain a JSON/YAML object')
             for key in ('ttft_s', 'tpot_s', 'prefill_lengths', 'decode_batch_sizes',
-                        'output_length', 'max_candidates', 'engine'):
+                        'layout_search', 'tp_sizes', 'ep_sizes', 'cp_sizes', 'expert_tp_sizes',
+                        'output_length', 'max_candidates', 'engine', 'top_k', 'objective', 'screening', 'audit'):
                 value = getattr(args, key)
                 if value is not None:
                     if key == 'tpot_s':
                         search.pop('tpop_s', None)
                     search[key] = value
-            result = feedback(config, FeedbackSpec.model_validate(search), workers=args.workers)
+            result = feedback(config, search, workers=args.workers)
         else:
             result = run(config, args.command, full_detail=args.full_detail)
         output = write_report(result, args.output, full_detail=getattr(args, 'full_detail', False))
@@ -244,14 +314,19 @@ def _main(argv: list[str] | None = None) -> int:
         if args.command == 'feedback':
             best = result.get('best')
             summary.pop('metrics', None)
-            summary.update(counts=result['counts'], search_complete=result['search_complete'],
+            if 'audit' in result:
+                summary['audit'] = result['audit']
+            keys = (('step_time_s', 'mfu', 'effective_mfu', 'peak_hbm_bytes', 'throughput_tokens_s')
+                    if result['mode'] == 'training-feedback' else
+                    ('ttft_s', 'tpot_s', 'tpop_s', 'latency_breakdown', 'decode_throughput_tokens_s', 'decode_window_s'))
+            summary.update(counts=result['counts'], search_complete=result['search_complete'], objective=result['objective'],
                            best=({'id': best['id'], 'parameters': best['parameters'],
-                                  'metrics': {key: best['metrics'].get(key) for key in
-                                              ('ttft_s', 'tpot_s', 'tpop_s', 'latency_breakdown',
-                                               'decode_throughput_tokens_s', 'decode_window_s')}}
+                                  'metrics': {key: best['metrics'].get(key) for key in keys}}
                                  if best else None))
         print(json.dumps(summary, ensure_ascii=False, allow_nan=False))
-        return 2 if result['status'] in ('error', 'missing_input') else (3 if result['status'] in ('infeasible', 'slo_failed', 'no_feasible_candidate') else 0)
+        if result['status'] in ('error', 'missing_input'):
+            return 2
+        return 3 if result['status'] in ('infeasible', 'slo_failed', 'no_feasible_candidate', 'no_verified_candidate') else 0
     except (ValueError, KeyError, OSError) as exc:
         print(json.dumps({'status': 'invalid_input', 'message': str(exc)}, ensure_ascii=False), file=sys.stderr)
         return 2

@@ -71,7 +71,8 @@ flowchart TB
 | 已有时间对齐的训练图，要比较改变某一算子的收益 | [run_mgraph.py](../../skills/supernode-modeling/scripts/run_mgraph.py) | 同任务的基线复现与修改后关键路径。跨硬件需重新估计服务时间 |
 | 固定请求批次，想查首 token 和后续 token 的模型时延 | `simulate`，见[固定批次推理](../../skills/supernode-modeling/references/inference.md) | TTFT、TPOT、KV 容量、预填充和解码。模型时间不含到达排队 |
 | 请求陆续到达，目标是客户端时延和达标吞吐 | `serve` 加独立 `--serving`，见[服务模型](../../skills/supernode-modeling/references/serving.md) | 隔离实例、先到先服务、固定成批下的排队、分位数和 goodput |
-| 对比方案或反求最小规模、并行度 | `sweep`、`size-su`、`feedback` | 在已检查候选中找满足约束的布局。`feedback` 以推理 TTFT/TPOT 约束搜索，和训练窗口反馈含义不同 |
+| 对比方案或反求最小规模、并行度 | `sweep`、`size-su`、`feedback` | 推理按时延约束筛选，训练固定全局 batch 并按步时或 MFU 复核。可用 `--audit` 对照声明网格 |
+| 逐张量分片或大规模训练寻优 | `smart-sharding`、`training-fidelity --search` | 张量图用反向动态规划和代表卡事件复核，分级清单在每个模型和卡数组内用 MGraph 复核。[选择方式](../guides/skill.md#选择反向寻优方式) |
 
 另有三条训练研究路径，适合把单步结论扩展到不同规模或更长时间。
 

@@ -1,0 +1,48 @@
+# Synthetic split-head projection pair with a residual. Each projection may
+# exchange activations or gather a larger weight. Compare under a finite window.
+mesh:
+  X: {size: 4, bandwidth_Bps: 90000000000, latency_s: 0.000001}
+dimensions: {B: 16, T: 512, D: 2048, H: 16, Q: 128}
+input: {name: x, dims: [B, T, D]}
+blocks:
+  - {name: q, inputs: [x], weight: [D, H, Q], dims: [B, T, H, Q]}
+  - {name: project, inputs: [q], weight: [H, Q, D], dims: [B, T, D]}
+  - {name: output, op: add, inputs: [x, project], dims: [B, T, D]}
+allowed_layouts:
+  x: [{X: D}, {X: B}]
+  q.weight: [{X: H}]
+  q: [{X: H}, {X: B}]
+  project.weight: [{X: H}, {X: D}]
+  project: [{X: B}, {X: D}]
+  output: [{X: B}, {X: D}]
+flops_s: 240000000000000
+hbm_Bps: 2400000000000
+capacity_bytes: 4000000000
+fixed_bytes: 1000000000
+layers: 8
+activation_bytes: 2
+weight_bytes: 2
+state_bytes_per_weight: 14
+prefetch: ideal
+verification:
+  top_k: 3
+  mode: training
+  joint_search: true
+  prefetch_distance: 1
+  gradient_bytes: 2
+  peak_flops_s: 400000000000000
+  baselines:
+    tensor_parallel:
+      x: {X: D}
+      q.weight: {X: H}
+      q: {X: H}
+      project.weight: {X: H}
+      project: {X: D}
+      output: {X: D}
+    batch_split:
+      x: {X: B}
+      q.weight: {X: H}
+      q: {X: B}
+      project.weight: {X: H}
+      project: {X: B}
+      output: {X: B}

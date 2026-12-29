@@ -33,6 +33,9 @@ PD 分离使用两个布局相同的独立物理池，DP=PP=1，总卡数为单�
 | `sweep` | 某些参数变化时，显存或流量怎样变化？ | 按给定字段组合逐一估算或仿真，保留失败诊断 |
 | `size-su` | 在卡数和并行候选中，最小可行超节点有多大？ | 先按超节点规模，再按总卡数和耗时排序。训练还报告吞吐最高的可行候选 |
 | `feedback` | 固定硬件，哪些推理配置能在时延目标内生成更多 token？ | 先核对显存、首个 token 时延（TTFT）、后续平均间隔（TPOT）和其他目标，再按 Decode 吞吐排序 |
+| `feedback --top-k K` | 大网格中哪些推理或训练策略值得优先复核？ | 按解析估计保留前 K 和额外对照。用事件仿真检查推理联合 SLO 或训练步时、MFU 和有效 MFU |
+| `training-fidelity --search` | 不同规模的 MoE 集群用哪种 EP、FSDP 与调度方案？ | 按模型和卡数分组搜索，用更高级别的 [MGraph 调度](../../skills/supernode-modeling/references/training-feedback.md) 复核 |
+| `smart-sharding` | 每个激活、权重沿哪些网格轴切分？ | 反向动态规划筛选张量布局，可选代表卡复核和[多设计点比较](../../skills/supernode-modeling/references/smart-sharding.md) |
 
 ```bash
 snmodel sweep examples/training_10t_fp8.yaml --axes examples/sweep_precision.yaml --mode estimate -o outputs/precision-sweep

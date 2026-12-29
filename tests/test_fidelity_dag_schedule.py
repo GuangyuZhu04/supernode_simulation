@@ -87,7 +87,7 @@ def test_launch_signal_uses_clock_and_keeps_hard_edges(tmp_path, ports):
     assert d['start_s'] == max(a['end_s'], b1['end_s']) < b2['end_s']
     assert summary['signal_edges'] == 2
     write_dag_report(tmp_path, [(c, summary, events)])
-    assert json.loads((tmp_path / 'schedule.resolved.json').read_text())['signals'][0]['at'] == 'start'
+    assert json.loads((tmp_path / 'schedule.resolved.json').read_text(encoding='utf-8'))['signals'][0]['at'] == 'start'
     with (tmp_path / 'L4' / 'mgraph_path.csv').open(encoding='utf-8-sig') as f:
         rows = list(csv.DictReader(f))
     assert sum(float(x['service_s']) for x in rows) == pytest.approx(summary['step_s'])

@@ -506,6 +506,12 @@ feedback 使用独立导出分支，生成 `report.md`、`result.json`、`config
 
 ### 8.1 有限候选搜索
 
+`feedback` 默认完整遍历推理网格。指定 `top_k` 时，[初筛器](../../supernode_sim/shortlist.py)根据代表阶段估算或完整图的无争用分析，选择前 K 项、原始布局和多样化候选。估计时刻与峰值不能证明可行性。最终排名只取完成事件仿真的范围内候选，范围外的原布局只用于对照。`--audit` 复核剩余项并量化初筛造成的损失。
+
+[原生训练搜索](../../supernode_sim/training_search.py)保持全局 batch，重建每个入选配置的训练图，复核步时、动态 HBM 和训练账本。[分级训练搜索](../../supernode_sim/fidelity_search.py)按模型和卡数分别运行更高级别的 MGraph。两条路径的通信时延、显存模型和工作量口径各自独立。
+
+[逐张量分片](../../supernode_sim/smart_sharding.py)将局部收缩形状和通信原语编译为[参数化公式](../../supernode_sim/sharding_cost.py)，按当前设计点绑定数值。[反向动态规划](../../supernode_sim/sharding_dp.py)保留活跃张量布局以及常驻显存、块时间和预取时间之间的权衡。只有 K 条不同后缀均不劣时才按支配关系剪枝。[代表卡事件图](../../supernode_sim/sharding_replay.py)在所选布局上模拟预取、激活转换、梯度和更新。任意逐张量方案无法无损映射到原生全局并行度，复跑时使用独立清单。
+
 `sweep()` 独立校验并运行每个组合，保留 `invalid_config` 等失败项。`size_su()` 枚举总卡数、SU size、并行布局；未给布局时保留 TP/PP/EP/FSDP，根据卡数推导 DP。
 
 PD 搜索保持 DP=PP=1，以两池总量校验候选；显式 P/D 物理映射绑定场景，不自动随卡数候选重分配。

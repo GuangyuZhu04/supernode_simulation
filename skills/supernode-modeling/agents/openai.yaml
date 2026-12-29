@@ -1,4 +1,4 @@
 interface:
   display_name: "超节点资源与通信建模"
-  short_description: "仿真超节点训练与推理、MegaMoE 通算重叠、昇腾流水和多流争用，对照实测 Trace，分析规模扩展及故障恢复"
+  short_description: "超节点训练与推理仿真、反向寻优、MegaMoE 通算重叠、昇腾流水和多流争用，对照实测 Trace，分析规模扩展及故障恢复"
   default_prompt: "使用 $supernode-modeling，根据我的模型、硬件和拓扑选择仿真粒度，按需细化逐包通信和算子流水，解释资源瓶颈、端到端时延和校准范围。"

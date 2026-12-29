@@ -8,6 +8,7 @@
 
 | 主题 | 从这里开始 | 深入阅读 |
 | --- | --- | --- |
+| 反向寻优 | [选择搜索方式](guides/skill.md#选择反向寻优方式) · [训练策略和 MGraph 复核](../skills/supernode-modeling/references/training-feedback.md) | [逐张量分片和多硬件设计点](../skills/supernode-modeling/references/smart-sharding.md) · [推理时延约束](../skills/supernode-modeling/references/feedback.md) |
 | 训练性能与扩卡 | [训练任务与扩卡实验](training/training-experiments.md) · [L0–L4 分级仿真](training-fidelity/README.md) | [多流跨卡调度](../skills/supernode-modeling/references/training-execution.md) · [弱扩展研究](../skills/supernode-modeling/references/training-weak-study.md) · [970DT 四场景分析](training/ascend970dt-training-four-scenarios-handoff-20261127.md)（需本地归档） |
 | 推理与服务 | [固定批次](../skills/supernode-modeling/references/inference.md) · [请求排队](../skills/supernode-modeling/references/serving.md) · [FP4 512 卡案例](inference/fp4-512-case.md) | [按时延目标搜索](../skills/supernode-modeling/references/feedback.md) · [FP4 算子实验](inference/v41-fp4-operator-matrix.md) · [SP/CP 细粒度仿真](inference/cp-fine-operator-study.md)与[预算计算](inference/cp-fine-budget-recipes.md) |
 | 显存与组网 | [配置与方案搜索](guides/modeling.md) · [显存构成](../skills/supernode-modeling/references/memory-breakdown.md) | [拓扑输入](../skills/supernode-modeling/references/topology.md) · [UBL 多轨网络](network/ubl-rail-topology.md) · [L4 通信回放](examples/l4-replay/report.md) · [网络需求草稿](network/supernode-network-requirements.md) |
