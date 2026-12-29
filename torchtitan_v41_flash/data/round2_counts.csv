@@ -1,0 +1,3 @@
+layer_ids,seq,full_ac,ep_calls,grouped_mm_calls,hcom_kernels
+[2],8192,on,11,12,43
+[2],8192,off,7,9,35

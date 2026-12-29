@@ -1,0 +1,31 @@
+{
+  "engine": {
+    "head": "f4f0dd09f2bc8dc77e6b0fe5cc599b720400ad44",
+    "version": "0.1.0",
+    "python": "3.14.3",
+    "pydantic": "2.12.5",
+    "yaml": "6.0.3",
+    "engine_python_files": 130,
+    "engine_python_sha256": "33c828cf452196691885b7763942d4435db349839d086f2d0821b83d1804745f",
+    "engine_and_skill_changes": [],
+    "skill_sha256": "a715cb047f535b37ddfe39d674d81f088550078f307cd28e2a7d1c1a603fc0d6"
+  },
+  "plan_sha256": "c03f281474f1daab0da94922483af1103b1bac438a466ac52eac88d176fd59dd",
+  "input_sha256": {
+    "data/round1.csv": "7f964598b048f2ac05690388b8c4a517f41cbb3e54130f8461011c7cb42912c2",
+    "config/l4.yaml": "573cf321ca97804e5e43d9323ea4d60d3753b0d3820c6824aab72e05ea0f59a5",
+    "engine.py": "21bbf649df2c8ac755d0d34621d206936d04814085f8345196f23f19806fbfa4",
+    "model.py": "5b0a7f78b7b6e90c5574d6f4b0703fe683d7a65a71170a35e2992cbd62ad0e90",
+    "framework.py": "8f9f0ad5a7d1c94e5c168f8e367aad1fad647784662bb9df4d71eaf886520c82",
+    "run.py": "6fed6a7521bb8772d9dca17a68232cb9dbb9dc2f90ed44ff14774fb4e118c420"
+  },
+  "prediction_sha256": {
+    "baseline.csv": "36fde4b1bee40d4206623f0dffbc599d0b57b164e0d5a6cb180be652e8d0d527",
+    "adam_only.csv": "041d37f665a7b8aeb93093fc4e874fe391fb4ce0da2b15574313bffa16e314b3",
+    "v1_coefficients.json": "e7f224c814f65328c1feedd5c8b3be5fb6f29355c3df6b797cd7589503b39370",
+    "v1.csv": "2850450b4b0f7585a77a0520e8907ed781d1e4dd2b20a9270a86565d32b4e208",
+    "coefficients.json": "a9dac4c805cbc3974189998e5fea0817c64e41c917e8c9c5bce9728628059b4e",
+    "predictions.csv": "bba7846fb18ba151375126919b0f590e2b32236a7cc4c51506ae4886275498ce",
+    "sensitivity.csv": "65bba9eb271f48e626f9560dd3279eeab01a6fb62c3c1e9086e68218f25dde79"
+  }
+}

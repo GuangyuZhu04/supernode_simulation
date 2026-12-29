@@ -1,0 +1,11 @@
+{
+  "adam_GBps": 316.6681965604243,
+  "head_scale": 0.5437807959317766,
+  "attention_TFps": 224.1419808615589,
+  "local_ms_per_layer": 48.689845454545434,
+  "other_ms_at_reference": 46.42500000000001,
+  "comm_scale": 0.5752357410147269,
+  "overlap_ms_per_layer": 8.60875,
+  "free_ms": 19.29,
+  "nonstate_gib": 14.300000000000004
+}

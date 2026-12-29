@@ -1,0 +1,20 @@
+{
+  "ag_gbs": 307.05171769017034,
+  "rs_gbs": 130.52509409411286,
+  "ep_gbs": 75.60414327003518,
+  "adam_GBps": 316.66819656042435,
+  "attention_TFps": 224.14198086155886,
+  "head_scale": 0.43047106106108457,
+  "routed_scale": 0.9148512408347435,
+  "shared_router_scale": 0.4810384825953944,
+  "local_ms_per_GB": 0.6622738308376737,
+  "vector_other_ref_ms": 47.34,
+  "mhc_ms_per_element": 4.2563134973699396e-09,
+  "norm_ms_per_element": 1.4814176942412463e-08,
+  "miscellaneous_ref_ms": 0.9974999999999999,
+  "family_gap_ms_per_layer": 12.111250000000013,
+  "comm_scale": 0.7753570976571016,
+  "overlap_fraction": 0.4501521190226535,
+  "free_ms": 19.29,
+  "nonstate_gib": 14.300000000000004
+}

@@ -1,0 +1,6 @@
+layer_ids,seq,full_ac,metric,observed,predicted,delta
+[2],8192,on,ep_calls,11,11,0
+[2],8192,on,grouped_mm_calls,12,12,0
+[2],8192,off,ep_calls,7,7,0
+[2],8192,off,grouped_mm_calls,9,9,0
+[2],8192,on_minus_off,ep_cp_vs_hcom_change,8,8,0

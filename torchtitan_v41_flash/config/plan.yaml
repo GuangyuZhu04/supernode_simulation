@@ -1,0 +1,12 @@
+# Original decoder IDs in execution order, full sequence length, decoder FullAC.
+# Inputs only. No measurements, rank timings or coefficients.
+- {layer_ids: [0],      seq: 8192, full_ac: true}
+- {layer_ids: [2],      seq: 8192, full_ac: true}
+- {layer_ids: [2],      seq: 8192, full_ac: false}
+- {layer_ids: [2],      seq: 4096, full_ac: true}
+- {layer_ids: [2, 3],   seq: 4096, full_ac: true}
+- {layer_ids: [2, 3],   seq: 6144, full_ac: true}
+- {layer_ids: [2, 3],   seq: 8192, full_ac: true}
+- {layer_ids: [20, 24], seq: 6144, full_ac: true}
+- {layer_ids: [20, 24], seq: 8192, full_ac: true}
+- {layer_ids: [0, 2],   seq: 6144, full_ac: true}
