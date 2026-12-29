@@ -32,3 +32,5 @@ python -m supernode_sim training-fidelity examples/training_fidelity.yaml -o out
 在 L4 的 21.12 秒中，**17.93 秒仅有通信在执行**，占整步的 84.9%。另有 2.55 秒的通信与计算重叠，剩余 0.64 秒仅执行计算。
 
 [完整示例报告](../examples/training-fidelity/report.md) · [时间构成图](../examples/training-fidelity/step_activity.svg) · [五级特性对照](features.md) · [实现方案与验证方法](implementation.md)
+
+盘古训练的实测复核见[跨卡调度与硬件验证](pangu-schedule-v3.md)和[访存、MegaMoE 与通信分项验证](pangu-compute-v4.md)。复跑完整对照需要本地归档。

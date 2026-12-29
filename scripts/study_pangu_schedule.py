@@ -214,8 +214,13 @@ def prepare(inputs, dataset, stage):
 
 
 def run(args, dataset, stage, level):
+    return run_prepared(args, dataset, stage, level, prepare(args.inputs, dataset, stage))
+
+
+def run_prepared(args, dataset, stage, level, prepared, *, extra_sources=()):
+    """Run a resolved graph and freeze it before any independent scoring."""
     t = perf_counter()
-    s, g, pt, plan, inputs, meta = prepare(args.inputs, dataset, stage)
+    s, g, pt, plan, inputs, meta = prepared
     compiler = Compiler(s, g, level, Mechanisms.detailed(), ports=pt, schedule=plan)
     dest = args.output / dataset / stage / f'L{level}'
     dest.mkdir(exist_ok=True, parents=True)
@@ -224,6 +229,7 @@ def run(args, dataset, stage, level):
         for f in [
             Path(__file__).resolve(),
             ROOT / 'scripts/pangu_schedule_cases.py',
+            *extra_sources,
             ROOT / 'supernode_sim/engine.py',
             ROOT / 'supernode_sim/mgraph.py',
             ROOT / 'supernode_sim/training_fidelity.py',

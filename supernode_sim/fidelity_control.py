@@ -56,11 +56,15 @@ class ControlPlan(Spec):
     clock_hz: Rate
     cycles_per_command: Count
     engines: Count = Field(default=1, le=128)
-    rules: list[CommandRule] = Field(min_length=1)
+    # A standalone fused operator has internal descriptors but no external
+    # HCCL calls. Its enclosing schedule validates this special case.
+    rules: list[CommandRule]
 
 
 def control_jobs(plan, jobs, level):
     """One batch per bucket. Optional preparation moves, never duplicates, work."""
+    if not plan.rules and any(j['kind'] == 'hccl' for j in jobs):
+        raise ValueError('External communication requires control rules')
     found = set()
     for j in jobs:
         if j['kind'] != 'hccl':

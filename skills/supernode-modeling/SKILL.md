@@ -1,6 +1,6 @@
 ---
 name: supernode-modeling
-description: Model supernode training and inference with supernode_sim and its editable dashboard. Use for MGraph global scheduling and what-if replay, cross-rank critical paths, training trace calibration, HCCL concurrency, shared link and HBM contention, SU/SO topology, packet-level communication, PFC/ECN, Flit/Credit, chip microarchitecture, GEMM tiling, cache and bank conflicts, operator traces, resource sizing, TTFT/TPOT (TPOP), latency-driven TP/SP/EP and minimum-SU searches. Covers Ascend 950, CANN NPUSim/cannsim reports, AIC/AIV pipelines, L0–L4 training projections for 10T/20T MoE on 100k–200k cards, Kimi K3, weak scaling, HSDP, pretraining fault recovery and Effective MFU, SFT, DPO, PPO/GRPO, megakernel, prefill/decode disaggregation, DSpark, CSA/HCA/KDA, quantization, checkpoint/offload and Adam/Muon. Also check local files for reuse of the supernode-modeling skill.
+description: Model supernode training and inference with supernode_sim and its editable dashboard. Use for standalone MegaMoE forward/backward, AICPU dispatch, AIV transfers, PanGu 200B-VL CP4, MGraph global scheduling and what-if replay, cross-rank critical paths, training trace calibration, HCCL concurrency, shared link and HBM contention, SU/SO topology, packet-level communication, PFC/ECN, Flit/Credit, chip microarchitecture, GEMM tiling, cache and bank conflicts, operator traces, resource sizing, TTFT/TPOT (TPOP), latency-driven TP/SP/EP and minimum-SU searches. Covers Ascend 950, CANN NPUSim/cannsim reports, AIC/AIV pipelines, L0–L4 training projections for 10T/20T MoE on 100k–200k cards, Kimi K3, weak scaling, HSDP, pretraining fault recovery and Effective MFU, SFT, DPO, PPO/GRPO, megakernel, prefill/decode disaggregation, DSpark, CSA/HCA/KDA, quantization, checkpoint/offload and Adam/Muon. Also check local files for reuse of the supernode-modeling skill.
 ---
 
 # 超节点资源与通信建模
@@ -49,6 +49,10 @@ python skills/supernode-modeling/scripts/skill_watermark.py stamp outputs/demo-i
 ## 选择通信与计算粒度
 
 大规模筛选沿用默认流体通信和算子 roofline。需要解释具体瓶颈时，保留同一模型、并行组、物理放置和负载作为对照，按问题选择可独立启用的细化项。
+
+**MegaMoE 算子性能**优先用 [MegaMoE 单算子与训练图](references/megamoe.md)。单次调用用 `run_training_dag.py <study> --megamoe <调用清单>`，对照加 `--megamoe-reference`。默认让 AICPU 按块调度，AIV 负责 Scatter 和 MTE 通信搬运，AIC 计算时按片上容量判断能否复用相邻列面板。保留独立 Scatter 暂存，确认直发后才改为 `direct`。前向与反向分别传入实际载荷。读取 `L4/megamoe.csv`，分别报告核内计算、EP、重叠、仅 EP、融合并集和核外准备。AICPU 控制时间已经在窗口内，不能另加。实测只有整核边界时，隐藏比例只标为仿真值。
+
+**整图中的 MegaMoE** 使用原图及调度文件。通用 Ascend 图用 `--preset ascend-moe` 检查算子面板与搬运，确认融合入口和路由块后再声明 `moe_dispatch`。盘古 200B-VL 的原始 V3 四微批 CP4 图，算子优先选 `pangu-cp4`，核对同类通信选 `pangu-cp4-vision`，核对整步暴露时再比较 `pangu-cp4-physical`。这三项都保留暂存。按同图默认详细模式作对照，校验精度时并列前反向与通信退步项。不要把这些拓扑和并行度假设推广到其他训练图。
 
 - **通信包级仿真（packet level）**。研究分包、短尾包、汇聚排队或逐跳流水时配置 `hardware.packet_simulation`。先用 `estimate.packet_plan` 核对规模，再用普通 `simulate` 查看 `packet_hops.csv`、链路积压和最后一包交付时刻。区分端点 payload、含头逐跳字节和关键路径时间。[包级调度与校验](references/packet-simulation.md)
 - **硬件微架构**。从编译实现确认 GEMM 的 M/N/K、tile、核数、时钟和搬运路径。用 `build_tile_pipeline.py` 检查片上容量、尾块、单双缓冲和流水依赖，再绑定到匹配的父算子。其他算子按实际实现用子算子 trace、微基准或 NPUSim 校准。[分块流水与双卡联合示例](references/tile-pipeline.md)

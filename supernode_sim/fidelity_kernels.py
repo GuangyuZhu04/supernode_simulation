@@ -132,6 +132,8 @@ class ExpertBackward(Spec):
 
 class MoEOptions(Spec):
     projection_policy: Literal['pooled', 'grouped', 'dataflow'] = 'pooled'
+    # Optionally keep one activation panel live across two forward N tiles.
+    panel_policy: Literal['tile', 'paired'] = 'tile'
     gate_cache: Literal['save', 'checkpoint', 'recompute'] = 'save'
     rows_per_tile: Count = 128
     weight_reuse: Count = 1
@@ -187,6 +189,8 @@ class OperatorModel(Spec):
             raise ValueError('Explicit expert backward requires fused_policy=staged')
         if self.moe.projection_policy != 'pooled' and self.fused_policy != 'staged':
             raise ValueError('Grouped expert projections require fused_policy=staged')
+        if self.moe.panel_policy == 'paired' and self.moe.projection_policy != 'dataflow':
+            raise ValueError('Paired expert panels require projection_policy=dataflow')
         if self.gemm_policy == 'dataflow' and (self.rules or self.calibration_scope is not None):
             raise ValueError('GEMM dataflow cannot use fitted rules or calibration_scope')
         for role, dtype in self.role_dtype.items():

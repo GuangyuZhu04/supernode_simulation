@@ -137,7 +137,7 @@ def attach_host(plan: HostPlan, jobs, first, last, level, *, node_order=None):
             j = jobs[eid]
             tasks[j['id']] = j if level else dict(j)
             # Fused EP transfers are already part of the parent kernel launch.
-            if j['kind'] == 'ep' or j['op'] in skip:
+            if j['kind'] == 'ep' or j.get('moe_subtask') or j['op'] in skip:
                 if j['op'] in rules or 'prepare_s' in j:
                     raise ValueError('Fused or skipped operations cannot have a host budget or preparation')
                 continue

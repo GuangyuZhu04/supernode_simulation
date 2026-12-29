@@ -1,6 +1,7 @@
 """Transparent ledgers and Chrome Trace Event files for an untimed training DAG.
 
-All CSV durations are seconds. Trace timestamps and durations are microseconds.
+CSV durations are seconds except for the explicitly labeled MegaMoE milliseconds.
+Trace timestamps and durations are microseconds.
 One process is one fidelity level; each process has its own zero origin.
 """
 
@@ -16,6 +17,7 @@ import json
 from math import fsum, isclose
 from pathlib import Path
 
+from .fidelity_moe_metrics import measure_moe
 from .fidelity_ranks import arrival_rows
 
 
@@ -542,6 +544,9 @@ def write_dag_report(output, results):
                 trace_file=f'traces/{level}.trace.json',
                 events_file=f'{level}/events.csv',
             )
+            if windows := measure_moe(compiler, events):
+                case['megamoe_file'] = f'{level}/megamoe.csv'
+                _csv(out / case['megamoe_file'], list(windows[0]), windows)
             cases.append(case)
             row = {k: v for k, v in case.items() if isinstance(v, (str, float, int))}
             row.update(
@@ -621,7 +626,8 @@ def write_dag_report(output, results):
         cards=graph.cards,
         nodes=len(graph.nodes),
         cases=cases,
-        timing='Seconds in CSV, microseconds in trace events. L0 is an independent resource bound. '
+        timing='Seconds in CSV except megamoe.csv (milliseconds), microseconds in trace events. '
+        'L0 is an independent resource bound. '
         'Fused EP is local activity. Startup is equivalent non-transmission service.',
     )
     (out / 'summary.json').write_text(

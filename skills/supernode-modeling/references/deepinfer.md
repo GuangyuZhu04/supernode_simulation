@@ -88,7 +88,7 @@ for phase, tp, ep, bs in cases:
 | --- | --- | --- |
 | Wide-EP | 专家分片驻留、每 rank 请求数、实际触达专家的权重读取、dispatch/combine 和网络争用 | `parallelism.ep`、`workload.batch_size`、拓扑：已有解析模型，路由均匀假设需注明 |
 | 按组件低精度 | 权重/计算/KV/通信分别选精度，保留 scale、转换和额外副本 | `precision.routed_expert_weight: fp4` 可表达 routed experts 的低精度驻留；FP4 KV、不同 KV 区域混合格式尚不支持，不能把所有 KV 改成 fp4 |
-| Mega MoE 与融合通信计算 | dispatch→expert GEMM→combine 的真实依赖、通信进度、临时缓存和融合耗时 | `megakernel` 仅支持合法局部串行链；不能跨 collective。具体 kernel 可用 profile 校准，完整 Mega MoE 需扩展 |
+| Mega MoE 与融合通信计算 | dispatch→expert GEMM→combine 的真实依赖、通信进度、临时缓存和融合耗时 | 推理 `megakernel` 仅支持合法局部串行链。另有 [Ascend MegaMoE 单算子与训练图](megamoe.md) 可分析分块交换与专家重叠，结果不能直接替代在线服务的时延。 |
 | DSpark 置信度驱动变长验证 | draft 成本、每请求每位置接受概率、验证预算、commit/replay、有效提交 token | 现有 `speculative_decode` 是固定预算与显式接受数；Confidence Head、跨请求预算排序和变长 verify 未建模。不能把少验 token 等同少生成 draft |
 | EPLB 与冗余专家 | 热点专家副本容量、路由负载 trace、统计窗口、重分配周期与权重迁移流量 | 动态 EPLB 未实现。不能增加逻辑 `num_experts` 冒充冗余副本，也不能把均匀路由称为已模拟 EPLB |
 | CPU/GPU 异步调度 | CPU schedule/post-process、GPU forward/sample、同步等待及跨步重叠 | 内核 profile 只覆盖匹配事件；尚无 CPU serving 调度流水，不能通过把 startup 置零声称已实现零开销调度 |

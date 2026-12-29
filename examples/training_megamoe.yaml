@@ -1,0 +1,20 @@
+# 与 training_dag_precision.yaml 配套。一次调用，输入按本卡统计。
+source: {status: assumed, description: 合成双卡 EP，分组矩阵和通信负载由结构给出。}
+model: example
+cards: 8
+rank: 0
+ep_group: [0, 1]
+phase: forward
+tokens: 512
+# 512 个 token 各路由到 2 个专家。全组交换平衡，本地 4 个专家的行数可不同。
+expert_rows: [128, 256, 256, 384]
+shared_dtype: bf16
+routed_dtype: fp8
+chunks: 4
+# 两方向均有 512 行送到另一张卡，每行 256 列。此例分发每元素 1 字节，合并 2 字节。
+# 反向使用 phase: backward，先运行合并的反传，再运行分发的反传，字节改为对应梯度载荷。
+dispatch_bytes: 131072
+combine_bytes: 262144
+scatter: materialized
+# 合成控制器参数。每个融合核内部任务在就绪后消耗一条描述符。
+control: {clock_hz: 1.0e+9, cycles_per_command: 512, engines: 2}

@@ -10,13 +10,14 @@ from __future__ import annotations
 from math import isclose
 from typing import Literal
 
-from pydantic import Field, model_validator
+from pydantic import Field, model_serializer, model_validator
 
 from .config import Source, Spec
 from .fidelity_control import ControlPlan
 from .fidelity_fsdp import PrefetchQueue, ReductionQueue, attach_queues
 from .fidelity_board import BoardPlan
 from .fidelity_host import HostPlan
+from .fidelity_moe_schedule import MoeDispatch
 from .fidelity_physical import PhysicalPlan
 from .fidelity_offload import IOPlan
 from .fidelity_dag_window import CollectiveWindow
@@ -55,6 +56,7 @@ class DagSchedule(Spec):
     prefetch: list[PrefetchQueue] = Field(default_factory=list)
     reductions: list[ReductionQueue] = Field(default_factory=list)
     control: ControlPlan | None = None
+    moe_dispatch: MoeDispatch | None = None
     board: BoardPlan | None = None
     host: HostPlan | None = None
     physical: PhysicalPlan | None = None
@@ -63,8 +65,17 @@ class DagSchedule(Spec):
     io: IOPlan | None = None
     windows: list[CollectiveWindow] = Field(default_factory=list)
 
+    @model_serializer(mode='wrap')
+    def serialize_schedule(self, handler):
+        data = handler(self)
+        if self.moe_dispatch is None:
+            data.pop('moe_dispatch', None)
+        return data
+
     @model_validator(mode='after')
     def validate_lists(self):
+        if self.control and not self.control.rules and not self.moe_dispatch:
+            raise ValueError('Empty control rules require a fused MoE dispatch plan')
         if self.windows and self.physical:
             raise ValueError('Choose either selected physical windows or the full physical graph')
         if self.physical and (not self.ranks or self.ranks.mode != 'full'):
@@ -244,9 +255,12 @@ def audit_schedule(events, rank):
         if 'part_records' in e:
             # Publish a milestone without returning the stream or allowing
             # consumers of the whole node to run before the last part.
-            entry = f'r{i}'
-            ops.append(Operation(entry, local, entry, e['op'], kind, 0.0, (admission,)))
-            at = e['start_s']
+            if 'control_s' in e:
+                entry, at = admission, e['control_end_s']
+            else:
+                entry = f'r{i}'
+                ops.append(Operation(entry, local, entry, e['op'], kind, 0.0, (admission,)))
+                at = e['start_s']
             for stage in sorted(e['part_records']):
                 boundary = e['legs'][stage]['end_s']
                 mark = f'm{i}.{stage}'
@@ -295,7 +309,7 @@ def audit_schedule(events, rank):
                     abs(result.events[f'x{i}.{stage}']['start'] + gap - leg.get('start_s', e['active_s'])),
                 )
         elif 'control_s' in e:
-            residual = max(residual, abs(finish['start'] - e['control_end_s']))
+            residual = max(residual, abs(result.events[f'c{i}']['end'] - e['control_end_s']))
         if 'host_order' in e:
             for vertex, name in [('h', 'host'), ('t', 'runtime'), ('p', 'prepare')]:
                 if name == 'prepare' and 'prepare_s' not in e:

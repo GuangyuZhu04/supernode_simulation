@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from math import isfinite
 
-from .fidelity_shapes import flash_geometry, grouped_geometry
+from .fidelity_shapes import flash_geometry, forward_panel_width, grouped_geometry
 
 
 def _ceil(n, d):
@@ -238,10 +238,16 @@ def moe(estimator, hidden, intermediate, counts, phase, dtype, base):
     logical, executed = 2 * rows * h * i, 2 * padded * h * i
     spill = rows * i * opt.spill_bytes_per_element
     cols = _ceil(i, spec.tile_n) if tiled else 1
-    waves = _ceil(blocks * cols, spec.active_cores) if tiled else 1
     stages = []
     back = phase == 'backward'
     redo = back and opt.gate_cache == 'recompute'
+    forward_tiles = {}
+    if not back or redo:
+        forward_tiles['gate_up'] = forward_panel_width(estimator, blocks, i, dtype, gate_up=True)
+    if not back:
+        forward_tiles['down'] = forward_panel_width(estimator, blocks, h, dtype, gate_up=False)
+    gate_cols = _ceil(i, forward_tiles.get('gate_up', spec.tile_n)) if tiled else 1
+    waves = _ceil(blocks * gate_cols, spec.active_cores) if tiled else 1
     save = not back and (
         opt.gate_cache == 'save' or (opt.gate_cache == 'checkpoint' and phase == 'recompute')
     )
@@ -253,7 +259,7 @@ def moe(estimator, hidden, intermediate, counts, phase, dtype, base):
                 executed=0 if redo else 2 * executed,
                 extra=2 * executed if redo else 0,
                 read=io + 2 * weight,
-                l2_read=io * cols + 2 * l2_weight,
+                l2_read=io * gate_cols + 2 * l2_weight,
                 write=cache if save else 0,
             )
         )
@@ -322,6 +328,12 @@ def moe(estimator, hidden, intermediate, counts, phase, dtype, base):
         )
     backward = opt.backward if back else None
     extra = {}
+    for branch, tn in forward_tiles.items():
+        if tn == spec.tile_n:
+            continue
+        panels = (block + (2 if branch == 'gate_up' else 1) * tn) * spec.tile_k * width * spec.input_buffers
+        extra['l1_panel_bytes'] = max(extra.get('l1_panel_bytes', base['l1_panel_bytes']), panels)
+        extra['accumulator_bytes'] = block * tn * 4
     if backward:
         # dW reduces over routed rows, not over hidden features. Independent
         # row-block partitions emit FP32 partials only for split experts.
@@ -385,6 +397,7 @@ def moe(estimator, hidden, intermediate, counts, phase, dtype, base):
                 estimator, inputs=inputs, outputs=outputs, counts=counts, phase=direction,
                 dtype=stage.get('matrix_dtype', dtype), rate=stage.get('matrix_rate', rate),
                 split_k=backward.split_k if backward else 1,
+                tile_n=forward_tiles.get(name.removesuffix('_recompute')),
             )
             if stage['flops'] and geom['matrix_logical_flops'] != stage['flops']:
                 raise ArithmeticError('Expert projection axes changed useful FLOPs')
