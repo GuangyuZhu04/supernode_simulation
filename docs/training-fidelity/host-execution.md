@@ -37,6 +37,25 @@ python $tool $study --graph $graph --ports $ports --schedule examples/training_d
 - `control.rules[].prepare_commands` 默认 0，可给提前准备的命令条数，也可用 `setup` 将每调用和每批对端的命令提前，或用 `all` 提前整批命令。AICPU 预备在 runtime 入队后按先到先服务处理，CCU 在汇合后仅消费剩余的命令预算。总条数不变。预备与消费采用独立引擎池。用 `host.prepare_engines` 设预备引擎数，`control.engines` 设消费引擎数。预备默认沿用控制处理器的工作周期和时钟，可成对提供 `host.prepare_clock_hz` 和 `host.prepare_cycles_per_command`。两类引擎都是结构化代理，未复现具体固件微指令。
 - 主机提交、运行时、早到等待和命令处理不占用数据端口及 HBM。若控制消息或主机传输有已知字节和路径，应独立建传输节点。预备的命令已经从后置消费扣除。独占 `solo_s` 和活动窗口使用设备接纳后的时长。
 
+## 融合专家的 AICPU 调度与 AIV 搬运
+
+对于已把共享专家、路由块和融合 EP 拆成 DAG 节点的训练图，可在原有 Ascend、`control` 和 `board` 配置上启用 `moe_dispatch`。以下片段使用盘古历史图的操作名，其他图应按节点的 `op` 填写。合并时保留原有的控制器、主机与板内资源配置。
+
+```yaml
+moe_dispatch:
+  entry_op: 共享专家
+  routed_ops: [路由专家]
+board:
+  ep:
+    path: mte
+```
+
+同一迭代、阶段、层只允许一个融合入口。开启主机模型后，入口承担一次主机提交。路由块与融合 EP 桶自动跳过独立主机提交，不应再给它们设置 `host.rules`。入口启动时释放内部工作的启动信号，每个块仍须满足原有的数据、通知和流顺序条件。这样分发可与共享专家同时推进，也不会早于融合核的主机入队。
+
+每个就绪的路由块和融合 EP 桶按一条 AICPU 调度描述符建模，复用本卡 `control.clock_hz`、`control.cycles_per_command` 与 `control.engines`，与外部通信的后置控制命令竞争同一组模拟引擎。这是一种控制资源共享假设，尚未确认真机 AICPU 与 CCU 的独立容量、批量预下发和队列映射。每块调度只记一次，不另加 Scalar 下发开销。主卡的块数、控制工作量和排队时间写入 `summary.moe_dispatch`，已包含在控制总量及对应活动窗口中。
+
+融合 EP 按 MTE2/MTE3 读写、共享 L2 和 AIV 的 UB 访问同时占用资源。AIV 工作量按发送侧读字节和接收侧写字节分别除以向量口速率，取较大周期数，再除以整卡 AIV 数与时钟。传输和计算沿用原有 HBM 字节与向量操作数。若已对具体 EP 操作另设 `board.operations` 路径，也要选择 `mte`。调整 Scatter 是否单独生成中间张量属于独立的工作量假设。
+
 ## 可复核指标
 
 在 `events.csv` 查看 `host_fence_s`、`host_backpressure_s`、`runtime_queue_s`、`device_backpressure_s`、`prepare_queue_s` 和 `control_queue_s`。CPU 先检查 fence，再统计剩余的槽位回压。runtime 先统计前一任务阻塞，再统计剩余的设备槽位等待。前后两级可彼此重叠，不能把所有等待直接相加成整步。

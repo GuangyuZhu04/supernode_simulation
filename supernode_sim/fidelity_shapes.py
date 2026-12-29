@@ -39,7 +39,35 @@ def _row_splits(rows, pieces, block):
     return +counts
 
 
-def grouped_geometry(estimator, *, inputs, outputs, counts, phase, dtype, rate, split_k=1):
+def forward_panel_width(estimator, blocks, columns, dtype, *, gate_up):
+    """Try two adjacent N tiles per core without extra padding or lost waves.
+
+    The A panel stays local while the core consumes both B panels. Gate/up
+    branches share the activation and keep both sets of weights in L1. L0
+    holds one branch at a time. Gradient and ordinary GEMMs use their own
+    original tiling.
+    """
+    spec, opt = estimator.compute, estimator.options.moe
+    tn, tk, tm = spec.tile_n, spec.tile_k, opt.rows_per_tile
+    paired = 2 * tn
+    if estimator.level < 2 or opt.panel_policy != 'paired' or columns % paired:
+        return tn
+    pairs = blocks * (columns // paired)
+    if 2 * _div(pairs, spec.active_cores) > _div(2 * pairs, spec.active_cores):
+        return tn
+    size = tk * (1 if dtype == 'fp8' else 2) * spec.input_buffers
+    a, b = tm * size, paired * size
+    weights = b * (2 if gate_up else 1)
+    if (a > spec.l0a_bytes or b > spec.l0b_bytes or a + weights > spec.l1_bytes
+            or 4 * tm * paired > spec.l0c_bytes):
+        return tn
+    if (estimator.level >= 3 and opt.weight_reuse > 1
+            and weights > spec.l2_sets * spec.l2_ways * spec.line_bytes):
+        return tn
+    return paired
+
+
+def grouped_geometry(estimator, *, inputs, outputs, counts, phase, dtype, rate, split_k=1, tile_n=None):
     """Issue grouped output tiles by K depth, sharing waves across experts.
 
     L0/1 preserve exact shapes. From L2 each output tile is assigned to one
@@ -50,7 +78,7 @@ def grouped_geometry(estimator, *, inputs, outputs, counts, phase, dtype, rate, 
     s = estimator.compute
     detailed = estimator.level >= 2
     tm = s.tile_m if phase == 'wgrad' else estimator.options.moe.rows_per_tile
-    tn, tk = s.tile_n, s.tile_k
+    tn, tk = tile_n or s.tile_n, s.tile_k
     width = 1 if dtype == 'fp8' else 2
     a = tm * tk * width * s.input_buffers
     b = tn * tk * width * s.input_buffers

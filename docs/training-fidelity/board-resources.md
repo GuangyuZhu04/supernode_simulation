@@ -23,13 +23,31 @@ python skills/supernode-modeling/scripts/run_training_dag.py examples/training_d
 |---|---|
 | `rate_scope` | 默认 `chip`，显式给出的每项板内吞吐按整卡总量均分到各 die。`die` 表示所给速率供每个 die 独立使用。来自研究清单的芯片级速率不会因此重复放大。 |
 | `ascend_out_scope` | 仅解释 `ascend.out_Bps`。默认 `chip`。若该参数明确为单 die，可选择 `die`。在局部算子估计前，先乘 `compute.dies`，再受 `hardware.hbm_Bps` 限制并应用一次 HBM 效率。原始输入清单不会被改写。 |
-| `hbm_Bps`、`hbm_read_Bps`、`hbm_write_Bps` | 有效读写总量上限与两个方向各自的上限。总量还受单卡算子模型已解析的有效带宽限制。 |
+| `hbm_Bps`、`hbm_read_Bps`、`hbm_write_Bps` | 有效读写总量上限与两个方向各自的上限。默认总量还受单卡算子模型已解析的有效带宽限制。 |
+| `streaming_parts`、`streaming_scope` | 可选的双缓冲搬运部件名，以及 OUT 允许读写重叠的范围。默认没有流式部件。 |
 | `mte1_Bps`、`mte2_Bps`、`mte3_Bps`、`fixpipe_Bps` | 有效搬运速率。省略时按每核每周期字节、参与核数和时钟计算。MTE3 在 Ascend 下另计每核的向量子核数，通用配置以 MTE2 的能力代替。 |
 | `sdma_Bps` | 每秒可读写的**总字节**，按一次读和一次写计量。默认用两倍单向端点注入上限作对称收发假设。 |
 | `l2_Bps`、`noc_Bps` | L2、片内 NoC 的有效读写总速率。缺省使用研究清单中的整卡值。 |
 | `inter_die_Bps` | 一张卡的所有 die 共用的桥接总速率，始终按整卡计。缺省使用 `compute.inter_die_Bps`。 |
 
 例如两颗 die、标称 4.0 TB/s、效率 0.8、分析器输出速率 1.6384 TB/s 时，整卡口径给出 1.31072 TB/s，单 die 口径给出 2.62144 TB/s。两个值均为基于配置的有效上限，不代表设备实测。仅提高板内某个资源的上限不能绕过原有的算子服务、带宽或传输下界。
+
+## 双缓冲读写
+
+启用 Ascend 分析器和至少两组输入缓冲后，可给已知按块搬运的向量子操作声明读写流水。每个名称须在图中出现，按子操作名全图匹配。只适用于已声明读写量的向量 Work、方向可推导的转置和量化，路径须为 MTE。
+
+```yaml
+board:
+  streaming_parts: [TensorMove, Transpose, DynamicBlockMxQuant]
+  streaming_scope: program
+```
+
+令读、写总量为 R 和 W。每个 AIV 将 UB 等分为输入和输出区，再按缓冲组数划分单块容量。将较大方向的字节数除以所有 AIV 单块容量之和，向上取整得到波数 n，至少为 1。假设工作量均匀分块，第一块读入和最后一块排空保留，OUT 需求为 `max(R, W) + min(R, W) / n`。小张量只有一波时仍计 R + W。模型同时检查 HBM 实际总量、两个方向、L2、NoC 和 MTE，使用最紧的约束。HBM 的字节账本没有减去重叠部分。
+
+- 默认的 `program` 只允许同一部件的匹配读写重叠。其余本地算子与通信传输仍按读写总量竞争 OUT。每个 die 在 `board.resources` 下单列 OUT 需求，单位为等效服务字节。
+- `board` 用于对照整个板卡都能并行读写的假设。不同任务可同时使用读写两个方向，取消额外的共享 OUT 约束。普通算子配方原有独占服务仍保留。
+
+两组情景都将物理总量限制在硬件 HBM 带宽乘效率以内，每个方向仍受已解析的 OUT 速率限制。省略 `streaming_parts` 时沿用原有带宽模型。波次对应均匀分片的近似，不能由此推断现场的 UB 分配或跨核同步。
 
 ## 放置与记账
 

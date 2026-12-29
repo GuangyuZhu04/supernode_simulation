@@ -19,9 +19,10 @@ from .fidelity_ascend import resolve_rates
 from .fidelity_collectives import collective_probe
 from .fidelity_contention import replay
 from .fidelity_control import control_jobs
-from .fidelity_board import apply_board, board_study, finish_board
+from .fidelity_board import apply_board, board_study, finish_board, streaming_service
 from .fidelity_dag_schedule import DagSchedule, attach, audit_schedule, expand_ranks
 from .fidelity_host import attach_host, host_summary
+from .fidelity_moe_schedule import attach_dispatch, dispatch_summary
 from .fidelity_offload import apply_io, finish_io
 from .fidelity_workload import materialize
 from .fidelity_dag_window import apply_windows
@@ -277,6 +278,7 @@ class Compiler:
         if not policy.staged:
             config['moe']['backward'] = None
             config['moe']['projection_policy'] = 'pooled'
+            config['moe']['panel_policy'] = 'tile'
         if not policy.dataflow:
             config['gemm_schedule'] = 'estimate'
         target = study.model_copy(update={'operator_model': type(opt).model_validate(config)})
@@ -339,6 +341,8 @@ class Compiler:
         units = []
         for part in parts:
             q = _local(self.est, part)
+            if self.schedule and self.schedule.board and part.name in self.schedule.board.streaming_parts:
+                q = streaming_service(self, part, q)
             units.append(
                 dict(
                     name=part.name,
@@ -626,6 +630,8 @@ class Compiler:
             if not self.policy.buckets and (self.schedule.prefetch or self.schedule.reductions):
                 raise ValueError('FSDP hook queues require expanded buckets')
             attach(self.schedule, self.graph, jobs, first, last, self.study.compute.clock_hz)
+            if self.schedule.moe_dispatch:
+                attach_dispatch(self, jobs)
             if self.schedule.ranks:
                 if not self.policy.buckets:
                     raise ValueError('Rank mesh requires expanded buckets')
@@ -760,6 +766,8 @@ class Compiler:
             )
             if self.schedule.prefetch:
                 summary['fsdp_buffers'] = occupancy(events, self.schedule)
+            if self.schedule.moe_dispatch:
+                summary['moe_dispatch'] = dispatch_summary(events)
             if self.schedule.control:
                 summary.update(
                     control_calls=sum('commands' in e for e in events),

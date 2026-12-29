@@ -137,9 +137,16 @@ def apply_residency(compiler, plan, jobs, rates):
                                 raise ArithmeticError('Negative HBM traffic after L2 retention')
                             if compiler.level:
                                 result = part['result']
+                                traffic = leg['work'][prefix + 'HBM']
+                                if waves := result.get('streaming_waves'):
+                                    # A cache hit shortens the read side of the same
+                                    # pipeline. Do not revert to a serial read+write.
+                                    read = result['hbm_read_bytes'] - cache[part_idx]
+                                    write = result['hbm_write_bytes']
+                                    traffic = max(read, write) + min(read, write) / waves
                                 leg['duration_s'] = max(
                                     result['arithmetic_s'],
-                                    leg['work'][prefix + 'HBM'] / compiler.est.bandwidth,
+                                    traffic / compiler.est.bandwidth,
                                     result['hbm_bytes'] / (rates['L2'] * stripes),
                                 )
                             saved += t.size

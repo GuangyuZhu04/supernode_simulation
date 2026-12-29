@@ -1,5 +1,7 @@
 # 十万卡与二十万卡分级训练推算
 
+要区分专家计算、EP 传输和真正暴露的末块开销，可先做 [MegaMoE 单算子及整图对照](megamoe.md)。规则大规模解析模型的重叠假设与逐块 DAG 的实际调度结果要分开报告。
+
 对规则 MoE 训练，使用独立清单和普通 CLI。需要真实数据集分桶、故障与恢复策略时选 [training-weak-study](training-weak-study.md)。原生 `simulate` 处理小规模自定义逐卡事件。
 
 ```powershell

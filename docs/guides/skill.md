@@ -18,6 +18,16 @@ python skills/supernode-modeling/scripts/launch_frontend.py --project-root .
 
 启动器会显示实际页面地址、输出目录与日志位置，端口被占用时会尝试其他端口。默认任务目录为 `outputs/skill-web/<端口>/`。环境检查与服务复用规则见[前端启动说明](../../skills/supernode-modeling/references/frontend.md)。
 
+## 仿真 MegaMoE 算子
+
+可直接提出「使用 $supernode-modeling，按实际专家行数和两个方向的发送载荷比较 MegaMoE 的前向与反向，分别报告计算、EP 重叠和核外 Scatter」。单次融合调用与整步训练图共用 DAG 引擎。无需私有 trace 即可跑通公开示例。
+
+```powershell
+python skills/supernode-modeling/scripts/run_training_dag.py examples/training_dag_precision.yaml --megamoe examples/training_megamoe.yaml -o outputs/moe
+```
+
+打开 `outputs/moe/L4/megamoe.csv` 核对时延并集和实际面板配对。输入清单、参考配置、盘古 CP4 预设与复跑方法见 [MegaMoE 性能仿真](../../skills/supernode-modeling/references/megamoe.md)。
+
 ## 生成网络拓扑
 
 只做组网时，可以直接使用 [supernode-topology](../../skills/supernode-modeling/subskills/supernode-topology/SKILL.md)。它先整理独立的拓扑规范，再编译为硬件片段或完整场景。

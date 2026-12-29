@@ -9,13 +9,14 @@ from __future__ import annotations
 
 from collections import Counter
 from dataclasses import dataclass, replace
-from math import fsum, isclose, isfinite
+from math import ceil, fsum, isclose, isfinite
 from typing import Literal
 
 from pydantic import Field, StrictBool, model_validator
 
 from .config import Source, Spec
 from .fidelity_kernels import Label, Nonnegative, Rate, WIDTH
+from .fidelity_moe_schedule import aiv_exchange_work
 from .fidelity_residency import StreamPool, apply_residency
 
 
@@ -42,6 +43,9 @@ class BoardPlan(Spec):
     source: Source = Field(default_factory=Source)
     rate_scope: Literal['chip', 'die'] = 'chip'
     ascend_out_scope: Literal['chip', 'die'] = 'chip'
+    # Named double-buffered AIV programs. Opt in to directional OUT limits.
+    streaming_parts: list[Label] = Field(default_factory=list)
+    streaming_scope: Literal['program', 'board'] = 'program'
     hbm_Bps: Rate | None = None
     hbm_read_Bps: Rate | None = None
     hbm_write_Bps: Rate | None = None
@@ -62,6 +66,14 @@ class BoardPlan(Spec):
     parts: dict[Label, BoardPlacement] = Field(default_factory=dict)
     residency: list[StreamPool] = Field(default_factory=list)
 
+    @model_validator(mode='after')
+    def validate_streaming(self):
+        if len(set(self.streaming_parts)) != len(self.streaming_parts):
+            raise ValueError('Duplicate streaming part')
+        if not self.streaming_parts and self.streaming_scope == 'board':
+            raise ValueError('Directional board OUT requires streaming parts')
+        return self
+
 
 def board_study(study, plan: BoardPlan):
     """Resolve the analyzer's output scope before estimating local services.
@@ -78,6 +90,46 @@ def board_study(study, plan: BoardPlan):
     if not isfinite(total):
         raise ValueError('Invalid aggregate Ascend output capacity')
     return study.model_copy(update={'ascend': study.ascend.model_copy(update={'out_Bps': total})})
+
+
+def _memory_limit(compiler, plan):
+    if not plan.streaming_parts:
+        return compiler.est.bandwidth
+    if not compiler.est.ascend or compiler.study.compute.input_buffers < 2:
+        raise ValueError('Streaming transfers require Ascend and double buffering')
+    # Installed aggregate bandwidth and analyzer OUT are distinct constraints.
+    return compiler.study.hardware.hbm_Bps * compiler.study.assumptions.hbm_efficiency
+
+
+def streaming_service(compiler, part, result):
+    """Account for equal row stripes with concurrent MTE reads and writes.
+
+    The first read and final write cannot overlap. For n equal-sized waves,
+    the two-stage transfer takes max(R,W) + min(R,W)/n, also subject to
+    installed total bandwidth. Board replay separately enforces shared cuts.
+    """
+    plan = compiler.schedule.board
+    k = part.kernel
+    if k.kind == 'work' and k.unit == 'vector':
+        read, write = k.read_bytes, k.write_bytes
+    elif k.kind in ('transpose', 'quantize') and k.bytes_moved is None:
+        read = k.elements * WIDTH[k.dtype]
+        write = result['hbm_bytes'] - read
+    else:
+        raise ValueError(f'Streaming part needs known vector I/O: {part.name}')
+    installed = _memory_limit(compiler, plan)
+    chip, spec = compiler.est.ascend, compiler.study.compute
+    lanes = spec.active_cores * chip.vector.aiv_per_core
+    # Two equal UB regions for input and output, each ping-ponged.
+    chunk = chip.vector.ub_bytes // (2 * spec.input_buffers)
+    if not chunk:
+        raise ValueError('Insufficient UB for streaming buffers')
+    waves = max(1, ceil(max(read, write) / (chunk * lanes)))
+    bandwidth = compiler.est.bandwidth
+    memory = max((read + write) / installed,
+                 (max(read, write) + min(read, write) / waves) / bandwidth)
+    return dict(result, memory_s=memory, service_s=max(memory, result['arithmetic_s']),
+                streaming_waves=waves, hbm_read_bytes=read, hbm_write_bytes=write)
 
 
 def _capacities(compiler, plan):
@@ -99,7 +151,13 @@ def _capacities(compiler, plan):
             return default / dies
         return value if plan.rate_scope == 'die' else value / dies
 
-    hbm = min(per_die(plan.hbm_Bps, compiler.est.bandwidth), compiler.est.bandwidth / dies)
+    aggregate = _memory_limit(compiler, plan)
+    hbm = min(per_die(plan.hbm_Bps, aggregate), aggregate / dies)
+
+    def directional(value):
+        rate = per_die(value, hbm * dies)
+        return min(rate, compiler.est.bandwidth / dies) if plan.streaming_parts else rate
+
     rates = {
         'AIC': 1.0 / dies,
         'AIV': 1.0 / dies,
@@ -111,9 +169,16 @@ def _capacities(compiler, plan):
         'NoC': per_die(plan.noc_Bps, s.noc_Bps),
         'SDMA': per_die(plan.sdma_Bps, 2 * endpoint),
         'HBM': hbm,
-        'HBM.R': per_die(plan.hbm_read_Bps, hbm * dies),
-        'HBM.W': per_die(plan.hbm_write_Bps, hbm * dies),
+        'HBM.R': directional(plan.hbm_read_Bps),
+        'HBM.W': directional(plan.hbm_write_Bps),
     }
+    if plan.streaming_parts and plan.streaming_scope == 'program':
+        rates['OUT'] = compiler.est.bandwidth / dies
+    if physical and compiler.schedule.moe_dispatch:
+        # Full expansion creates separate source and destination legs.
+        # Let simultaneous UB reads and writes use their own ports, just
+        # as max(read_service, write_service) does on a balanced endpoint.
+        rates['AIV.R'] = rates['AIV.W'] = rates.pop('AIV')
     if not all(isfinite(v) and v > 0 for v in rates.values()):
         raise ValueError('Invalid board resource capacity')
     return rates, plan.inter_die_Bps or s.inter_die_Bps
@@ -270,6 +335,25 @@ def _project(d, route, dies, dma, cache_dma):
     return out
 
 
+def _charge_out(fields, dies, waves=1):
+    # Unrelated programs, including network DMA, still arbitrate for the
+    # original shared cut. Only matched bytes of the same program overlap.
+    for die in range(dies):
+        read = fields[die, 'HBM.R']
+        write = fields[die, 'HBM.W']
+        if read or write:
+            fields[die, 'OUT'] = max(read, write) + min(read, write) / waves
+
+
+def _aiv_ports(fields, dies, *, read=True, write=True):
+    for die in range(dies):
+        if work := fields.pop((die, 'AIV'), 0.0):
+            if read:
+                fields[die, 'AIV.R'] = work
+            if write:
+                fields[die, 'AIV.W'] = work
+
+
 def _compute_legs(compiler, plan, job):
     """Mirror the compiler's grouped, per-part and serial-substage expansion."""
     if job.get('empty_expert_group'):
@@ -285,6 +369,13 @@ def _compute_legs(compiler, plan, job):
         if hit := job.get('cached_parts', {}).get(index):
             demands = [replace(demands[0], read=demands[0].read - hit)]
         projected = [_project(d, placement, dies, False, plan.dma_uses_l2) for d in demands]
+        if compiler.schedule and compiler.schedule.physical and compiler.schedule.moe_dispatch:
+            for fields in projected:
+                # Local vector arithmetic competes with either direction.
+                _aiv_ports(fields, dies)
+        if plan.streaming_parts and plan.streaming_scope == 'program':
+            for fields in projected:
+                _charge_out(fields, dies, part['result'].get('streaming_waves', 1))
         scale = part['fraction']
         if serial and part['result'].get('serial_stages'):
             for _ in range(part['repeat']):
@@ -320,6 +411,15 @@ def _placement_check(compiler, plan, jobs):
     names = {part['name'] for key in local for part in compiler.detail[key]}
     if plan.parts.keys() - names:
         raise ValueError(f'Unknown board parts: {sorted(plan.parts.keys() - names)}')
+    if missing := set(plan.streaming_parts) - names:
+        raise ValueError(f'Unknown streaming parts: {sorted(missing)}')
+    if plan.streaming_parts:
+        for op, recipe in {(j['op'], j['recipe']) for j in jobs if j['kind'] == 'compute'}:
+            for part in compiler.detail[recipe]:
+                if part['name'] in plan.streaming_parts:
+                    route = plan.parts.get(part['name'], plan.operations.get(op, plan.compute))
+                    if route.path == 'sdma' or 'streaming_waves' not in part['result']:
+                        raise ValueError('Streaming parts require compiler pricing and an MTE path')
 
 
 def apply_board(compiler, plan: BoardPlan, jobs, capacities) -> dict:
@@ -359,7 +459,7 @@ def apply_board(compiler, plan: BoardPlan, jobs, capacities) -> dict:
                 die=die,
                 resource=res,
                 capacity=cap,
-                unit='chip_s' if res in ('AIC', 'AIV') else 'bytes',
+                unit='chip_s' if res in ('AIC', 'AIV', 'AIV.R', 'AIV.W') else 'bytes',
                 demand=0.0,
             )
         keys[prefix] = names
@@ -374,11 +474,16 @@ def apply_board(compiler, plan: BoardPlan, jobs, capacities) -> dict:
     by_prefix = {rank: prefix for prefix, rank in prefixes.items()}
     estimated, counts = Counter(), Counter()
 
-    def transfer_work(prefix, route, read, write):
-        token = prefix, id(route), read, write
+    def transfer_work(prefix, route, read, write, moe):
+        token = prefix, id(route), read, write, moe
         if token in transfers:
             return transfers[token]
-        sizes = _project(_Demand(read, write), route, dies, True, plan.dma_uses_l2)
+        aiv = aiv_exchange_work(compiler.study, read, write) if moe else 0.0
+        sizes = _project(_Demand(read, write, aiv=aiv), route, dies, True, plan.dma_uses_l2)
+        if moe and 'AIV.R' in rates:
+            _aiv_ports(sizes, dies, read=bool(read), write=bool(write))
+        if 'OUT' in rates:
+            _charge_out(sizes, dies)
         values = {keys[prefix][k]: v for k, v in sizes.items()}
         # Many differently sized AllToAllV peer messages can share a DAG.
         # Cache common rounds without retaining one template per transfer.
@@ -410,6 +515,7 @@ def apply_board(compiler, plan: BoardPlan, jobs, capacities) -> dict:
         else:
             default = plan.ep if job['kind'] == 'ep' else plan.hccl
             route = plan.operations.get(job['op'], default)
+            moe = job.get('moe_subtask', False)
         for i, leg in enumerate(job['legs']):
             work = leg['work']
             hbm = work.get(prefix + 'HBM', 0.0)
@@ -432,12 +538,12 @@ def apply_board(compiler, plan: BoardPlan, jobs, capacities) -> dict:
                 received = work.get(peer + 'HBM', 0.0)
                 if not isclose(hbm, leg['size']) or not isclose(received, leg['size']):
                     raise ValueError('Physical HBM requires one source read and one destination write')
-                charge(work, transfer_work(peer, route, 0.0, received), dst)
-                fields = transfer_work(prefix, route, hbm, 0.0)
+                charge(work, transfer_work(peer, route, 0.0, received, moe), dst)
+                fields = transfer_work(prefix, route, hbm, 0.0, moe)
             else:
                 # Existing balanced endpoint accounting charges one read and
                 # one write for each payload, irrespective of wire overhead.
-                fields = transfer_work(prefix, route, hbm / 2, hbm / 2)
+                fields = transfer_work(prefix, route, hbm / 2, hbm / 2, moe)
             charge(work, fields, rank)
 
     by_rank = []
@@ -472,10 +578,12 @@ def apply_board(compiler, plan: BoardPlan, jobs, capacities) -> dict:
     # A slow peer may determine the global lower bound even when the
     # primary device finishes first. The payload ledger remains rank-local.
     compiler.bounds['HBM'] = max(
-        item['bound_s'] for item in resources.values() if item['resource'].startswith('HBM')
+        item['bound_s'] for item in resources.values()
+        if item['resource'].startswith('HBM') or item['resource'] == 'OUT'
     )
     compiler.bounds['Compute'] = max(
-        item['bound_s'] for item in resources.values() if not item['resource'].startswith('HBM')
+        item['bound_s'] for item in resources.values()
+        if not item['resource'].startswith('HBM') and item['resource'] != 'OUT'
     )
     return dict(
         dies=dies,

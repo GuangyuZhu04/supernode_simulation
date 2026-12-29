@@ -147,6 +147,8 @@ python -m supernode_sim training-fidelity examples/training_fidelity_multirank.y
 
 ## 融合算子和小算子
 
+预测 Ascend MegaMoE **整核**时，使用[单算子入口或带融合 EP 的训练图](megamoe.md)。原有的 `kernel.kind: megamoe` 表达本地专家工作，不能单独推断 Dispatch 与 Combine 的字节、时序和暴露。如需在已有图中启用前向面板复用，设置 `fused_policy: staged`、`moe.projection_policy: dataflow` 和 `moe.panel_policy: paired`。按实际输出的 `paired` 核对是否命中。容量不足或多出尾波时沿用原列块，普通 GEMM 和专家 dX、dW 的分块保持原样。
+
 在显式窗口的 `kind: compute` 操作里指定 `kernel`。与 `duration_us` 或 `family + fraction` 三选一。同一操作在多个 rank 上引用相同工作量。各卡有不同行数时可拆成各自的本地操作并用同流顺序衔接。
 
 | kernel.kind | 关键字段和计算口径 |
